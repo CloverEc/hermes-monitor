@@ -3,10 +3,14 @@
 Every board/state DB is opened through this module, in the order the design fixes:
 
 1. ``backup`` — when a read-only open succeeds (a ``-shm`` sidecar exists, so the
-   gateway holds the DB and WAL is readable) we take :meth:`sqlite3.Connection.backup`
-   into a private temp file and serve every query from that consistent snapshot. A
-   failure falls back to the live ``mode=ro`` handle instead of failing the read.
-2. ``ro`` — the direct ``mode=ro`` handle, used when (1) could not produce a backup.
+   gateway holds the DB and WAL is readable) **and the file is at most
+   ``copy_small_max_bytes``**, we take :meth:`sqlite3.Connection.backup` into a private
+   temp file and serve every query from that consistent snapshot. A failure falls back
+   to the live ``mode=ro`` handle instead of failing the read. The size gate keeps a
+   per-poll backup of a state.db-class file (1 GB+ measured) from writing ~2.2 GB of
+   scratch every poll [RV-M1 R-B2-1].
+2. ``ro`` — the direct ``mode=ro`` handle, used when (1) was skipped by the size gate or
+   could not produce a backup.
 3. ``copy`` — no ``-shm`` and the file is small (kanban.db class): copy ``db`` +
    ``-wal`` (+ ``-shm`` if present) in one tight ``scandir`` window into a temp dir
    unique per ``(pid, monotonic)`` and open the copy read-write, SELECT-only. The
@@ -167,22 +171,36 @@ def read_db(
             src = _open_ro(db)
         except sqlite3.Error as exc:
             return _unreachable(db, _code_for_error(exc), f"mode=ro open failed: {exc}", "ro")
-        backed_up = _backup_into(src, root)
-        if backed_up is not None:
-            conn, temp_dir = backed_up
-            return SqliteRead(
-                path=db,
-                tier="backup",
-                conn=conn,
-                temp_dir=temp_dir,
-                reason="consistent Connection.backup() snapshot",
-            )
+        # Size gate (DESIGN §3.4 tier 1, RV-M1 R-B2-1): a per-poll full-DB backup of a
+        # state.db-class file wrote ~2.2 GB on the live host. Only kanban-class files are
+        # backed up; anything larger is read straight off the live ``mode=ro`` handle,
+        # which is safe precisely because ``-shm`` proves the writer holds the DB.
+        if size <= copy_small_max_bytes:
+            backed_up = _backup_into(src, root)
+            if backed_up is not None:
+                conn, temp_dir = backed_up
+                return SqliteRead(
+                    path=db,
+                    tier="backup",
+                    conn=conn,
+                    temp_dir=temp_dir,
+                    reason="consistent Connection.backup() snapshot",
+                )
         return SqliteRead(
             path=db,
             tier="ro",
             conn=src,
             temp_dir=None,
-            reason="mode=ro handle (-shm present; backup unavailable)",
+            reason=(
+                "mode=ro handle (-shm present; "
+                + (
+                    "backup unavailable"
+                    if size <= copy_small_max_bytes
+                    else f"db is {size} bytes > copy_small_max_bytes {copy_small_max_bytes}, "
+                    "backup skipped"
+                )
+                + ")"
+            ),
         )
 
     if size > copy_small_max_bytes:

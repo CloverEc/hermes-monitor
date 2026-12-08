@@ -136,6 +136,35 @@ def test_shm_absent_large_is_unreachable_without_copy(tmp_path: Path) -> None:
     assert not scratch.exists()
 
 
+def test_shm_present_large_reads_ro_without_backup(tmp_path: Path) -> None:
+    """Size gate (RV-M1 R-B2-1): a state.db-class file is never backed up per poll."""
+    db = tmp_path / "state.db"
+    scratch = tmp_path / "scratch"
+    with pending_wal_db(db) as _writer:
+        assert Path(str(db) + "-shm").exists()
+        size = db.stat().st_size
+        read = read_db(db, tmp_root=scratch, copy_small_max_bytes=size - 1)
+        assert read.tier == "ro"
+        assert read.ok and read.code is None
+        assert read.temp_dir is None
+        assert "backup skipped" in read.reason
+        assert _values(read.conn) == ["base", "base2", "pending"]
+        read.close()
+    assert not scratch.exists()
+
+
+def test_shm_present_at_limit_still_backs_up(tmp_path: Path) -> None:
+    """The gate is inclusive: ``size <= copy_small_max_bytes`` keeps the backup tier."""
+    db = tmp_path / "state.db"
+    scratch = tmp_path / "scratch"
+    with pending_wal_db(db) as _writer:
+        size = db.stat().st_size
+        with read_db(db, tmp_root=scratch, copy_small_max_bytes=size) as read:
+            assert read.tier == "backup"
+            assert read.temp_dir is not None
+            assert _values(read.conn) == ["base", "base2", "pending"]
+
+
 def test_missing_file_is_not_found(tmp_path: Path) -> None:
     read = read_db(tmp_path / "nope.db", tmp_root=tmp_path / "scratch")
     assert read.tier == "unreachable"
