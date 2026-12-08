@@ -24,11 +24,13 @@ def test_root_pid_file_is_live(home: Path, tmp_path: Path) -> None:
     assert pid["value"]["pid"] == os.getpid()
 
 
-def test_dead_profile_lock_is_reported_not_alive(home: Path, tmp_path: Path) -> None:
+def test_dead_profile_lock_is_reported_not_alive(
+    home: Path, tmp_path: Path, seeded_dead_pid: int
+) -> None:
     gw = collect_gateway(home, _cfg(home), now=int(time.time()), tmp_root=tmp_path / "s")
     locks = gw["gateway.locks"]["value"]
     assert [row["label"] for row in locks] == ["maint"]
-    assert locks[0]["pid"] == 999999
+    assert locks[0]["pid"] == seeded_dead_pid
     assert locks[0]["alive"] is False
 
 
@@ -332,7 +334,7 @@ def test_consensus_names_the_failing_gateway(tmp_path: Path) -> None:
     assert consensus["code"] == "E_PARSE"
 
 
-def test_consensus_counts_only_fresh_signals(tmp_path: Path) -> None:
+def test_consensus_counts_only_fresh_signals(tmp_path: Path, seeded_dead_pid: int) -> None:
     """A stale heartbeat drops out of the per-gateway evidence instead of counting."""
     home = _two_gateway_home(tmp_path)
     beat = home / "state" / "gateway.heartbeat"
@@ -344,7 +346,7 @@ def test_consensus_counts_only_fresh_signals(tmp_path: Path) -> None:
     assert "gateway.heartbeat" not in signals
     assert consensus["state"] == "ok"  # still >= 2 fresh signals
     # The dead-on-arrival lock pid never becomes a gateway.
-    assert "999999" not in consensus["value"]["per_gateway"]
+    assert str(seeded_dead_pid) not in consensus["value"]["per_gateway"]
 
 
 def test_no_live_pid_is_topology_none(tmp_path: Path) -> None:

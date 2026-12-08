@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from hermes_fleetwatch.core.config import Config
-from tests.fixtures import build_hermes_home
+from tests.fixtures import build_hermes_home, dead_lock_pid
 
 
 @pytest.fixture()
@@ -19,3 +19,9 @@ def home(tmp_path: Path) -> Path:
 @pytest.fixture()
 def cfg(home: Path) -> Config:
     return Config.from_mapping({"homes": [str(home)], "boards": {"include": ["*"]}})
+
+
+@pytest.fixture()
+def seeded_dead_pid(home: Path) -> int:
+    """The pid the fixture wrote into profiles/maint/gateway.lock (already reaped)."""
+    return dead_lock_pid(home)

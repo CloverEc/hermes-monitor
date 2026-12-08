@@ -143,6 +143,12 @@ def spawn_and_reap_pid() -> int:
     return int(child.pid)
 
 
+def dead_lock_pid(home: Path) -> int:
+    """Pid recorded in the seeded (dead) ``profiles/maint/gateway.lock``."""
+    lock = home / "profiles" / "maint" / "gateway.lock"
+    return int(json.loads(lock.read_text(encoding="utf-8"))["pid"])
+
+
 def build_hermes_home(root: Path, *, now: int | None = None) -> Path:
     """Create ``<root>/hermes`` as a synthetic HERMES_HOME and return it.
 
@@ -590,11 +596,12 @@ def _write_profiles(home: Path, now: int) -> None:
     (maint / "runtime").mkdir(parents=True, exist_ok=True)
     (maint / "cron").mkdir(parents=True, exist_ok=True)
 
-    # A dead gateway lock: 999999 is above PID_MAX on macOS and never alive.
+    # A dead gateway lock: a real child that ran and was reaped (RV-M1 R-B5-1), so the
+    # fixture never depends on pid numbering or on a high pid staying unused.
     (maint / "gateway.lock").write_text(
         json.dumps(
             {
-                "pid": 999999,
+                "pid": spawn_and_reap_pid(),
                 "kind": "gateway",
                 "argv": ["hermes", "gateway"],
                 "start_time": now - 700,
