@@ -1,10 +1,12 @@
 """Secret scrubbing applied to emitted strings (DESIGN §7 invariant 2).
 
 Patterns are deliberately narrow: known credential shapes (OpenAI-style ``sk-``,
-GitHub ``ghp_``/``gho_``, Slack ``xox?-``, AWS ``AKIA``), ``Bearer`` headers, and
-``password``/``secret``/``token``/``api_key`` key-value pairs (shell, ``k=v`` and JSON
-forms). A match is replaced by the fixed marker ``REDACTED``; quoting is preserved so
-redacted JSON stays valid. Normal prose is left untouched.
+GitHub ``ghp_``/``gho_``, Slack ``xox?-``, AWS ``AKIA``, bare JWTs), ``Bearer`` and
+``Basic`` Authorization headers, credentials embedded in URLs
+(``scheme://user:pass@host``), and ``password``/``secret``/``token``/``api_key``
+key-value pairs (shell, ``k=v`` and JSON forms). A match is replaced by the fixed marker
+``REDACTED``; quoting is preserved so redacted JSON stays valid. Normal prose is left
+untouched.
 """
 
 from __future__ import annotations
@@ -22,10 +24,26 @@ _TOKEN_PATTERNS: Final[tuple[re.Pattern[str], ...]] = (
     re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}\b"),
     re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b"),
     re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
+    # A bare JWT: three base64url segments, the first always decodes to {"..." .
+    re.compile(r"\beyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b"),
 )
 
-#: ``Authorization: Bearer <token>`` — keep the scheme, drop the credential.
-_BEARER_RE: Final = re.compile(r"(?i)\b(bearer)\s+([A-Za-z0-9._~+/=-]{8,})")
+#: ``Authorization: Bearer <token>`` / ``Basic <base64>`` — keep the scheme, drop the
+#: credential. Basic carries ``user:pass`` in base64, which is reversible by anyone.
+_AUTH_SCHEME_RE: Final = re.compile(r"(?i)\b(bearer)\s+([A-Za-z0-9._~+/=-]{8,})")
+
+#: ``Basic`` needs one extra guard: the scheme word is ordinary English, so a plain word
+#: after it ("basic authentication") must not be scrubbed. A base64 blob of a credential
+#: always contains a digit, ``+``, ``/`` or ``=`` padding, a dictionary word does not.
+_BASIC_AUTH_RE: Final = re.compile(
+    r"(?i)\b(basic)\s+((?=[A-Za-z0-9._~+/=-]*[0-9+/=])[A-Za-z0-9._~+/=-]{8,})"
+)
+
+#: ``scheme://user:pass@host`` — credentials in a URL (git remotes, webhooks, DSNs).
+#: The user part is kept: it is the identity, not the secret.
+_URL_USERINFO_RE: Final = re.compile(
+    r"(?i)\b(?P<scheme>[a-z][a-z0-9+.\-]*://)(?P<user>[^/\s:@]+):(?P<pass>[^/\s@]+)@"
+)
 
 #: ``password=hunter2`` / ``"token": "abc"`` / ``secret: abc``. The value group keeps
 #: surrounding quotes so replacements in JSON remain syntactically valid.
@@ -42,7 +60,11 @@ def redact_text(text: str) -> str:
     redacted = text
     for pattern in _TOKEN_PATTERNS:
         redacted = pattern.sub(REDACTED, redacted)
-    redacted = _BEARER_RE.sub(lambda m: f"{m.group(1)} {REDACTED}", redacted)
+    redacted = _AUTH_SCHEME_RE.sub(lambda m: f"{m.group(1)} {REDACTED}", redacted)
+    redacted = _BASIC_AUTH_RE.sub(lambda m: f"{m.group(1)} {REDACTED}", redacted)
+    redacted = _URL_USERINFO_RE.sub(
+        lambda m: f"{m.group('scheme')}{m.group('user')}:{REDACTED}@", redacted
+    )
 
     def _kv(match: re.Match[str]) -> str:
         key = match.group("key")

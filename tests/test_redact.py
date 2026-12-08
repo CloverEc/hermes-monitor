@@ -94,3 +94,49 @@ def test_redact_obj_leaves_non_string_scalars_alone() -> None:
 def test_redact_idempotent() -> None:
     once = redact_text("password=hunter2")
     assert redact_text(once) == once
+
+
+def test_url_userinfo_drops_only_the_password() -> None:
+    """R-B4-3: DSNs and git remotes carry the password in the URL, not in a header."""
+    assert redact_text("postgres://app:hunter2@db.internal:5432/app") == (
+        f"postgres://app:{REDACTED}@db.internal:5432/app"
+    )
+    assert redact_text("https://oauth2:glpat123456@gitlab.com/group/repo.git") == (
+        f"https://oauth2:{REDACTED}@gitlab.com/group/repo.git"
+    )
+    # The user part is identity, not secret; a port is not userinfo.
+    assert redact_text("https://example.com:8443/path") == "https://example.com:8443/path"
+    assert redact_text("ssh://git@github.com/org/repo") == "ssh://git@github.com/org/repo"
+
+
+def test_basic_authorization_is_dropped() -> None:
+    """R-B4-3: Basic carries user:pass in reversible base64."""
+    assert redact_text("Authorization: Basic dXNlcjpwYXNzd29yZA==") == (
+        f"Authorization: Basic {REDACTED}"
+    )
+    assert redact_text("proxy-authorization: basic YWxhZGRpbjpvcGVuc2VzYW1l") == (
+        f"proxy-authorization: basic {REDACTED}"
+    )
+
+
+def test_bare_jwt_is_replaced() -> None:
+    """R-B4-3: a JWT pasted anywhere (argv, env, log line) is a credential."""
+    jwt = (
+        "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9"
+        ".eyJzdWIiOiIxMjM0NTY3ODkwIn0"
+        ".dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U"
+    )
+    assert redact_text(f"curl -H 'x: {jwt}'") == f"curl -H 'x: {REDACTED}'"
+
+
+@pytest.mark.parametrize(
+    "prose",
+    [
+        "basic authentication is documented",
+        "the bearer of this letter",
+        "https://example.com/a:b@c is not a url",
+        "eyJ is just a prefix here",
+    ],
+)
+def test_new_rules_do_not_mangle_prose(prose: str) -> None:
+    assert redact_text(prose) == prose
