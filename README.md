@@ -74,6 +74,11 @@ one the design allows: a non-`ok` state that stands for missing or unreadable in
 malformed one), while `empty` means a read that provably returned zero rows and carries
 `code: null`. A channel that could not be read is never summarized as `empty`.
 
+Artifacts the design marks **optional** (per-profile `cron/jobs.json` and `cron/` dirs, a
+profile's `state.db`, a profile gateway lock) are not missing inputs: they are reported as
+skippable absences — `empty` when no profile has the artifact at all, or `ok` with
+`value.absent` naming the profiles that do not — never `unreachable`/`E_NOT_FOUND`.
+
 ## Configuration
 
 ```yaml

@@ -68,6 +68,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   dispatch-guard signals via seams, worktree git bindings, schema validity, and
   multi-home assembly.
 
+- **M1d — start-time and optional-artifact fixes (DESIGN v0.3.3).**
+  - `core.gateway` (§5.1, F1): recorded `start_time` is normalized to epoch seconds by
+    scale (`_normalize_start_time`: seconds, macOS `create_time * 100` centiseconds,
+    milliseconds, microseconds); values outside a plausible process-start window — the
+    epoch-1975 `< 1e9` sentinel — mean "no record", so the pid check degrades to
+    alive-only. The `ps -o lstart=` comparison now allows ±3600 s (locks may fingerprint
+    a later boot event than the pid file: 111 s on the live host), and a genuine
+    mismatch is `unknown` + `E_PID_REUSED` (new §3.3 code) instead of
+    `E_SCHEMA_MISMATCH`. Per-gateway verdicts stay independent.
+  - `core.state`, `core.profiles` (§3.2, F2): absent optional artifacts are skippable
+    absences. Cron is `empty` when no profile has `jobs.json` and `ok` with
+    `value.absent` when some do (never `unreachable` + `E_NOT_FOUND`); a present but
+    unparseable `jobs.json` is `unknown` + `E_PARSE`. `profiles.status` lists
+    `state.db`-less profiles in `value.absent` instead of implying an unreadable input.
+  - Tests: 325 -> 332, adding ms/centisecond/sentinel start-time fixtures, the ±3600 s
+    boot-drift case, days-drift -> `E_PID_REUSED`, `_normalize_start_time` units, and
+    cron-absent profiles with no `unreachable` envelope anywhere.
+
 ### Changed
 
 - README status now reads "M1 complete pending review (core engine + collectors)".
