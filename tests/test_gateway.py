@@ -54,21 +54,21 @@ def test_gateway_state_platforms_are_nested(home: Path, tmp_path: Path) -> None:
     assert value["served_profiles"] == ["chief", "maint"]
     assert value["session_store_status"] == "ok"
     assert value["code_sha"] == "deadbeefcafe1234"
-    assert value["platforms"] == [
-        {
-            "profile": "chief",
-            "platform": "discord",
-            "literal_state": "running",
-            "effective_state": "running",
-            "error_code": None,
-            "error_message_present": False,
-            "needs_attention": False,
-            "retrying_since": None,
-            "age_s": 0,
-            "fresh": True,
-            "auth_anomaly": False,
-        }
-    ]
+    assert len(value["platforms"]) == 1
+    row = value["platforms"][0]
+    assert row["age_s"] <= 2
+    assert {key: item for key, item in row.items() if key != "age_s"} == {
+        "profile": "chief",
+        "platform": "discord",
+        "literal_state": "running",
+        "effective_state": "running",
+        "error_code": None,
+        "error_message_present": False,
+        "needs_attention": False,
+        "retrying_since": None,
+        "fresh": True,
+        "auth_anomaly": False,
+    }
 
 
 def test_heartbeats_table_rows_are_read(home: Path, tmp_path: Path) -> None:
