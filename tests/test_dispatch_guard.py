@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import time
 from pathlib import Path
 
@@ -67,24 +68,77 @@ def test_auto_decompose_since_window(home: Path, tmp_path: Path) -> None:
     assert guard["auto_decompose"]["value"]["count"] == 0
 
 
-def test_worker_processes_from_ps_seam(home: Path, tmp_path: Path) -> None:
-    seen: list[list[str]] = []
+def test_worker_processes_are_board_claims(home: Path, tmp_path: Path) -> None:
+    """RV-M1 R-B3-4: board claims are the authority, and liveness is probed per pid."""
+    guard = _collect(home, tmp_path, pid_alive=lambda pid: pid == 111)
+    env = guard["worker_processes"]
+    assert env["state"] == "ok"
+    rows = {row["task_id"]: row for row in env["value"]["workers"]}
+    assert set(rows) == {"t_a1"}
+    alpha = rows["t_a1"]
+    assert alpha["pid"] == 111
+    assert alpha["board"] == "default"
+    assert alpha["alive"] is True
+    assert isinstance(alpha["last_heartbeat_at"], int)
+    assert env["value"]["dead"] == []
+    assert env["value"]["known_boards"] == ["alpha", "default"]
 
-    def fake_run(argv: list[str]) -> tuple[int, str]:
-        seen.append(list(argv))
-        return 0, PS_OUTPUT
 
-    guard = _collect(home, tmp_path, run=fake_run)
-    value = guard["worker_processes"]["value"]
-    assert seen and seen[0][0] == "ps"
-    assert value["processes"] == [
-        {"pid": 4242, "board": "alpha", "age_s": 3723, "command_name": "python", "node": None}
-    ]
-    assert value["unmatched"][0]["board"] == "unknownboard"
-    assert value["known_boards"] == ["alpha", "default"]
+def test_worker_claims_without_pid_have_unknown_liveness(home: Path, tmp_path: Path) -> None:
+    """A claim_lock with no worker_pid is evidence, but liveness stays unknown (None)."""
+    guard = _collect(home, tmp_path, pid_alive=lambda pid: False)
+    for row in guard["worker_processes"]["value"]["workers"]:
+        assert row["alive"] is (False if row["pid"] else None)
 
 
-def test_worker_processes_ps_seam_beats_platform(monkeypatch) -> None:
+def test_worker_env_on_darwin_is_platform_unsupported(
+    monkeypatch, home: Path, tmp_path: Path
+) -> None:
+    """A dead env channel must never look like a healthy zero-worker host."""
+    import hermes_fleetwatch.core.dispatch_guard as guard_mod
+
+    monkeypatch.setattr(guard_mod.sys, "platform", "darwin")
+    guard = _collect(home, tmp_path, run=lambda argv: (0, PS_OUTPUT))
+    env = guard["worker_env"]
+    assert env["state"] == "unknown"
+    assert env["code"] == "E_PLATFORM_UNSUPPORTED"
+    assert env["state"] != "empty"
+    assert "board-claim probes are authoritative" in env["reason"]
+
+
+def test_worker_env_linux_scan_failure_is_reported(monkeypatch, home: Path, tmp_path: Path) -> None:
+    import hermes_fleetwatch.core.dispatch_guard as guard_mod
+
+    monkeypatch.setattr(guard_mod.sys, "platform", "linux")
+    guard = _collect(home, tmp_path, run=lambda argv: (1, ""))
+    env = guard["worker_env"]
+    assert env["state"] == "unknown"
+    assert env["code"] == "E_PARSE"
+    assert "ps exited 1" in env["reason"]
+
+
+PS_CLAIM_OUTPUT = (
+    "  111 02:00:00 /usr/bin/python -m worker HERMES_KANBAN_BOARD=alpha\n"
+)
+
+
+def test_worker_env_enriches_claims_by_pid(monkeypatch, home: Path, tmp_path: Path) -> None:
+    import hermes_fleetwatch.core.dispatch_guard as guard_mod
+
+    monkeypatch.setattr(guard_mod.sys, "platform", "linux")
+    guard = _collect(home, tmp_path, run=lambda argv: (0, PS_CLAIM_OUTPUT))
+    env = guard["worker_env"]
+    assert env["state"] == "ok"
+    assert env["value"]["enriched"] == 1
+    alpha = [
+        row for row in guard["worker_processes"]["value"]["workers"] if row["pid"] == 111
+    ][0]
+    assert alpha["command_name"] == "python"
+    assert alpha["age_s"] == 7200
+    assert "HERMES_KANBAN_BOARD" not in str(alpha)
+
+
+def test_worker_env_ps_seam_beats_platform(monkeypatch) -> None:
     import hermes_fleetwatch.core.dispatch_guard as guard_mod
 
     monkeypatch.setattr(guard_mod.sys, "platform", "linux")
@@ -96,19 +150,41 @@ def test_worker_processes_ps_seam_beats_platform(monkeypatch) -> None:
     assert [row["board"] for row in processes] == ["alpha", "unknownboard"]
 
 
-def test_worker_processes_ps_failure_is_reported(home: Path, tmp_path: Path) -> None:
-    guard = _collect(home, tmp_path, run=lambda argv: (1, ""))
-    env = guard["worker_processes"]
-    assert env["state"] == "unknown"
-    assert env["code"] == "E_PARSE"
-    assert "ps exited 1" in env["reason"]
-
-
 def test_parse_ps_env_redacts_command(home: Path, tmp_path: Path) -> None:
     rows = parse_ps_env(PS_OUTPUT)
     assert [row["pid"] for row in rows] == [4242, 4343]
     assert rows[0]["command_name"] == "python"
     assert "PATH=" not in str(rows)
+
+
+SENTINEL_PS = (
+    "  111 02:00:00 /usr/bin/python -m worker HERMES_KANBAN_BOARD=alpha "
+    "OPENAI_API_KEY=sk-live-TESTONLY-abcdef XOXB=xoxb-123456789 PASSWORD=hunter2\n"
+    "  222 03:00:00 /bin/sh -c 'echo sk-other-TESTONLY' XOXB=xoxb-987654321\n"
+)
+
+
+def test_env_scan_never_leaks_secrets(monkeypatch, home: Path, tmp_path: Path) -> None:
+    """RV-M1 R-B3-4: the env channel reports a board + command name, never a dump."""
+    import hermes_fleetwatch.core.dispatch_guard as guard_mod
+
+    monkeypatch.setattr(guard_mod.sys, "platform", "linux")
+    guard = _collect(home, tmp_path, run=lambda argv: (0, SENTINEL_PS))
+    blob = json.dumps(guard)
+    for sentinel in (
+        "sk-live-TESTONLY-abcdef",
+        "xoxb-123456789",
+        "hunter2",
+        "OPENAI_API_KEY",
+        "PASSWORD=",
+        "sk-other-TESTONLY",
+        "xoxb-987654321",
+    ):
+        assert sentinel not in blob
+    processes = guard["worker_env"]["value"]["processes"]
+    # Only processes that bind a board are reported at all; argv is never copied.
+    assert [row["board"] for row in processes] == ["alpha"]
+    assert [row["command_name"] for row in processes] == ["python"]
 
 
 def test_config_drift_reads_only_kanban_block(home: Path, tmp_path: Path) -> None:

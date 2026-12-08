@@ -6,9 +6,14 @@ Four independent signals, none of which acts on anything:
    task's ``assignee`` is NULL (reconstructed from ``task_events`` + ``task_runs``).
 2. ``auto_decompose`` — tasks created by ``auto-decomposer`` inside the window, with the
    first 20 ids and their parent links (expected count is zero).
-3. ``worker_processes`` — processes whose environment binds ``HERMES_KANBAN_BOARD``; macOS
-   via the injectable ``ps`` seam, Linux via ``/proc/<pid>/environ``. Only pid, age and
-   command *name* are reported — never a full argv, never an environment dump.
+3. ``worker_processes`` — **board-claim probes** are the authority: every task with a
+   non-NULL ``worker_pid`` or ``claim_lock`` is reported as
+   ``{pid, board, task_id, alive, last_heartbeat_at}``, where ``alive`` is a probe-only
+   ``os.kill(pid, 0)``. The environment scan (``worker_env``) is *enrichment* only: macOS
+   ``ps`` cannot see another process' environment, so that channel reports
+   ``unknown`` + ``E_PLATFORM_UNSUPPORTED`` rather than a healthy-looking zero; Linux reads
+   ``/proc/<pid>/environ`` read-only. Only pid, age and command *name* are ever reported —
+   never a full argv, never an environment dump.
 4. ``config_drift`` — the four ``kanban:`` keys that matter, parsed line-by-line from
    ``config.yaml`` without importing YAML; other sections are refused, not read.
 
@@ -30,6 +35,7 @@ from . import envelope
 from .config import Config
 from .kanban import BoardLocation, enumerate_boards, read_board
 from .proc import RunFn, run_argv
+from .proc import pid_alive as probe_pid_alive
 from .redact import redact_text
 from .sqlite_ro import read_db, table_has
 
@@ -78,6 +84,7 @@ def collect_dispatch_guard(
     now: int | None = None,
     tmp_root: str | Path | None = None,
     run: RunFn = run_argv,
+    pid_alive: Callable[[int], bool] = probe_pid_alive,
     get_config: Callable[[], Mapping[str, Any]] | None = None,
     since_s: int = 86_400,
     node: str | None = None,
@@ -104,12 +111,14 @@ def collect_dispatch_guard(
                 ("claim_without_assign", "dispatch_guard.claim_without_assign"),
                 ("auto_decompose", "dispatch_guard.auto_decompose"),
                 ("worker_processes", "dispatch_guard.worker_processes"),
+                ("worker_env", "dispatch_guard.worker_env"),
                 ("config_drift", "dispatch_guard.config_drift"),
             )
         }
 
     evidence: list[ClaimEvidence] = []
     auto_rows: list[dict[str, Any]] = []
+    worker_claims: list[dict[str, Any]] = []
     board_read_failures: list[dict[str, Any]] = []
     board_slugs: list[str] = []
     for board in boards:
@@ -142,14 +151,16 @@ def collect_dispatch_guard(
         auto_rows.extend(
             _auto_decomposed(board, tasks, since=read_at - max(0, int(since_s)))
         )
+        worker_claims.extend(_worker_claims(board, tasks, pid_alive=pid_alive, node=node))
         _attach_parents(board, auto_rows, tmp_root=tmp_root)
 
     return {
         "claim_without_assign": _claim_envelope(evidence, board_read_failures, read_at),
         "auto_decompose": _auto_envelope(auto_rows, board_read_failures, read_at),
-        "worker_processes": collect_board_worker_processes(
-            board_slugs, now=read_at, run=run, node=node
+        "worker_processes": _worker_envelope(
+            worker_claims, board_slugs, board_read_failures, read_at=read_at
         ),
+        "worker_env": _worker_env_envelope(worker_claims, now=read_at, run=run, node=node),
         "config_drift": collect_dispatch_config(
             root / "config.yaml", read_at=read_at, get_config=get_config
         ),
@@ -190,7 +201,7 @@ def _claims_without_assign(
                 evidence.append(
                     ClaimEvidence(
                         node=node,
-                        board=board.slug,
+                        board=redact_text(board.slug),
                         task_id=task_id,
                         ts=_as_int(event.get("created_at")),
                         run_id=_as_int(event.get("run_id")),
@@ -336,35 +347,137 @@ def _auto_envelope(
     )
 
 
-def collect_board_worker_processes(
+def _worker_claims(
+    board: BoardLocation,
+    tasks: list[dict[str, Any]],
+    *,
+    pid_alive: Callable[[int], bool],
+    node: str | None,
+) -> list[dict[str, Any]]:
+    """Tasks that claim a worker (DESIGN §5.7 item 3 — the authoritative detector)."""
+    rows: list[dict[str, Any]] = []
+    for task in tasks:
+        pid = _as_int(task.get("worker_pid"))
+        lock = task.get("claim_lock")
+        if pid is None and not lock:
+            continue
+        rows.append(
+            {
+                "pid": pid,
+                "board": redact_text(board.slug),
+                "task_id": task.get("id"),
+                "alive": pid_alive(pid) if pid is not None else None,
+                "claim_lock": redact_text(str(lock)) if lock else None,
+                "status": task.get("status"),
+                "last_heartbeat_at": _as_int(task.get("last_heartbeat_at")),
+                "worker_started_at": task.get("worker_started_at"),
+                "node": node,
+            }
+        )
+    rows.sort(key=lambda row: (row["board"], row["task_id"] or ""))
+    return rows
+
+
+def _worker_envelope(
+    claims: list[dict[str, Any]],
     board_slugs: Sequence[str],
+    failures: list[dict[str, Any]],
+    *,
+    read_at: int,
+) -> dict[str, Any]:
+    known = sorted(set(board_slugs))
+    dead_rows = [row for row in claims if row["alive"] is False]
+    value = {
+        "workers": claims,
+        "count": len(claims),
+        "dead": dead_rows,
+        "known_boards": known,
+        "board_failures": failures,
+    }
+    if failures and not claims:
+        return envelope(
+            "dispatch_guard.worker_processes",
+            value=value,
+            state="unreachable",
+            source="kanban tasks (worker_pid, claim_lock)",
+            reason=f"no board could be probed for workers: {failures[0]['reason']}",
+            code="E_NOT_FOUND",
+            read_at=read_at,
+        )
+    if not claims:
+        return envelope(
+            "dispatch_guard.worker_processes",
+            value=value,
+            state="empty",
+            source="kanban tasks (worker_pid, claim_lock)",
+            reason="zero tasks hold a worker_pid or claim_lock across readable boards",
+            read_at=read_at,
+        )
+    dead = len(dead_rows)
+    return envelope(
+        "dispatch_guard.worker_processes",
+        value=value,
+        state="ok",
+        source="kanban tasks (worker_pid, claim_lock)",
+        reason=(
+            f"{len(claims)} worker claim(s) probed, {dead} not alive (rule eval M2)"
+            if dead
+            else f"{len(claims)} worker claim(s) probed, all alive (rule eval M2)"
+        ),
+        read_at=read_at,
+    )
+
+
+def _worker_env_envelope(
+    claims: list[dict[str, Any]],
     *,
     now: int,
     run: RunFn = run_argv,
     node: str | None = None,
 ) -> dict[str, Any]:
-    """Signal 3: processes whose environment binds a kanban board (pid/age/name only)."""
-    known = sorted(set(board_slugs))
+    """Enrichment channel: which processes *bind* a board via their environment.
+
+    This channel is never allowed to answer "no workers healthy": macOS ``ps`` does not
+    expose another process' environment, so darwin reports ``unknown`` +
+    ``E_PLATFORM_UNSUPPORTED`` instead of a zero-hit ``empty`` (RV-M1 R-B3-4).
+    """
+    source = "/proc/*/environ" if sys.platform.startswith("linux") else "ps -axeww"
+    if sys.platform == "darwin" or not sys.platform.startswith(("linux", "darwin")):
+        return envelope(
+            "dispatch_guard.worker_env",
+            value={
+                "processes": [],
+                "unmatched": [],
+                "enriched": 0,
+                "channel": "ps -axeww",
+                "node": node,
+            },
+            state="unknown",
+            source="ps -axeww",
+            reason=(
+                "ps cannot expose another process' environment on "
+                f"{sys.platform!r}; board-claim probes are authoritative"
+            ),
+            code="E_PLATFORM_UNSUPPORTED",
+            read_at=now,
+        )
     processes, error, source = _scan_process_table(run)
-    matched: list[dict[str, Any]] = []
-    unknown: list[dict[str, Any]] = []
-    for process in processes:
-        board = process.get("board")
-        record = {
-            "pid": process["pid"],
-            "board": board,
-            "age_s": process["age_s"],
-            "command_name": process["command_name"],
-            "node": node,
-        }
-        if board in known:
-            matched.append(record)
-        else:
-            unknown.append(record)
-    value = {"processes": matched, "unmatched": unknown, "known_boards": known}
+    by_pid = {row["pid"]: row for row in processes}
+    enriched = [row for row in claims if row["pid"] in by_pid]
+    for row in enriched:
+        match = by_pid[row["pid"]]
+        row["age_s"] = match.get("age_s")
+        row["command_name"] = match.get("command_name")
+    value = {
+        "processes": processes,
+        "unmatched": [],
+        "enriched": len(enriched),
+        "channel": source,
+        "node": node,
+    }
     if error is not None:
         return envelope(
-            "dispatch_guard.worker_processes",
+            "dispatch_guard.worker_env",
             value=value,
             state="unknown",
             source=source,
@@ -372,9 +485,9 @@ def collect_board_worker_processes(
             code="E_PARSE",
             read_at=now,
         )
-    if not matched and not unknown:
+    if not processes:
         return envelope(
-            "dispatch_guard.worker_processes",
+            "dispatch_guard.worker_env",
             value=value,
             state="empty",
             source=source,
@@ -382,11 +495,11 @@ def collect_board_worker_processes(
             read_at=now,
         )
     return envelope(
-        "dispatch_guard.worker_processes",
+        "dispatch_guard.worker_env",
         value=value,
         state="ok",
         source=source,
-        reason="",
+        reason=f"{len(processes)} process(es) bind HERMES_KANBAN_BOARD (enrichment only)",
         read_at=now,
     )
 
