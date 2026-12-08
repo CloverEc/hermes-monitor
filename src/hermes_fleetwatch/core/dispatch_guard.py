@@ -33,7 +33,7 @@ from typing import Any, Final
 
 from . import envelope
 from .config import Config
-from .kanban import BoardLocation, enumerate_boards, read_board
+from .kanban import BoardLocation, enumerate_boards, read_board, rows_of
 from .proc import RunFn, run_argv
 from .proc import pid_alive as probe_pid_alive
 from .redact import redact_text
@@ -143,8 +143,8 @@ def collect_dispatch_guard(
                 }
             )
             continue
-        tasks = [row for row in data.tasks["value"] or [] if isinstance(row, dict)]
-        events = [row for row in data.events["value"] or [] if isinstance(row, dict)]
+        tasks = rows_of(data.tasks)
+        events = rows_of(data.events)
         evidence.extend(
             _claims_without_assign(board, tasks, events, node=node)
         )

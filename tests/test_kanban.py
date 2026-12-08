@@ -83,9 +83,9 @@ def test_read_board_counts(home: Path, tmp_path: Path) -> None:
     data = _read(home, "default", tmp_path)
     assert data.tier == "copy"
     assert data.tasks["state"] == "ok"
-    assert len(data.tasks["value"]) == TASK_COUNTS["default"]
-    assert len(data.runs["value"]) == RUN_COUNTS["default"]
-    assert len(data.events["value"]) == EVENT_COUNTS["default"]
+    assert len(data.tasks["value"]["rows"]) == TASK_COUNTS["default"]
+    assert len(data.runs["value"]["rows"]) == RUN_COUNTS["default"]
+    assert len(data.events["value"]["rows"]) == EVENT_COUNTS["default"]
     assert data.comments["value"] == COMMENT_COUNTS["default"]
     assert data.freshness["state"] == "ok"
     assert data.freshness["value"]["last_event_at"] == BASE_TS + 25
@@ -93,14 +93,14 @@ def test_read_board_counts(home: Path, tmp_path: Path) -> None:
 
 def test_read_board_alpha_counts(home: Path, tmp_path: Path) -> None:
     data = _read(home, "alpha", tmp_path)
-    assert len(data.tasks["value"]) == TASK_COUNTS["alpha"]
-    assert len(data.runs["value"]) == RUN_COUNTS["alpha"]
-    assert len(data.events["value"]) == EVENT_COUNTS["alpha"]
+    assert len(data.tasks["value"]["rows"]) == TASK_COUNTS["alpha"]
+    assert len(data.runs["value"]["rows"]) == RUN_COUNTS["alpha"]
+    assert len(data.events["value"]["rows"]) == EVENT_COUNTS["alpha"]
     assert data.comments["value"] == COMMENT_COUNTS["alpha"]
 
 
 def test_task_fields_and_n3_seeds(home: Path, tmp_path: Path) -> None:
-    tasks = {row["id"]: row for row in _read(home, "default", tmp_path).tasks["value"]}
+    tasks = {row["id"]: row for row in _read(home, "default", tmp_path).tasks["value"]["rows"]}
     claimed = tasks["t_a1"]
     assert claimed["claim_lock"] == "testhost:111"
     assert claimed["worker_pid"] == 111
@@ -108,13 +108,13 @@ def test_task_fields_and_n3_seeds(home: Path, tmp_path: Path) -> None:
     assert claimed["created_by"] == "owner"
     # N3 seed: the claim happened without a prior "assigned" event.
     assert tasks["t_a2"]["created_by"] == "auto-decomposer"
-    events = _read(home, "default", tmp_path).events["value"]
+    events = _read(home, "default", tmp_path).events["value"]["rows"]
     kinds = [event["kind"] for event in events if event["task_id"] == "t_a1"]
     assert "claimed" in kinds and "assigned" not in kinds
 
 
 def test_block_and_goal_fields(home: Path, tmp_path: Path) -> None:
-    tasks = {row["id"]: row for row in _read(home, "alpha", tmp_path).tasks["value"]}
+    tasks = {row["id"]: row for row in _read(home, "alpha", tmp_path).tasks["value"]["rows"]}
     blocked = tasks["t_b2"]
     assert blocked["block_kind"] == "dependency"
     assert blocked["block_recurrences"] == 2
@@ -123,21 +123,42 @@ def test_block_and_goal_fields(home: Path, tmp_path: Path) -> None:
 
 
 def test_unknown_status_passes_through_lowercased(home: Path, tmp_path: Path) -> None:
-    tasks = {row["id"]: row for row in _read(home, "default", tmp_path).tasks["value"]}
+    tasks = {row["id"]: row for row in _read(home, "default", tmp_path).tasks["value"]["rows"]}
     assert tasks["t_a3"]["status"] == "in review!"
 
 
 def test_since_ts_filters_by_signal_timestamp(home: Path, tmp_path: Path) -> None:
     data = _read(home, "default", tmp_path, since_ts=BASE_TS + 25)
-    assert {row["id"] for row in data.tasks["value"]} == {"t_a2", "t_a3"}
+    assert {row["id"] for row in data.tasks["value"]["rows"]} == {"t_a2", "t_a3"}
     assert data.runs["state"] == "empty"
-    assert data.runs["value"] == []
-    assert len(data.events["value"]) == 1
+    assert data.runs["value"]["rows"] == []
+    assert len(data.events["value"]["rows"]) == 1
 
 
 def test_limit_applies_newest_first(home: Path, tmp_path: Path) -> None:
     data = _read(home, "default", tmp_path, limit=2)
-    assert [row["id"] for row in data.tasks["value"]] == ["t_a3", "t_a2"]
+    assert [row["id"] for row in data.tasks["value"]["rows"]] == ["t_a3", "t_a2"]
+
+
+def test_capped_read_reports_total_and_truncated(home: Path, tmp_path: Path) -> None:
+    """RV-M1 R-B3-5: a capped read is ok, but says how much it left behind."""
+    full = _read(home, "default", tmp_path, limit=999)
+    total_tasks = full.tasks["value"]["total"]
+    assert total_tasks == TASK_COUNTS["default"]
+    assert full.tasks["value"]["truncated"] is False
+
+    capped = _read(home, "default", tmp_path, limit=2)
+    value = capped.tasks["value"]
+    assert capped.tasks["state"] == "ok"
+    assert value["limit"] == 2
+    assert value["total"] == total_tasks
+    assert value["truncated"] is True
+    assert len(value["rows"]) == 2
+    assert capped.tasks["reason"] == f"truncated to 2 of {total_tasks} rows"
+
+    exact = _read(home, "default", tmp_path, limit=total_tasks)
+    assert exact.tasks["value"]["truncated"] is False
+    assert exact.tasks["reason"] != f"truncated to {total_tasks} of {total_tasks} rows"
 
 
 def test_empty_table_is_empty_not_unreachable(tmp_path: Path) -> None:
@@ -146,7 +167,7 @@ def test_empty_table_is_empty_not_unreachable(tmp_path: Path) -> None:
     board = BoardLocation("empty", db, None, is_default=True)
     data = read_board(board, tmp_root=tmp_path / "scratch")
     assert data.tasks["state"] == "empty"
-    assert data.tasks["value"] == []
+    assert data.tasks["value"]["rows"] == []
     assert data.tasks["code"] is None
     assert data.runs["state"] == "empty"
     assert data.comments["state"] == "empty"
@@ -176,7 +197,7 @@ def test_partial_schema_feature_detects_columns(tmp_path: Path) -> None:
     conn.close()
     board = BoardLocation("old", db, None, is_default=True)
     data = read_board(board, tmp_root=tmp_path / "scratch", now=100)
-    row = data.tasks["value"][0]
+    row = data.tasks["value"]["rows"][0]
     assert row["id"] == "t_x"
     assert row["status"] == "running"
     assert row["claim_lock"] is None

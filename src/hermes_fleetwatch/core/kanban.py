@@ -20,6 +20,7 @@ from __future__ import annotations
 import re
 import sqlite3
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final
@@ -34,6 +35,7 @@ __all__ = [
     "TASK_FIELDS",
     "board_workspaces_dir",
     "enumerate_boards",
+    "rows_of",
     "read_board",
     "read_current_slug",
 ]
@@ -361,6 +363,16 @@ def _read_rows(
         sql += f" ORDER BY {ts_field} DESC"
     else:
         sql += " ORDER BY rowid DESC"
+    count_sql = f"SELECT COUNT(*) FROM {table}"
+    count_params: list[Any] = []
+    if since_ts is not None and ts_field in columns:
+        count_sql += f" WHERE {ts_field} >= ?"
+        count_params.append(int(since_ts))
+    try:
+        total = int(conn.execute(count_sql, count_params).fetchone()[0])
+    except (sqlite3.Error, TypeError, IndexError):
+        total = -1
+
     sql += " LIMIT ?"
     params.append(int(limit))
 
@@ -379,16 +391,45 @@ def _read_rows(
             record["error"] = redact_text(error)
         values.append(record)
 
+    # DESIGN §4 (RV-M1 R-B3-5): every board read echoes the cap it applied. A capped
+    # read is still ok, but says so, so count-derived rules can refuse to run on a
+    # partial set instead of quietly under-counting.
+    truncated = total >= 0 and len(values) < total
+    payload = {
+        "rows": values,
+        "limit": int(limit),
+        "total": total,
+        "truncated": truncated,
+    }
     if not values:
         return envelope(
             signal=signal,
-            value=[],
+            value=payload,
             state="empty",
             source=source,
             reason="read succeeded, zero rows",
             read_at=read_at,
         )
-    return envelope(signal=signal, value=values, state="ok", source=source, read_at=read_at)
+    return envelope(
+        signal=signal,
+        value=payload,
+        state="ok",
+        source=source,
+        reason=(
+            f"truncated to {len(values)} of {total} rows" if truncated else "read succeeded"
+        ),
+        read_at=read_at,
+    )
+
+
+def rows_of(item: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Rows from a board envelope, tolerating the pre-R-B3-5 list shape."""
+    value = item.get("value")
+    if isinstance(value, dict):
+        rows = value.get("rows")
+    else:
+        rows = value
+    return [row for row in rows or [] if isinstance(row, dict)]
 
 
 def _read_comments(conn: sqlite3.Connection, source: str, read_at: int) -> dict[str, Any]:
@@ -440,7 +481,7 @@ def _freshness(
         if item["state"] not in ("ok", "empty"):
             continue
         last: int | None = None
-        for row in item["value"] or []:
+        for row in rows_of(item):
             for key in ("created_at", "started_at", "completed_at"):
                 value = row.get(key)
                 if isinstance(value, int) and (last is None or value > last):
