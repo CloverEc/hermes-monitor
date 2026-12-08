@@ -1,8 +1,9 @@
 """``hermes-fleetwatch`` console entry point (DESIGN §6.3).
 
-M1a surface: ``snapshot`` reads one local ``HERMES_HOME`` and prints the assembled
-JSON snapshot. Exit codes: ``0`` all signals read, ``3`` at least one signal was
-unreachable, ``4`` fatal configuration error. ``--json`` emits compact JSON; without
+M1b surface: ``snapshot`` reads every configured local ``HERMES_HOME`` (or a single
+``--home`` override) and prints the assembled JSON snapshot. Exit codes: ``0`` all
+signals read, ``3`` at least one signal was unreachable, ``4`` fatal configuration
+error. ``--json`` emits compact JSON; without
 it the same document is pretty-printed. ``--out`` writes to an explicit path instead
 of stdout — the only file this CLI ever writes.
 """
@@ -38,6 +39,11 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="HERMES_HOME",
         action="append",
         help="HERMES_HOME to read (required; may be repeated)",
+    )
+    source.add_argument(
+        "--home",
+        metavar="HERMES_HOME",
+        help="single HERMES_HOME override for a quick one-home run",
     )
     snap.add_argument("--out", metavar="FILE", help="write the snapshot to FILE")
     snap.add_argument("--json", action="store_true", dest="json_output", help="compact JSON")
@@ -75,15 +81,18 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def _config_from_args(args: argparse.Namespace) -> Config:
-    if args.config and args.homes:
-        raise ConfigError("--config and --homes are mutually exclusive")
-    if args.config:
+    selected = [value for value in (args.config, args.homes, args.home) if value]
+    if len(selected) > 1:
+        raise ConfigError("--config, --homes and --home are mutually exclusive")
+    if args.home:
+        cfg = Config.from_mapping({"homes": [args.home]})
+    elif args.config:
         cfg = load_json_file(args.config)
     elif args.homes:
         cfg = Config.from_mapping({"homes": list(args.homes)})
     else:
         raise ConfigError(
-            "--config or --homes is required; refusing to assume an implicit HERMES_HOME"
+            "--config, --homes or --home is required; refusing to assume an implicit HERMES_HOME"
         )
 
     missing = [str(home) for home in cfg.homes if not home.is_dir()]

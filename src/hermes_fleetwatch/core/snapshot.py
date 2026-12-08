@@ -1,12 +1,14 @@
 """NodeSnapshot assembly: one read-only pass over a host's Hermes tree (DESIGN §3.1, §4).
 
-M1a is local and single-home: ``collect_local(cfg)`` reads ``cfg.homes[0]`` and emits
-the node identity plus one envelope set per board (tasks, runs, events, comments,
-freshness). Gateway/profile collectors are placeholders here and land in M1b; the
-multi-home loop and the SSH shim land in M1b/M4.
+M1b reads **every** configured home locally and emits the full M1 signal set per home:
+node identity, boards (§4), gateway (§5.1), profiles (§5.2), goals/loops (§5.4), cron
+(§5.5), dispatch-guard (§5.7), worktrees (§5.8) and log anomalies (§5.1). Remote homes
+arrive with the SSH shim in M4.
 
-Every emitted signal is a DESIGN §3.2 envelope. :func:`exit_status` turns "any
-``unreachable`` signal present" into the CLI's partial exit code (3).
+``collect_local`` returns a :class:`NodeSnapshot` for a single-home config and a
+:class:`LocalFleetSnapshot` when ``cfg.homes`` has more than one entry. Every emitted
+signal is a DESIGN §3.2 envelope; :func:`exit_status` turns "any ``unreachable`` signal"
+into the CLI's partial exit code (3).
 """
 
 from __future__ import annotations
@@ -15,19 +17,27 @@ import json
 import tempfile
 import time
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Final
 
-from . import SCHEMA_VERSION, envelope
+from . import SCHEMA_VERSION
 from .config import Config
+from .dispatch_guard import collect_dispatch_guard
+from .gateway import collect_gateway
 from .kanban import enumerate_boards, read_board, read_current_slug
+from .logs import collect_logs
 from .nodes import node_id
+from .profiles import collect_profiles
 from .sqlite_ro import TEMP_DIR_PREFIX, sweep_stale_temp_dirs
+from .state import collect_state
+from .worktrees import collect_worktrees
 
 __all__ = [
     "EXIT_OK",
     "EXIT_PARTIAL",
+    "FLEET_SECTIONS",
+    "LocalFleetSnapshot",
     "NodeSnapshot",
     "collect_local",
     "envelope_states",
@@ -48,13 +58,22 @@ BOARD_SIGNALS: Final[tuple[str, ...]] = (
     "freshness",
 )
 
-GATEWAY_REASON: Final = "gateway collector lands in M1b"
-PROFILES_REASON: Final = "profile collector lands in M1b"
+#: Whole-home collector groups added in M1b.
+FLEET_SECTIONS: Final[tuple[str, ...]] = (
+    "gateway",
+    "profiles",
+    "goals",
+    "loops",
+    "cron",
+    "dispatch_guard",
+    "worktrees",
+    "logs",
+)
 
 
 @dataclass
 class NodeSnapshot:
-    """One host's snapshot: node identity, boards and placeholder surfaces."""
+    """One home's snapshot: identity, boards and every M1 collector section."""
 
     node: dict[str, Any]
     boards: dict[str, dict[str, Any]]
@@ -63,6 +82,12 @@ class NodeSnapshot:
     config_echo: dict[str, Any]
     home: str
     read_at: int
+    goals: dict[str, Any] = field(default_factory=dict)
+    loops: dict[str, Any] = field(default_factory=dict)
+    cron: dict[str, Any] = field(default_factory=dict)
+    dispatch_guard: dict[str, Any] = field(default_factory=dict)
+    worktrees: dict[str, Any] = field(default_factory=dict)
+    logs: dict[str, Any] = field(default_factory=dict)
     schema_version: int = SCHEMA_VERSION
 
     def to_dict(self) -> dict[str, Any]:
@@ -74,6 +99,12 @@ class NodeSnapshot:
             "boards": self.boards,
             "gateway": self.gateway,
             "profiles": self.profiles,
+            "goals": self.goals,
+            "loops": self.loops,
+            "cron": self.cron,
+            "dispatch_guard": self.dispatch_guard,
+            "worktrees": self.worktrees,
+            "logs": self.logs,
             "config_echo": self.config_echo,
         }
 
@@ -81,62 +112,133 @@ class NodeSnapshot:
         return json.dumps(self.to_dict(), sort_keys=True, indent=indent)
 
 
+@dataclass
+class LocalFleetSnapshot:
+    """Every local home in one document (multi-home configs; remote nodes are M4)."""
+
+    nodes: list[NodeSnapshot]
+    config_echo: dict[str, Any]
+    read_at: int
+    schema_version: int = SCHEMA_VERSION
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": self.schema_version,
+            "read_at": self.read_at,
+            "homes": [node.to_dict() for node in self.nodes],
+            "config_echo": self.config_echo,
+        }
+
+    def to_json(self, *, indent: int | None = None) -> str:
+        return json.dumps(self.to_dict(), sort_keys=True, indent=indent)
+
+
+Snapshot = NodeSnapshot | LocalFleetSnapshot
+
+
 def collect_local(
     cfg: Config,
     *,
     tmp_root: str | Path | None = None,
     now: int | None = None,
-) -> NodeSnapshot:
-    """Read the first configured home and assemble a :class:`NodeSnapshot`.
+    home: str | Path | None = None,
+) -> Snapshot:
+    """Read every configured home (or just ``home``) and assemble the snapshot.
 
     ``tmp_root`` is the caller-owned scratch directory for SQLite copies; when omitted
     a private, auto-removed temp dir is used. Nothing is written outside it.
     """
     read_at = int(time.time()) if now is None else int(now)
-    if tmp_root is None:
-        with tempfile.TemporaryDirectory(prefix="fleetwatch-snapshot-") as scratch:
-            return _collect(cfg, Path(scratch), read_at)
+    homes = [Path(home).expanduser()] if home is not None else list(cfg.homes)
+    scratch_owner: tempfile.TemporaryDirectory[str] | None = None
+    root = Path(tmp_root).expanduser() if tmp_root is not None else None
+    if root is None:
+        scratch_owner = tempfile.TemporaryDirectory(prefix="fleetwatch-snapshot-")
+        root = Path(scratch_owner.name)
+    else:
+        try:
+            root.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            scratch_owner = tempfile.TemporaryDirectory(prefix="fleetwatch-snapshot-")
+            root = Path(scratch_owner.name)
+        else:
+            sweep_stale_temp_dirs(root)
 
-    root = Path(tmp_root)
     try:
-        root.mkdir(parents=True, exist_ok=True)
-    except OSError:
-        with tempfile.TemporaryDirectory(prefix="fleetwatch-snapshot-") as scratch:
-            return _collect(cfg, Path(scratch), read_at)
-    sweep_stale_temp_dirs(root)
-    with tempfile.TemporaryDirectory(
-        prefix=f"{TEMP_DIR_PREFIX}snapshot-", dir=str(root)
-    ) as scratch:
-        return _collect(cfg, Path(scratch), read_at)
+        with tempfile.TemporaryDirectory(
+            prefix=f"{TEMP_DIR_PREFIX}snapshot-", dir=str(root)
+        ) as scratch:
+            nodes = [
+                _collect_home(cfg, home_path, Path(scratch), read_at) for home_path in homes
+            ]
+    finally:
+        if scratch_owner is not None:
+            scratch_owner.cleanup()
+
+    if len(nodes) == 1:
+        return nodes[0]
+    return LocalFleetSnapshot(
+        nodes=nodes, config_echo=_safe_config(cfg, homes), read_at=read_at
+    )
 
 
-def iter_envelopes(snapshot: NodeSnapshot) -> Iterator[dict[str, Any]]:
-    """Yield every envelope in a snapshot (node, placeholders, board signals)."""
+def iter_envelopes(snapshot: Snapshot) -> Iterator[dict[str, Any]]:
+    """Yield every envelope in a snapshot, including nested collector envelopes."""
+    if isinstance(snapshot, LocalFleetSnapshot):
+        for node in snapshot.nodes:
+            yield from iter_envelopes(node)
+        return
     yield snapshot.node
-    yield snapshot.gateway
-    yield snapshot.profiles
+    yield from _walk_envelopes(
+        [
+            snapshot.gateway,
+            snapshot.profiles,
+            snapshot.goals,
+            snapshot.loops,
+            snapshot.cron,
+            snapshot.dispatch_guard,
+            snapshot.worktrees,
+            snapshot.logs,
+        ]
+    )
     for board in snapshot.boards.values():
         for signal in BOARD_SIGNALS:
             yield board[signal]
 
 
-def envelope_states(snapshot: NodeSnapshot) -> set[str]:
+def envelope_states(snapshot: Snapshot) -> set[str]:
     """Distinct envelope states present in ``snapshot`` (for contract assertions)."""
     return {item["state"] for item in iter_envelopes(snapshot)}
 
 
-def has_unreachable(snapshot: NodeSnapshot) -> bool:
+def has_unreachable(snapshot: Snapshot) -> bool:
     """True when at least one signal is ``unreachable`` (CLI partial success)."""
     return any(item["state"] == "unreachable" for item in iter_envelopes(snapshot))
 
 
-def exit_status(snapshot: NodeSnapshot) -> int:
+def exit_status(snapshot: Snapshot) -> int:
     """CLI status: 0 when every signal was read, 3 when any is unreachable."""
     return EXIT_PARTIAL if has_unreachable(snapshot) else EXIT_OK
 
 
-def _collect(cfg: Config, scratch: Path, read_at: int) -> NodeSnapshot:
-    home = cfg.homes[0]
+def _walk_envelopes(value: Any) -> Iterator[dict[str, Any]]:
+    """Yield envelope-shaped dicts from arbitrarily nested collector output."""
+    if isinstance(value, dict):
+        if _is_envelope(value):
+            yield value
+            return
+        for item in value.values():
+            yield from _walk_envelopes(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from _walk_envelopes(item)
+
+
+def _is_envelope(value: dict[str, Any]) -> bool:
+    return {"signal", "state", "schema_version"} <= set(value)
+
+
+def _collect_home(cfg: Config, home: Path, scratch: Path, read_at: int) -> NodeSnapshot:
     boards: dict[str, dict[str, Any]] = {}
     if home.is_dir():
         for location in enumerate_boards(home):
@@ -153,33 +255,60 @@ def _collect(cfg: Config, scratch: Path, read_at: int) -> NodeSnapshot:
                 "comments": data.comments,
                 "freshness": data.freshness,
             }
+
+    state_sections = collect_state(
+        home,
+        cfg,
+        now=read_at,
+        tmp_root=scratch,
+        copy_small_max_bytes=cfg.poll.copy_small_max_bytes,
+    )
     return NodeSnapshot(
         node=node_id(home),
         boards=boards,
-        gateway=envelope(
-            signal="gateway.status",
-            value=None,
-            state="unknown",
-            reason=GATEWAY_REASON,
-            read_at=read_at,
+        gateway=collect_gateway(
+            home,
+            cfg,
+            now=read_at,
+            tmp_root=scratch,
+            copy_small_max_bytes=cfg.poll.copy_small_max_bytes,
         ),
-        profiles=envelope(
-            signal="profiles.status",
-            value=None,
-            state="unknown",
-            reason=PROFILES_REASON,
-            read_at=read_at,
+        profiles=collect_profiles(
+            home,
+            cfg,
+            now=read_at,
+            tmp_root=scratch,
+            copy_small_max_bytes=cfg.poll.copy_small_max_bytes,
         ),
-        config_echo=_safe_config(cfg),
+        goals=state_sections["goals"],
+        loops=state_sections["loops"],
+        cron=state_sections["cron"],
+        dispatch_guard=collect_dispatch_guard(
+            home,
+            cfg,
+            now=read_at,
+            tmp_root=scratch,
+            copy_small_max_bytes=cfg.poll.copy_small_max_bytes,
+        ),
+        worktrees=collect_worktrees(
+            home,
+            cfg,
+            now=read_at,
+            tmp_root=scratch,
+            copy_small_max_bytes=cfg.poll.copy_small_max_bytes,
+        ),
+        logs=collect_logs(home, cfg, now=read_at),
+        config_echo=_safe_config(cfg, [home]),
         home=str(home),
         read_at=read_at,
     )
 
 
-def _safe_config(cfg: Config) -> dict[str, Any]:
+def _safe_config(cfg: Config, homes: list[Path] | None = None) -> dict[str, Any]:
     """Config echo with no credentials: no ssh_key, no redaction patterns."""
+    effective_homes = cfg.homes if homes is None else homes
     return {
-        "homes": [str(home) for home in cfg.homes],
+        "homes": [str(home) for home in effective_homes],
         "nodes": [{"name": node.name, "enabled": node.enabled} for node in cfg.nodes],
         "poll": cfg.poll.to_dict(),
         "thresholds": cfg.thresholds.to_dict(),
@@ -188,6 +317,6 @@ def _safe_config(cfg: Config) -> dict[str, Any]:
             "extra_patterns_count": len(cfg.redaction.extra_patterns),
             "extra_patterns_file": cfg.redaction.extra_patterns_file,
         },
-        "boards_dir": str(cfg.homes[0] / "kanban" / "boards"),
-        "current_board": read_current_slug(cfg.homes[0]),
+        "boards_dir": str(effective_homes[0] / "kanban" / "boards") if effective_homes else None,
+        "current_board": read_current_slug(effective_homes[0]) if effective_homes else None,
     }
