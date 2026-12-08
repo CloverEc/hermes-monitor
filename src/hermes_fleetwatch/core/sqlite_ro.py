@@ -32,6 +32,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final, Literal
 
+from . import ERROR_STATES
+
 __all__ = [
     "COPY_TIER_REASON",
     "DEFAULT_COPY_SMALL_MAX_BYTES",
@@ -86,6 +88,17 @@ class SqliteRead:
         """True when a queried handle is available (any tier but ``unreachable``)."""
         return self.tier != "unreachable" and self.conn is not None
 
+    @property
+    def state(self) -> str:
+        """The DESIGN §3.3 envelope state implied by ``code`` (``ok`` when clean).
+
+        ``E_NOT_FOUND``/``E_LOCK_ABSENT_RO_FAIL``-style codes mean ``unreachable``;
+        ``E_PARSE`` means ``unknown`` — callers must not hard-code one of the two.
+        """
+        if self.code is None:
+            return "ok"
+        return ERROR_STATES[self.code][0]
+
     def __enter__(self) -> SqliteRead:
         return self
 
@@ -129,12 +142,24 @@ def read_db(
     db = Path(path)
     root = Path(tmp_root)
 
+    #: Missing / non-regular / non-SQLite paths are *not* parse faults (DESIGN §3.3,
+    #: RV-M1 R-B2-2): ``E_NOT_FOUND`` + ``unreachable`` says "nothing to read here",
+    #: which is what a caller has to distinguish from a readable file with a bad schema.
     if not db.exists():
-        return _unreachable(db, "E_PARSE", f"database not found: {db}", None)
+        return _unreachable(db, "E_NOT_FOUND", f"database not found: {db}", None)
     if not db.is_file():
-        return _unreachable(db, "E_PARSE", f"not a regular file: {db}", None)
+        return _unreachable(db, "E_NOT_FOUND", f"not a regular file: {db}", None)
     if not os.access(db, os.R_OK):
         return _unreachable(db, "E_AUTH_DENIED", f"database is not readable: {db}", None)
+
+    try:
+        size = db.stat().st_size
+    except OSError as exc:
+        return _unreachable(db, _code_for_error(exc), f"stat failed: {exc}", None)
+    if size and not _has_sqlite_header(db):
+        return _unreachable(
+            db, "E_NOT_FOUND", f"not a SQLite database (bad magic header): {db}", None
+        )
 
     shm = _sidecar(db, "-shm")
     if shm.exists():
@@ -159,11 +184,6 @@ def read_db(
             temp_dir=None,
             reason="mode=ro handle (-shm present; backup unavailable)",
         )
-
-    try:
-        size = db.stat().st_size
-    except OSError as exc:
-        return _unreachable(db, _code_for_error(exc), f"stat failed: {exc}", None)
 
     if size > copy_small_max_bytes:
         return _unreachable(
@@ -315,9 +335,27 @@ def _sidecar_names(db: Path) -> list[str]:
     return [name for name in wanted if name in present]
 
 
+#: Every SQLite database (including a 0-byte one created by ``sqlite3``) starts with this.
+SQLITE_MAGIC: Final = b"SQLite format 3\x00"
+
+
+def _has_sqlite_header(db: Path) -> bool:
+    """True when ``db`` starts with the SQLite magic string (DESIGN §3.3 R-B2-2)."""
+    try:
+        with open(db, "rb") as handle:
+            return handle.read(len(SQLITE_MAGIC)) == SQLITE_MAGIC
+    except OSError:
+        return False
+
+
 def _code_for_error(exc: BaseException) -> str:
+    if isinstance(exc, FileNotFoundError):
+        return "E_NOT_FOUND"
     if isinstance(exc, PermissionError):
         return "E_AUTH_DENIED"
-    if isinstance(exc, OSError) and exc.errno in (errno.EACCES, errno.EPERM):
-        return "E_AUTH_DENIED"
+    if isinstance(exc, OSError):
+        if exc.errno == errno.ENOENT:
+            return "E_NOT_FOUND"
+        if exc.errno in (errno.EACCES, errno.EPERM):
+            return "E_AUTH_DENIED"
     return "E_PARSE"

@@ -122,7 +122,10 @@ def test_copy_tier_is_unpackable_tuple(tmp_path: Path) -> None:
 
 def test_shm_absent_large_is_unreachable_without_copy(tmp_path: Path) -> None:
     big = tmp_path / "state.db"
-    with open(big, "wb") as handle:
+    conn = sqlite3.connect(big)
+    conn.execute("CREATE TABLE t (x)")
+    conn.close()
+    with open(big, "r+b") as handle:  # keep the SQLite header, pad to 4 KiB
         handle.truncate(4096)
     scratch = tmp_path / "scratch"
     read = read_db(big, tmp_root=scratch, copy_small_max_bytes=1024)
@@ -133,19 +136,41 @@ def test_shm_absent_large_is_unreachable_without_copy(tmp_path: Path) -> None:
     assert not scratch.exists()
 
 
-def test_missing_file_is_unreachable(tmp_path: Path) -> None:
+def test_missing_file_is_not_found(tmp_path: Path) -> None:
     read = read_db(tmp_path / "nope.db", tmp_root=tmp_path / "scratch")
     assert read.tier == "unreachable"
-    assert read.code == "E_PARSE"
+    assert read.code == "E_NOT_FOUND"
+    assert read.state == "unreachable"
     assert "not found" in read.reason
 
 
-def test_directory_is_unreachable(tmp_path: Path) -> None:
+def test_directory_is_not_found(tmp_path: Path) -> None:
     directory = tmp_path / "a_directory"
     directory.mkdir()
     read = read_db(directory, tmp_root=tmp_path / "scratch")
-    assert read.code == "E_PARSE"
+    assert read.code == "E_NOT_FOUND"
     assert "not a regular file" in read.reason
+
+
+def test_bad_magic_header_is_not_found(tmp_path: Path) -> None:
+    """A file that is not SQLite is a "nothing to read" path, not a parse fault."""
+    bogus = tmp_path / "kanban.db"
+    bogus.write_bytes(b"not a database at all, just bytes" * 4)
+    read = read_db(bogus, tmp_root=tmp_path / "scratch")
+    assert read.tier == "unreachable"
+    assert read.code == "E_NOT_FOUND"
+    assert "magic header" in read.reason
+    assert not (tmp_path / "scratch").exists()
+
+
+def test_zero_byte_file_opens_as_empty_database(tmp_path: Path) -> None:
+    """SQLite treats a 0-byte file as a valid empty DB, so the header check skips it."""
+    empty = tmp_path / "empty.db"
+    empty.write_bytes(b"")
+    read = read_db(empty, tmp_root=tmp_path / "scratch")
+    assert read.ok
+    assert read.tier == "copy"
+    read.close()
 
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="root bypasses permission bits")

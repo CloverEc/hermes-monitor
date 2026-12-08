@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 from hermes_fleetwatch.__main__ import EXIT_CONFIG, EXIT_PARTIAL, main
-from hermes_fleetwatch.core import ENVELOPE_STATES, envelope
+from hermes_fleetwatch.core import ENVELOPE_STATES, envelope, legal_states
 from hermes_fleetwatch.core.config import Config
 from hermes_fleetwatch.core.snapshot import (
     BOARD_SIGNALS,
@@ -37,13 +37,24 @@ def _cfg(home: Path, **extra: object) -> Config:
 
 
 def _fake_snapshot(state: str) -> NodeSnapshot:
-    shared = envelope("kanban.tasks", value=[], state=state, reason="test")
+    code = {
+        "unreachable": "E_NOT_FOUND",
+        "unknown": "E_PARSE",
+        "stale": "E_STALE_BUDGET",
+    }.get(state)
+    shared = envelope("kanban.tasks", value=[], state=state, reason="test", code=code)
     board = {signal: shared for signal in BOARD_SIGNALS}
     return NodeSnapshot(
         node=envelope("node.identity", state="ok", value={}),
         boards={"default": board},
-        gateway={"gateway.consensus": envelope("gateway.consensus", state="unknown")},
-        profiles={"profiles.status": envelope("profiles.status", state="unknown")},
+        gateway={
+            "gateway.consensus": envelope(
+                "gateway.consensus", state="unknown", code="E_PLATFORM_UNSUPPORTED"
+            )
+        },
+        profiles={
+            "profiles.status": envelope("profiles.status", state="unknown", code="E_NOT_FOUND")
+        },
         config_echo={},
         home="/tmp/hermes",
         read_at=1,
@@ -83,20 +94,9 @@ def test_every_snapshot_state_is_in_the_enum(home: Path, tmp_path: Path) -> None
     assert "ok" in states
     for item in iter_envelopes(snap):
         assert item["state"] in ENVELOPE_STATES
-        if item["state"] in ("unreachable", "stale"):
-            assert item["code"] in {
-                "E_TRANSPORT_TIMEOUT",
-                "E_TRANSPORT_REFUSED",
-                "E_AUTH_DENIED",
-                "E_SCHEMA_MISMATCH",
-                "E_LOCK_ABSENT_RO_FAIL",
-                "E_PARSE",
-                "E_STALE_BUDGET",
-                "E_JOURNAL_FULL",
-                "E_PARTIAL_NODE",
-            }
-
-
+        # Envelope-level legality sweep (DESIGN §3.3, RV-M1 R-B2-2): every emitted pair
+        # must be one the published matrix allows.
+        assert item["state"] in legal_states(item["code"]), item
 def test_healthy_snapshot_is_exit_zero(home: Path, tmp_path: Path) -> None:
     snap = collect_local(_cfg(home), tmp_root=tmp_path / "scratch")
     assert not has_unreachable(snap)

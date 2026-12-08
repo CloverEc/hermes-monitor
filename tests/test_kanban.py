@@ -190,7 +190,7 @@ def test_missing_db_is_unreachable(tmp_path: Path) -> None:
     assert data.tier == "unreachable"
     for signal in ("tasks", "runs", "events", "comments", "freshness"):
         assert data.to_dict()[signal]["state"] == "unreachable"
-        assert data.to_dict()[signal]["code"] == "E_PARSE"
+        assert data.to_dict()[signal]["code"] == "E_NOT_FOUND"
 
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="root bypasses permission bits")

@@ -3,8 +3,16 @@
 M0 ships the envelope contract from the design document: every signal is wrapped in a
 dict that states *what was read*, *when*, and *whether the read can be trusted* — never a
 bare value. ``empty`` therefore means "read succeeded, zero rows"; anything unreadable is
-``unreachable`` (DESIGN §3.2), and every non-``ok`` envelope carries exactly one
-``ERROR_CODES`` member plus a human ``reason`` (§3.3).
+``unreachable`` (DESIGN §3.2).
+
+The §3.3 taxonomy is enforced here rather than documented only, because a legality matrix
+is the cheapest way to keep every collector honest (RV-M1 R-B2-2):
+
+* every non-``ok``/non-``empty`` envelope carries exactly one :data:`ERROR_CODES` member
+  plus a human ``reason``;
+* ``empty`` carries ``code: null`` (a successful zero-row read is not an error);
+* a code may only appear on the states DESIGN §3.3 assigns to it (``E_FAIL``-style drift
+  raises :class:`ValueError` at construction time).
 
 Collectors (snapshot, sqlite_ro, rules, redact, schema, resources, worktrees) land in M1.
 """
@@ -14,7 +22,14 @@ from __future__ import annotations
 import time
 from typing import Any, Final
 
-__all__ = ["ENVELOPE_STATES", "ERROR_CODES", "SCHEMA_VERSION", "envelope"]
+__all__ = [
+    "ENVELOPE_STATES",
+    "ERROR_CODES",
+    "ERROR_STATES",
+    "SCHEMA_VERSION",
+    "envelope",
+    "legal_states",
+]
 
 SCHEMA_VERSION: Final = 1
 
@@ -22,21 +37,40 @@ SCHEMA_VERSION: Final = 1
 #: read returning zero rows; ``unreachable`` is never an alias for ``empty``.
 ENVELOPE_STATES: Final[tuple[str, ...]] = ("ok", "stale", "unreachable", "empty", "unknown")
 
-#: Error taxonomy, verbatim from DESIGN §3.3 (code -> intended state):
-#: E_TRANSPORT_TIMEOUT/E_TRANSPORT_REFUSED/E_AUTH_DENIED/E_LOCK_ABSENT_RO_FAIL ->
-#: unreachable; E_SCHEMA_MISMATCH/E_PARSE -> unknown; E_STALE_BUDGET -> stale;
-#: E_JOURNAL_FULL -> ok (degraded); E_PARTIAL_NODE -> mixed (per-signal states kept).
-ERROR_CODES: Final[tuple[str, ...]] = (
-    "E_TRANSPORT_TIMEOUT",
-    "E_TRANSPORT_REFUSED",
-    "E_AUTH_DENIED",
-    "E_SCHEMA_MISMATCH",
-    "E_LOCK_ABSENT_RO_FAIL",
-    "E_PARSE",
-    "E_STALE_BUDGET",
-    "E_JOURNAL_FULL",
-    "E_PARTIAL_NODE",
-)
+#: States that must carry a code: anything that is neither a clean read nor a clean
+#: empty read is reporting a defect and has to say which one (§3.3 rule).
+CODED_STATES: Final[frozenset[str]] = frozenset({"stale", "unreachable", "unknown"})
+
+#: Error taxonomy, verbatim from DESIGN §3.3 (code -> the states it may annotate):
+#: ``E_NOT_FOUND`` is a missing/not-regular/bad-header *path*, never a parse fault;
+#: ``E_PLATFORM_UNSUPPORTED`` is a missing OS probe channel (macOS ``ps`` env), never
+#: "no hits"; ``E_PARTIAL_NODE`` is the "mixed" row — per-signal states stay independent.
+#: ``E_NOT_FOUND`` is unreachable for a scanned input, but DESIGN §3.1 mandates
+#: ``unknown`` for a missing ``install_id`` (the node exists, its durable id does not),
+#: so the code is legal on both states.
+ERROR_STATES: Final[dict[str, tuple[str, ...]]] = {
+    "E_TRANSPORT_TIMEOUT": ("unreachable",),
+    "E_TRANSPORT_REFUSED": ("unreachable",),
+    "E_AUTH_DENIED": ("unreachable",),
+    "E_SCHEMA_MISMATCH": ("unknown",),
+    "E_LOCK_ABSENT_RO_FAIL": ("unreachable",),
+    "E_PARSE": ("unknown",),
+    "E_NOT_FOUND": ("unreachable", "unknown"),
+    "E_PLATFORM_UNSUPPORTED": ("unknown",),
+    "E_STALE_BUDGET": ("stale",),
+    "E_JOURNAL_FULL": ("ok",),
+    "E_PARTIAL_NODE": ENVELOPE_STATES,
+}
+
+#: Closed vocabulary of codes, derived from the matrix so the two can never drift.
+ERROR_CODES: Final[tuple[str, ...]] = tuple(ERROR_STATES)
+
+
+def legal_states(code: str | None) -> tuple[str, ...]:
+    """Return the states DESIGN §3.3 allows for ``code`` (all states for ``None``)."""
+    if code is None:
+        return ENVELOPE_STATES
+    return ERROR_STATES[code]
 
 
 def envelope(
@@ -64,12 +98,28 @@ def envelope(
         staleness_s: Age of the underlying data in seconds.
 
     Raises:
-        ValueError: If ``state`` or ``code`` is not part of the published vocabulary.
+        ValueError: If ``state`` is unknown, ``code`` is not part of the published
+            vocabulary, the ``(state, code)`` pair is not legal per DESIGN §3.3, a
+            defect state is missing its code, or ``empty`` carries one.
     """
     if state not in ENVELOPE_STATES:
         raise ValueError(f"unknown envelope state {state!r}; expected one of {ENVELOPE_STATES}")
-    if code is not None and code not in ERROR_CODES:
+    if code is not None and code not in ERROR_STATES:
         raise ValueError(f"unknown error code {code!r}; expected one of {ERROR_CODES}")
+    if code is not None and state not in ERROR_STATES[code]:
+        raise ValueError(
+            f"illegal (state, code) pair ({state!r}, {code!r}); "
+            f"DESIGN §3.3 allows {ERROR_STATES[code]} for {code}"
+        )
+    if code is None and state in CODED_STATES:
+        raise ValueError(
+            f"state {state!r} must carry a code; DESIGN §3.3 requires exactly one "
+            f"of {ERROR_CODES} on every non-ok, non-empty envelope"
+        )
+    if state == "empty" and code is not None:
+        raise ValueError(
+            f"state 'empty' must carry code None (successful zero-row read); got {code!r}"
+        )
 
     return {
         "signal": signal,

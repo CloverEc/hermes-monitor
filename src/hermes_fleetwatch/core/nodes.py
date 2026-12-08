@@ -112,6 +112,9 @@ def node_id(
         state=state,
         source=str(root / INSTALL_ID_FILENAME),
         reason=reason or "",
+        # A missing install_id is a *missing input*, not a read fault: E_NOT_FOUND keeps
+        # it distinguishable from a feature/schema gap (DESIGN §3.1 + §3.3, R-B3-3).
+        code=None if durable else "E_NOT_FOUND",
     )
 
 

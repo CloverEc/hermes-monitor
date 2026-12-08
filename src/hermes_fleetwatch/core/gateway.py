@@ -499,7 +499,7 @@ def _read_heartbeats_table(
             return envelope(
                 "gateway.heartbeats",
                 value=None,
-                state="unreachable",
+                state=db.state,
                 source=source,
                 reason=f"{db.reason} (state.db, rung {db.tier})",
                 code=db.code or "E_PARSE",

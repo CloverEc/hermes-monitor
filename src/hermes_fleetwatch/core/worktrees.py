@@ -400,7 +400,7 @@ def _task_workspaces(
                 envelope(
                     "worktrees.task_workspaces",
                     value=None,
-                    state="unreachable",
+                    state=db.state,
                     source=str(board.db_path),
                     reason=db.reason,
                     code=db.code or "E_PARSE",

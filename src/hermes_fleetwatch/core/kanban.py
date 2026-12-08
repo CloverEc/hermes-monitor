@@ -229,17 +229,18 @@ def read_board(
     with read_db(board.db_path, tmp_root=tmp_root, copy_small_max_bytes=copy_small_max_bytes) as db:
         if not db.ok or db.conn is None:
             code = db.code or "E_PARSE"
+            state = db.state
             return BoardData(
                 board=board,
                 tier=db.tier,
-                tasks=_failed("kanban.tasks", source, code, db.reason, read_at, "unreachable"),
-                runs=_failed("kanban.runs", source, code, db.reason, read_at, "unreachable"),
-                events=_failed("kanban.events", source, code, db.reason, read_at, "unreachable"),
+                tasks=_failed("kanban.tasks", source, code, db.reason, read_at, state),
+                runs=_failed("kanban.runs", source, code, db.reason, read_at, state),
+                events=_failed("kanban.events", source, code, db.reason, read_at, state),
                 comments=_failed(
-                    "kanban.comments", source, code, db.reason, read_at, "unreachable"
+                    "kanban.comments", source, code, db.reason, read_at, state
                 ),
                 freshness=_failed(
-                    "kanban.freshness", source, code, db.reason, read_at, "unreachable"
+                    "kanban.freshness", source, code, db.reason, read_at, state
                 ),
                 read_at=read_at,
             )
