@@ -30,9 +30,9 @@
     "$ref": "core/envelope.schema.json"
   },
   "x-payload-keys": [
-    "load",
+    "cpu",
     "memory",
     "disk",
-    "processes"
+    "usage"
   ]
 }

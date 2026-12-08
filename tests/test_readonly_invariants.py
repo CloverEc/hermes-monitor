@@ -200,6 +200,9 @@ def test_run_argv_refuses_commands_outside_the_allowlist(
         ["git", "push"],
         ["git", "worktree", "prune"],
         ["/bin/ps", "-ax"],
+        ["sysctl", "-w", "hw.memsize=1"],
+        ["sysctl", "-n", "kern.maxproc"],
+        ["sysctl", "hw.memsize"],
     ):
         with pytest.raises(FleetwatchError):
             proc.run_argv(argv)
@@ -222,10 +225,29 @@ def test_run_argv_allows_the_read_only_plumbing(monkeypatch: pytest.MonkeyPatch)
 
     monkeypatch.setattr(proc.subprocess, "run", _fake)
     assert proc.run_argv(["ps", "-axeww"]) == (0, "ok")
+    assert proc.run_argv(["sysctl", "-n", "hw.memsize"]) == (0, "ok")
     assert proc.run_argv(["git", "-C", "/repo", "rev-parse", "HEAD"]) == (0, "ok")
     assert proc.run_argv(["git", "worktree", "list", "--porcelain", "/repo"]) == (0, "ok")
     assert seen == [
         ["ps", "-axeww"],
+        ["sysctl", "-n", "hw.memsize"],
         ["git", "-C", "/repo", "rev-parse", "HEAD"],
         ["git", "worktree", "list", "--porcelain", "/repo"],
     ]
+
+
+def test_sysctl_literal_is_confined_to_the_proc_seam() -> None:
+    """§7 invariant 1: the only argv allowlist that names ``sysctl`` is core/proc.py."""
+    offenders: list[str] = []
+    for rel, tree in _modules():
+        if rel == "core/proc.py":
+            continue
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Constant)
+                and isinstance(node.value, str)
+                and "sysctl" in node.value
+            ):
+                offenders.append(f"{rel}:{node.lineno}")
+    assert not offenders, f"sysctl literal outside core/proc.py at {offenders}"
+

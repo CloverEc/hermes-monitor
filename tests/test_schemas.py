@@ -85,6 +85,7 @@ def test_status_payload_covers_every_section() -> None:
         "dispatch_guard",
         "worktrees",
         "logs",
+        "resources",
     }
     assert expected <= keys
 

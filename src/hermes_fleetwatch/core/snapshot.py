@@ -29,6 +29,7 @@ from .kanban import enumerate_boards, read_board, read_current_slug
 from .logs import collect_logs
 from .nodes import node_id
 from .profiles import collect_profiles
+from .resources import collect_resources
 from .rules import evaluate_findings
 from .sqlite_ro import TEMP_DIR_PREFIX, sweep_stale_temp_dirs
 from .state import collect_state
@@ -69,6 +70,7 @@ FLEET_SECTIONS: Final[tuple[str, ...]] = (
     "dispatch_guard",
     "worktrees",
     "logs",
+    "resources",
 )
 
 
@@ -89,6 +91,8 @@ class NodeSnapshot:
     dispatch_guard: dict[str, Any] = field(default_factory=dict)
     worktrees: dict[str, Any] = field(default_factory=dict)
     logs: dict[str, Any] = field(default_factory=dict)
+    #: §5.6 resource envelopes (M2b): resources.cpu / memory / disk / usage.
+    resources: dict[str, Any] = field(default_factory=dict)
     #: M2a rule verdicts (DESIGN §5.4/§5.7/§5.8). Not §3.2 envelopes: each entry is a
     #: Finding record with its own state enum (firing/ok/insufficient_evidence).
     findings: list[dict[str, Any]] = field(default_factory=list)
@@ -109,6 +113,7 @@ class NodeSnapshot:
             "dispatch_guard": self.dispatch_guard,
             "worktrees": self.worktrees,
             "logs": self.logs,
+            "resources": self.resources,
             "findings": self.findings,
             "config_echo": self.config_echo,
         }
@@ -200,6 +205,7 @@ def iter_envelopes(snapshot: Snapshot) -> Iterator[dict[str, Any]]:
             snapshot.dispatch_guard,
             snapshot.worktrees,
             snapshot.logs,
+            snapshot.resources,
         ]
     )
     for board in snapshot.boards.values():
@@ -339,6 +345,7 @@ def _collect_home(cfg: Config, home: Path, scratch: Path, read_at: int) -> NodeS
         dispatch_guard=dispatch_guard,
         worktrees=worktrees,
         logs=collect_logs(home, cfg, now=read_at),
+        resources=collect_resources(home, cfg, gateway=gateway, now=read_at),
         findings=findings,
         config_echo=_safe_config(cfg, [home]),
         home=str(home),
@@ -361,6 +368,7 @@ def _safe_config(cfg: Config, homes: list[Path] | None = None) -> dict[str, Any]
         "boards": cfg.boards.to_dict(),
         "poll": cfg.poll.to_dict(),
         "thresholds": cfg.thresholds.to_dict(),
+        "resources": cfg.resources.to_dict(),
         "http": cfg.http.to_dict(),
         "redaction": {
             "extra_patterns_count": len(cfg.redaction.extra_patterns),

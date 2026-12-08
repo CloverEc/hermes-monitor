@@ -12,7 +12,7 @@ for remote ones such as ChatGPT). Distributed as the Python package `hermes-flee
 repository, `hermes-monitor`.
 
 - **License:** MIT
-- **Status:** M2a complete pending review (N1–N4 detection rules + `findings` CLI; M2b resources next)
+- **Status:** M2b complete pending review (N1–N4 detection rules + `findings` CLI; §5.6 CPU/memory/disk-free/usage resource health)
 - **Python:** 3.10+ (stdlib only; no runtime dependencies)
 
 ## What it monitors
@@ -24,7 +24,7 @@ repository, `hermes-monitor`.
 | Goals & loops | stalled goals, expired wait barriers, resume failures, `/loop` and cron tickers |
 | Dispatch guard | unauthorized claims, auto-decompose churn, unintended workers, config drift |
 | Worktrees | orphaned, lost, or abnormally cleaned worktrees; stale worktree registry entries |
-| Resources | DB/WAL sizes, disk free, log sizes, gateway CPU/RSS |
+| Resources | host load + gateway CPU/RSS (per pid), host memory totals, per-home disk free (bytes + percent), DB/WAL sizes, `profiles/`·`logs/`·`cache/` subtree sizes, per-profile log sizes |
 
 Board visibility is an explicit allowlist (`boards.include` / `boards.exclude`, fnmatch
 slug patterns, empty by default): a board that is not named is never opened, counted, or
@@ -58,6 +58,13 @@ state only in its plugin data dir or private temp dirs.
   that channel reports `unknown` + `E_PLATFORM_UNSUPPORTED` instead of looking idle.
 - **Git** — `git worktree list --porcelain` against repositories that board workspaces point
   at. Never `git worktree prune`, add, or remove.
+- **Resource health (§5.6)** — `os.getloadavg()`; per-pid `ps -o pid=,rss=,pcpu=` for the
+  gateway pids already resolved from `gateway.pid`/`gateway.lock`; host RAM totals from
+  `/proc/meminfo` (Linux) or the optional read-only `hw.memsize` probe on macOS, which is
+  skipped when the binary is absent; `os.statvfs()` for each home's volume; a bounded
+  `os.walk` of `profiles/`, `logs/` and `cache/` (`followlinks=False`, no FIFO/socket reads,
+  ~200k-entry budget). The subtree-size cache lives in memory for the process lifetime and
+  is never written to disk.
 - **Remote hosts** — a content-hash-pinned `fleetwatch.pyz` may be uploaded to
   `~/.cache/fleetwatch/` on allowlisted hosts over SSH and executed there (`python3 <pyz>
   --json`) with a dedicated read-only key. Optional HTTP reads are GET-only against a loopback
@@ -87,6 +94,11 @@ homes:
 boards:
   include: ["hermes-maint"]   # fnmatch slug patterns; empty = no board is surfaced
   exclude: []                 # wins over include
+resources:                    # §5.6 collection budgets (not detector thresholds)
+  disk_free_min_bytes: 5368709120   # 5 GiB: marks value.below_minimum
+  min_free_percent: 5.0             # marks value.below_minimum too
+  du_cache_ttl_s: 300               # in-memory only; never written to disk
+  du_max_entries: 200000            # walk cap; over it ⇒ ok + partial + reason
 ```
 
 `--board SLUG` adds a pattern for a single run; `config_echo` in every snapshot reports the

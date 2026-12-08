@@ -117,6 +117,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     and 200/201 s boundaries, stable-id/dedupe, host-unknown suppression, and CLI/schema
     coverage.
 
+- **M2b — resource health (§5.6, Owner mandate 2026-12-09: CPU, memory and disk-free are
+  surfaced).** Four envelopes per home, every number either measured or explicitly
+  `unknown` — never empty-as-health.
+  - `core.resources` (§5.6) — `resources.cpu`: `os.getloadavg()` plus per-pid
+    `ps -o pid=,rss=,pcpu=` for the live gateway pids `core.gateway` already resolved
+    (the same pid list as `gateway.topology`, never a second scan). `resources.memory`:
+    gateway pid-tree RSS from that same `ps` read, plus host totals from `/proc/meminfo`
+    (Linux) or the optional read-only `hw.memsize` probe (macOS); an absent probe degrades
+    the host-total channel to `unknown` and the envelope still reports RSS (§7 invariant 1).
+    `resources.disk`: `os.statvfs()` per home volume (total/free/used bytes, free percent)
+    with `value.below_minimum` against the configured minimum. `resources.usage`: a bounded
+    `os.walk` du of `profiles/`, `logs/`, `cache/` (`followlinks=False`, FIFOs/sockets
+    skipped by mode, unreadable dirs or the ~200k-entry cap ⇒ `ok` + `value.partial` +
+    reason), `state.db` + WAL sizes, per-profile log sizes, and a metadata-only
+    `skills/.usage.json` summary.
+  - `core.proc` (§7 invariant 1) — the argv allowlist grows one read-only probe:
+    `sysctl -n hw.memsize` only, guarded by `ALLOWED_SYSCTL_KEYS`. The literal `sysctl` is
+    AST-confined to `core/proc.py`; `read_hw_memsize()` returns `None` on any failure so
+    callers skip rather than fail.
+  - `core.config` (§6.4) — `resources:` block with `disk_free_min_bytes` (5 GiB),
+    `min_free_percent` (5 %), `du_cache_ttl_s` (300) and `du_max_entries` (200 000);
+    unknown keys and out-of-range values are still rejected with field paths.
+  - The du cache is **in-memory for the process lifetime only** — no cache file is ever
+    written, preserving the zero-writes claim.
+  - Resource findings: §5.6 names no detector id, so a disk below the minimum marks
+    `value.below_minimum` (envelope stays `ok`) instead of inventing an N5; resource
+    verdicts land in M3 or per DESIGN.
+  - `schema/fleet_resources.json` publishes `cpu|memory|disk|usage`; `fleet_status`
+    payload keys gain `resources`.
+  - Tests: 387 -> 431, adding hermetic `ps`/`hw.memsize`/`/proc/meminfo`/`statvfs`
+    doubles, the entry-budget cap, symlink-loop and FIFO safety, unreadable-dir `partial`,
+    in-memory cache TTL behaviour, config rejection, and the `sysctl` AST confinement.
+
 ### Changed
 
 - README status now reads "M1 complete pending review (core engine + collectors)".

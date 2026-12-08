@@ -27,6 +27,7 @@ __all__ = [
     "NodeConfig",
     "PollCfg",
     "RedactionCfg",
+    "ResourcesCfg",
     "ThresholdsCfg",
     "load_json_file",
 ]
@@ -126,6 +127,44 @@ class ThresholdsCfg:
 
 
 @dataclass(frozen=True)
+class ResourcesCfg:
+    """Resource-collection knobs (DESIGN §5.6, M2b [OW]).
+
+    Owner mandate 2026-12-09: CPU, memory and disk-free must be surfaced. These are
+    collection budgets, not detector thresholds: a disk below the minimum flips
+    ``resources.disk.value.below_minimum`` (the envelope stays ``ok``) because DESIGN
+    §5.6 names no detector id for it; resource *findings* land in M3 or per DESIGN.
+    """
+
+    #: Warn when a home's volume has less than this many bytes free (default 5 GiB).
+    disk_free_min_bytes: int = 5 * 1024**3
+    #: Warn when free space is below this fraction of the volume (default 5 %).
+    min_free_percent: float = 5.0
+    #: Reuse an in-memory subtree-size result for this long (never written to disk).
+    du_cache_ttl_s: int = 300
+    #: Hard cap on filesystem entries visited per ``du`` walk (~17 GB trees observed).
+    du_max_entries: int = 200_000
+
+    def __post_init__(self) -> None:
+        if self.disk_free_min_bytes < 0:
+            raise ConfigError("$.resources.disk_free_min_bytes must be >= 0")
+        if not 0.0 <= self.min_free_percent <= 100.0:
+            raise ConfigError("$.resources.min_free_percent must be between 0 and 100")
+        if self.du_cache_ttl_s < 0:
+            raise ConfigError("$.resources.du_cache_ttl_s must be >= 0")
+        if self.du_max_entries <= 0:
+            raise ConfigError("$.resources.du_max_entries must be > 0")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "disk_free_min_bytes": self.disk_free_min_bytes,
+            "min_free_percent": self.min_free_percent,
+            "du_cache_ttl_s": self.du_cache_ttl_s,
+            "du_max_entries": self.du_max_entries,
+        }
+
+
+@dataclass(frozen=True)
 class JournalCfg:
     """Journal/rotation knobs (DESIGN §6.4); writable only in tool state, never Hermes."""
 
@@ -197,6 +236,7 @@ class Config:
     boards: BoardScope = field(default_factory=BoardScope)
     poll: PollCfg = field(default_factory=PollCfg)
     thresholds: ThresholdsCfg = field(default_factory=ThresholdsCfg)
+    resources: ResourcesCfg = field(default_factory=ResourcesCfg)
     journal: JournalCfg = field(default_factory=JournalCfg)
     http: HttpCfg = field(default_factory=HttpCfg)
     redaction: RedactionCfg = field(default_factory=RedactionCfg)
@@ -208,6 +248,7 @@ class Config:
             "boards": self.boards.to_dict(),
             "poll": self.poll.to_dict(),
             "thresholds": self.thresholds.to_dict(),
+            "resources": self.resources.to_dict(),
             "journal": self.journal.to_dict(),
             "http": self.http.to_dict(),
             "redaction": self.redaction.to_dict(),
@@ -237,6 +278,7 @@ class Config:
             boards=_parse_section(BoardScope, data.get("boards", {}), "boards"),
             poll=_parse_section(PollCfg, data.get("poll", {}), "poll"),
             thresholds=_parse_section(ThresholdsCfg, data.get("thresholds", {}), "thresholds"),
+            resources=_parse_section(ResourcesCfg, data.get("resources", {}), "resources"),
             journal=_parse_section(JournalCfg, data.get("journal", {}), "journal"),
             http=_parse_section(HttpCfg, data.get("http", {}), "http"),
             redaction=_parse_section(RedactionCfg, data.get("redaction", {}), "redaction"),
@@ -269,6 +311,7 @@ _CONFIG_KEYS: Final = (
     "boards",
     "poll",
     "thresholds",
+    "resources",
     "journal",
     "http",
     "redaction",
@@ -296,6 +339,12 @@ _THRESHOLD_KEYS: Final = (
     "aggressive_cleanup_older_than_hours",
 )
 _JOURNAL_KEYS: Final = ("path", "daily_retention_days", "node_timeout_s")
+_RESOURCES_KEYS: Final = (
+    "disk_free_min_bytes",
+    "min_free_percent",
+    "du_cache_ttl_s",
+    "du_max_entries",
+)
 _HTTP_KEYS: Final = ("host", "port")
 _REDACTION_KEYS: Final = ("extra_patterns", "extra_patterns_file")
 _BOARD_KEYS: Final = ("include", "exclude")
@@ -303,6 +352,7 @@ _SECTION_KEYS: Final = {
     "boards": _BOARD_KEYS,
     "poll": _POLL_KEYS,
     "thresholds": _THRESHOLD_KEYS,
+    "resources": _RESOURCES_KEYS,
     "journal": _JOURNAL_KEYS,
     "http": _HTTP_KEYS,
     "redaction": _REDACTION_KEYS,
