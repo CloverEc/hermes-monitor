@@ -12,7 +12,7 @@ for remote ones such as ChatGPT). Distributed as the Python package `hermes-flee
 repository, `hermes-monitor`.
 
 - **License:** MIT
-- **Status:** M1 in progress (core engine)
+- **Status:** M1 complete pending review (core engine + collectors)
 - **Python:** 3.10+ (stdlib only; no runtime dependencies)
 
 ## What it monitors
