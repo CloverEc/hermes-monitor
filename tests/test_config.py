@@ -137,8 +137,9 @@ def test_float_rejects_string() -> None:
 
 def test_orphan_override_accepts_none_and_int() -> None:
     assert (
-        Config.from_mapping(minimal(thresholds={"orphan_retention_override_days": None}))
-        .thresholds.orphan_retention_override_days
+        Config.from_mapping(
+            minimal(thresholds={"orphan_retention_override_days": None})
+        ).thresholds.orphan_retention_override_days
         is None
     )
     cfg = Config.from_mapping(minimal(thresholds={"orphan_retention_override_days": 7}))
@@ -231,9 +232,7 @@ def test_boards_scope_defaults_to_include_nothing() -> None:
 
 def test_boards_scope_patterns_and_exclude() -> None:
     cfg = Config.from_mapping(
-        minimal(
-            boards={"include": ["hermes-*", "default"], "exclude": ["hermes-scratch"]}
-        )
+        minimal(boards={"include": ["hermes-*", "default"], "exclude": ["hermes-scratch"]})
     )
     assert cfg.boards.matches("hermes-maint") is True
     assert cfg.boards.matches("default") is True

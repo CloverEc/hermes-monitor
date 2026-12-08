@@ -117,9 +117,7 @@ def test_worker_env_linux_scan_failure_is_reported(monkeypatch, home: Path, tmp_
     assert "ps exited 1" in env["reason"]
 
 
-PS_CLAIM_OUTPUT = (
-    "  111 02:00:00 /usr/bin/python -m worker HERMES_KANBAN_BOARD=alpha\n"
-)
+PS_CLAIM_OUTPUT = "  111 02:00:00 /usr/bin/python -m worker HERMES_KANBAN_BOARD=alpha\n"
 
 
 def test_worker_env_enriches_claims_by_pid(monkeypatch, home: Path, tmp_path: Path) -> None:
@@ -130,9 +128,7 @@ def test_worker_env_enriches_claims_by_pid(monkeypatch, home: Path, tmp_path: Pa
     env = guard["worker_env"]
     assert env["state"] == "ok"
     assert env["value"]["enriched"] == 1
-    alpha = [
-        row for row in guard["worker_processes"]["value"]["workers"] if row["pid"] == 111
-    ][0]
+    alpha = [row for row in guard["worker_processes"]["value"]["workers"] if row["pid"] == 111][0]
     assert alpha["command_name"] == "python"
     assert alpha["age_s"] == 7200
     assert "HERMES_KANBAN_BOARD" not in str(alpha)
@@ -142,9 +138,7 @@ def test_worker_env_ps_seam_beats_platform(monkeypatch) -> None:
     import hermes_fleetwatch.core.dispatch_guard as guard_mod
 
     monkeypatch.setattr(guard_mod.sys, "platform", "linux")
-    processes, error, source = guard_mod._scan_process_table(
-        lambda argv: (0, PS_OUTPUT)
-    )
+    processes, error, source = guard_mod._scan_process_table(lambda argv: (0, PS_OUTPUT))
     assert error is None
     assert source == "ps -axeww"
     assert [row["board"] for row in processes] == ["alpha", "unknownboard"]

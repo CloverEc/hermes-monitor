@@ -139,9 +139,7 @@ class BoardData:
         }
 
 
-def read_current_slug(
-    home: str | Path, *, kanban_home: str | Path | None = None
-) -> str | None:
+def read_current_slug(home: str | Path, *, kanban_home: str | Path | None = None) -> str | None:
     """Return the slug in ``<root>/kanban/current``; ``None`` when absent/invalid."""
     root = Path(kanban_home) if kanban_home is not None else Path(home)
     try:
@@ -243,28 +241,46 @@ def read_board(
                 tasks=_failed("kanban.tasks", source, code, db.reason, read_at, state),
                 runs=_failed("kanban.runs", source, code, db.reason, read_at, state),
                 events=_failed("kanban.events", source, code, db.reason, read_at, state),
-                comments=_failed(
-                    "kanban.comments", source, code, db.reason, read_at, state
-                ),
-                freshness=_failed(
-                    "kanban.freshness", source, code, db.reason, read_at, state
-                ),
+                comments=_failed("kanban.comments", source, code, db.reason, read_at, state),
+                freshness=_failed("kanban.freshness", source, code, db.reason, read_at, state),
                 read_at=read_at,
             )
 
         conn = db.conn
         try:
             tasks = _read_rows(
-                conn, "kanban.tasks", "tasks", TASK_FIELDS, "created_at", since_ts, limit,
-                source, read_at, normalize_status=True,
+                conn,
+                "kanban.tasks",
+                "tasks",
+                TASK_FIELDS,
+                "created_at",
+                since_ts,
+                limit,
+                source,
+                read_at,
+                normalize_status=True,
             )
             runs = _read_rows(
-                conn, "kanban.runs", "task_runs", RUN_FIELDS, "started_at", since_ts, limit,
-                source, read_at,
+                conn,
+                "kanban.runs",
+                "task_runs",
+                RUN_FIELDS,
+                "started_at",
+                since_ts,
+                limit,
+                source,
+                read_at,
             )
             events = _read_rows(
-                conn, "kanban.events", "task_events", EVENT_FIELDS, "created_at", since_ts,
-                limit, source, read_at,
+                conn,
+                "kanban.events",
+                "task_events",
+                EVENT_FIELDS,
+                "created_at",
+                since_ts,
+                limit,
+                source,
+                read_at,
             )
             comments = _read_comments(conn, source, read_at)
             freshness = _freshness(
@@ -420,9 +436,7 @@ def _read_rows(
         value=payload,
         state="ok",
         source=source,
-        reason=(
-            f"truncated to {len(values)} of {total} rows" if truncated else "read succeeded"
-        ),
+        reason=(f"truncated to {len(values)} of {total} rows" if truncated else "read succeeded"),
         read_at=read_at,
     )
 

@@ -98,6 +98,8 @@ def test_every_snapshot_state_is_in_the_enum(home: Path, tmp_path: Path) -> None
         # Envelope-level legality sweep (DESIGN §3.3, RV-M1 R-B2-2): every emitted pair
         # must be one the published matrix allows.
         assert item["state"] in legal_states(item["code"]), item
+
+
 def test_healthy_snapshot_is_exit_zero(home: Path, tmp_path: Path) -> None:
     snap = collect_local(_cfg(home), tmp_root=tmp_path / "scratch")
     assert not has_unreachable(snap)
@@ -186,9 +188,7 @@ def test_cli_refuses_without_homes(capsys: pytest.CaptureFixture[str]) -> None:
 
 def test_out_of_scope_board_never_appears(home: Path, tmp_path: Path) -> None:
     """RV-M1 R-B4-1: a board that is not included leaves no trace in the snapshot."""
-    cfg = Config.from_mapping(
-        {"homes": [str(home)], "boards": {"include": ["alpha"]}}
-    )
+    cfg = Config.from_mapping({"homes": [str(home)], "boards": {"include": ["alpha"]}})
     snap = collect_local(cfg, tmp_root=tmp_path / "scratch")
     assert set(snap.boards) == {"alpha"}
     # The fixture's current pointer names `alpha`, which is in scope and echoed.
@@ -261,18 +261,14 @@ def test_cli_missing_home_is_config_error(
     assert "does not exist" in capsys.readouterr().err
 
 
-def test_cli_bad_config_is_config_error(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
+def test_cli_bad_config_is_config_error(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     config = tmp_path / "config.json"
     config.write_text("{not json", encoding="utf-8")
     assert main(["snapshot", "--config", str(config)]) == EXIT_CONFIG
     assert "invalid JSON" in capsys.readouterr().err
 
 
-def test_cli_partial_exit(
-    home: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
+def test_cli_partial_exit(home: Path, capsys: pytest.CaptureFixture[str]) -> None:
     (home / "kanban" / "boards" / "alpha" / "kanban.db").unlink()
     assert main(["snapshot", "--homes", str(home), "--json", "--board", "*"]) == EXIT_PARTIAL
     payload = json.loads(capsys.readouterr().out)

@@ -120,8 +120,7 @@ def collect_state(
     loops: list[dict[str, Any]] = []
     files: list[dict[str, Any]] = []
     db_paths = [(None, root / "state.db")] + [
-        (profile.name, profile / "state.db")
-        for profile in _profile_dirs(root)
+        (profile.name, profile / "state.db") for profile in _profile_dirs(root)
     ]
 
     for profile, path in db_paths:
@@ -153,8 +152,9 @@ def collect_state(
             empty_reason="zero loop:* rows in readable state_meta tables",
             read_at=read_at,
         ),
-        "cron": collect_cron(root, cfg, now=read_at, tmp_root=tmp_root,
-                             copy_small_max_bytes=copy_small_max_bytes),
+        "cron": collect_cron(
+            root, cfg, now=read_at, tmp_root=tmp_root, copy_small_max_bytes=copy_small_max_bytes
+        ),
     }
 
 
@@ -222,24 +222,18 @@ def _read_state_db(
         key_text = str(key)
         if key_text.startswith("goal:"):
             goals.append(
-                parse_goal_row(
-                    key_text, value, profile=profile, read_at=read_at
-                ).to_dict()
+                parse_goal_row(key_text, value, profile=profile, read_at=read_at).to_dict()
             )
         elif key_text.startswith("loop:"):
             loops.append(
-                parse_loop_row(
-                    key_text, value, profile=profile, read_at=read_at
-                ).to_dict()
+                parse_loop_row(key_text, value, profile=profile, read_at=read_at).to_dict()
             )
     row["goals"] = len(goals)
     row["loops"] = len(loops)
     return row, goals, loops
 
 
-def parse_goal_row(
-    key: str, raw: Any, *, profile: str | None, read_at: int
-) -> GoalSignals:
+def parse_goal_row(key: str, raw: Any, *, profile: str | None, read_at: int) -> GoalSignals:
     """Parse one ``goal:<sid>`` value, tolerating missing keys and bad JSON."""
     session_id = key.partition(":")[2]
     data, err = _decode_state_json(raw)
@@ -269,9 +263,7 @@ def parse_goal_row(
     )
 
 
-def parse_loop_row(
-    key: str, raw: Any, *, profile: str | None, read_at: int
-) -> LoopSignals:
+def parse_loop_row(key: str, raw: Any, *, profile: str | None, read_at: int) -> LoopSignals:
     """Parse one ``loop:<sid>`` value, tolerating missing keys and bad JSON."""
     _ = profile
     session_id = key.partition(":")[2]
@@ -381,9 +373,7 @@ def _cron_row(
     row["ticker_heartbeat"] = _read_ticker_heartbeat(
         cron_dir / "ticker_heartbeat", read_at, pid_alive
     )
-    row["ticker_last_success"] = _read_epoch_marker(
-        cron_dir / "ticker_last_success", read_at
-    )
+    row["ticker_last_success"] = _read_epoch_marker(cron_dir / "ticker_last_success", read_at)
     row["executions"] = _read_executions(
         cron_dir / "executions.db",
         read_at=read_at,
@@ -426,9 +416,7 @@ def _read_jobs(path: Path, read_at: int) -> dict[str, Any]:
     return result
 
 
-def _read_ticker_heartbeat(
-    path: Path, read_at: int, pid_alive: Any
-) -> dict[str, Any]:
+def _read_ticker_heartbeat(path: Path, read_at: int, pid_alive: Any) -> dict[str, Any]:
     result: dict[str, Any] = {
         "path": str(path),
         "exists": path.is_file(),
@@ -563,9 +551,7 @@ def _aggregate(
                 read_at=read_at,
             )
         if unreachable:
-            details = "; ".join(
-                f"{row['path']}: {row['reason']}" for row in unreachable[:3]
-            )
+            details = "; ".join(f"{row['path']}: {row['reason']}" for row in unreachable[:3])
             return envelope(
                 signal,
                 value=value,
@@ -612,11 +598,7 @@ def _profile_dirs(root: Path) -> list[Path]:
         entries = sorted(profiles.iterdir(), key=lambda item: item.name)
     except OSError:
         return []
-    return [
-        entry
-        for entry in entries
-        if entry.is_dir() and not entry.name.endswith(".deleted")
-    ]
+    return [entry for entry in entries if entry.is_dir() and not entry.name.endswith(".deleted")]
 
 
 def _decode_state_json(raw: Any) -> tuple[dict[str, Any] | None, str | None]:

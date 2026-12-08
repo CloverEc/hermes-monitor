@@ -187,9 +187,7 @@ def _board_worktrees(
             if repo is not None:
                 by_repo.setdefault(repo, []).append(fact)
         for repo, group in sorted(by_repo.items(), key=lambda item: str(item[0])):
-            row["repos"].append(
-                _apply_git_facts(repo, group, run=run, read_at=read_at)
-            )
+            row["repos"].append(_apply_git_facts(repo, group, run=run, read_at=read_at))
 
     row["workspaces"] = [
         {
@@ -423,12 +421,9 @@ def _task_workspaces(
             )
         try:
             db.conn.row_factory = sqlite3.Row
-            cursor = db.conn.execute(
-                f"SELECT * FROM task_workspaces LIMIT {_TASK_WORKSPACE_LIMIT}"
-            )
+            cursor = db.conn.execute(f"SELECT * FROM task_workspaces LIMIT {_TASK_WORKSPACE_LIMIT}")
             rows = [
-                {key: _redact_cell(row[key]) for key in row.keys()}
-                for row in cursor.fetchall()
+                {key: _redact_cell(row[key]) for key in row.keys()} for row in cursor.fetchall()
             ]
         except sqlite3.Error as exc:
             return (
@@ -470,11 +465,7 @@ def _path_age(path: Path, read_at: int) -> int:
 def scan_worktrees(board_dir: Path, *, now: int | None = None) -> dict[str, Any]:
     """List a workspaces directory (kept for the M1 stub signature)."""
     read_at = int(time.time()) if now is None else int(now)
-    entries = (
-        sorted(board_dir.iterdir(), key=lambda item: item.name)
-        if board_dir.is_dir()
-        else []
-    )
+    entries = sorted(board_dir.iterdir(), key=lambda item: item.name) if board_dir.is_dir() else []
     return {
         "workspaces_dir": str(board_dir),
         "workspaces_dir_exists": board_dir.is_dir(),

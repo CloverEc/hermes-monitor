@@ -72,8 +72,7 @@ def test_unclassified_lines_are_not_anomalies(tmp_path: Path) -> None:
 def test_tail_cap_bounds_bytes_read(tmp_path: Path) -> None:
     home = tmp_path / "h"
     body = "\n".join(
-        f"2026-12-09 00:00:{i:02d},000 ERROR [s] hermes.auth: 401 token expired"
-        for i in range(40)
+        f"2026-12-09 00:00:{i:02d},000 ERROR [s] hermes.auth: 401 token expired" for i in range(40)
     )
     write_log(home / "logs" / "errors.log", [body])
     logs = collect_logs(home, _cfg(home), now=int(time.time()), max_bytes=300)

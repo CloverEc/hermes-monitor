@@ -288,9 +288,7 @@ def read_tail(path: Path, *, max_bytes: int = DEFAULT_MAX_BYTES) -> tuple[str, i
     return raw.decode("utf-8", errors="replace"), len(raw), truncated
 
 
-def parse_log_records(
-    text: str, *, path: Path, profile: str | None = None
-) -> list[LogRecord]:
+def parse_log_records(text: str, *, path: Path, profile: str | None = None) -> list[LogRecord]:
     """Parse log text into records, attaching untimestamped continuation lines."""
     records: list[LogRecord] = []
     current: LogRecord | None = None

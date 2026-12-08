@@ -145,12 +145,8 @@ def collect_dispatch_guard(
             continue
         tasks = rows_of(data.tasks)
         events = rows_of(data.events)
-        evidence.extend(
-            _claims_without_assign(board, tasks, events, node=node)
-        )
-        auto_rows.extend(
-            _auto_decomposed(board, tasks, since=read_at - max(0, int(since_s)))
-        )
+        evidence.extend(_claims_without_assign(board, tasks, events, node=node))
+        auto_rows.extend(_auto_decomposed(board, tasks, since=read_at - max(0, int(since_s))))
         worker_claims.extend(_worker_claims(board, tasks, pid_alive=pid_alive, node=node))
         _attach_parents(board, auto_rows, tmp_root=tmp_root)
 
@@ -249,9 +245,7 @@ def _attach_parents(
         if not db.ok or db.conn is None or not table_has(db.conn, "task_links"):
             return
         try:
-            parents = db.conn.execute(
-                "SELECT parent_id, child_id FROM task_links"
-            ).fetchall()
+            parents = db.conn.execute("SELECT parent_id, child_id FROM task_links").fetchall()
         except sqlite3.Error:
             return
     for parent, child in parents:
@@ -510,8 +504,7 @@ def _scan_process_table(
     # macOS has no /proc; an injected run() also forces the ps path on any host so
     # the scan can be tested deterministically (the real Linux path stays /proc).
     if sys.platform == "darwin" or run is not run_argv:
-        rc, out = run(
-            ["ps", "-axeww", "-o", "pid=,etime=,command="])
+        rc, out = run(["ps", "-axeww", "-o", "pid=,etime=,command="])
         if rc != 0:
             return [], f"ps exited {rc}", "ps -axeww"
         return parse_ps_env(out), None, "ps -axeww"
@@ -533,9 +526,7 @@ def _scan_process_table(
             if board is None:
                 continue
             name = _proc_comm(entry)
-            processes.append(
-                {"pid": pid, "board": board, "age_s": None, "command_name": name}
-            )
+            processes.append({"pid": pid, "board": board, "age_s": None, "command_name": name})
         return processes, None, "/proc/*/environ"
     return [], f"unsupported platform {sys.platform!r}; process scan skipped", "n/a"
 
@@ -554,9 +545,7 @@ def parse_ps_env(output: str) -> list[dict[str, Any]]:
         if board is None:
             continue
         name = _command_name(command)
-        processes.append(
-            {"pid": pid, "board": board, "age_s": age_s, "command_name": name}
-        )
+        processes.append({"pid": pid, "board": board, "age_s": age_s, "command_name": name})
     return processes
 
 

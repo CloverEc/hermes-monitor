@@ -168,18 +168,14 @@ def collect_local(
         with tempfile.TemporaryDirectory(
             prefix=f"{TEMP_DIR_PREFIX}snapshot-", dir=str(root)
         ) as scratch:
-            nodes = [
-                _collect_home(cfg, home_path, Path(scratch), read_at) for home_path in homes
-            ]
+            nodes = [_collect_home(cfg, home_path, Path(scratch), read_at) for home_path in homes]
     finally:
         if scratch_owner is not None:
             scratch_owner.cleanup()
 
     if len(nodes) == 1:
         return nodes[0]
-    return LocalFleetSnapshot(
-        nodes=nodes, config_echo=_safe_config(cfg, homes), read_at=read_at
-    )
+    return LocalFleetSnapshot(nodes=nodes, config_echo=_safe_config(cfg, homes), read_at=read_at)
 
 
 def iter_envelopes(snapshot: Snapshot) -> Iterator[dict[str, Any]]:

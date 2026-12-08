@@ -45,9 +45,7 @@ def _envelope(signal: str, state: str, reason: str, code: str | None) -> dict[st
 
 def main(argv: Sequence[str] | None = None) -> int:
     """Print the shim placeholder envelope; exits 0 so probe ladders can be rehearsed."""
-    payload = _envelope(
-        "shim", "unknown", "collector shim arrives in M4", "E_PARTIAL_NODE"
-    )
+    payload = _envelope("shim", "unknown", "collector shim arrives in M4", "E_PARTIAL_NODE")
     print(json.dumps(payload, sort_keys=True))
     return 0
 

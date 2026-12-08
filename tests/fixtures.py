@@ -622,8 +622,7 @@ def _write_profiles(home: Path, now: int) -> None:
                 "  Traceback (most recent call last): continuation line attached",
                 f"{_fmt_ts(now - 200)} WARNING [sess-1] hermes.transport: connect "
                 "ConnectError('') host refused",
-                f"{_fmt_ts(now - 100)} ERROR [sess-1] hermes.auth: oauth refresh 403 "
-                "forbidden",
+                f"{_fmt_ts(now - 100)} ERROR [sess-1] hermes.auth: oauth refresh 403 forbidden",
                 f"{_fmt_ts(now - 50)} INFO [sess-1] hermes.cron: tick ok",
                 f"{_fmt_ts(now - 40)} WARNING [sess-1] hermes.gateway: rate limit hit, retry",
             ]
@@ -681,4 +680,3 @@ def write_log(path: Path, lines: list[str]) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return path
-

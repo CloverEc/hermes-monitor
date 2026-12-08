@@ -32,6 +32,7 @@ __all__ = [
     "legal_states",
 ]
 
+
 class FleetwatchError(Exception):
     """A guard rail fired: the requested operation is outside the read-only contract.
 

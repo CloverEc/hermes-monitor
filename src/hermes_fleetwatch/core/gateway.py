@@ -256,9 +256,7 @@ def _ps_start_time(pid: int, run: RunFn) -> str | None:
     return _normalize_lstart(out)
 
 
-def _start_time_verdict(
-    pid: int, recorded: float | None, run: RunFn
-) -> tuple[bool | None, str]:
+def _start_time_verdict(pid: int, recorded: float | None, run: RunFn) -> tuple[bool | None, str]:
     """Compare the recorded start time with the live process's (RV-M1 R-B3-1).
 
     Returns ``(True, ...)`` on a match, ``(False, ...)`` when the pid now belongs to a
@@ -827,9 +825,7 @@ def _consensus(
             "fresh_count": len(names),
         }
 
-    claimed_pids = sorted(
-        pid for pid in live_pids if per_gateway[str(pid)]["verdict"] == "running"
-    )
+    claimed_pids = sorted(pid for pid in live_pids if per_gateway[str(pid)]["verdict"] == "running")
     value: dict[str, Any] = {
         "state": "running" if live_pids and len(claimed_pids) == len(live_pids) else "unknown",
         "pid": claimed_pids[0] if len(claimed_pids) == 1 and len(live_pids) == 1 else None,
@@ -847,14 +843,10 @@ def _consensus(
 
     if value["state"] == "running":
         if len(live_pids) == 1:
-            reason = (
-                f"pid {live_pids[0]} confirmed by "
-                f"{value['signal_count']} fresh signals"
-            )
+            reason = f"pid {live_pids[0]} confirmed by {value['signal_count']} fresh signals"
         else:
-            reason = (
-                "every live gateway reached consensus: "
-                + ", ".join(f"pid {pid}" for pid in live_pids)
+            reason = "every live gateway reached consensus: " + ", ".join(
+                f"pid {pid}" for pid in live_pids
             )
         return envelope(
             "gateway.consensus",
@@ -869,18 +861,12 @@ def _consensus(
         reason = "no live gateway pid carries any liveness signal"
     elif claimed_pids:
         silent = [pid for pid in live_pids if pid not in claimed_pids]
-        reason = (
-            "consensus is per gateway; pid(s) below two fresh agreeing signals: "
-            + ", ".join(
-                f"{pid} ({per_gateway[str(pid)]['fresh_count']} signal(s))" for pid in silent
-            )
+        reason = "consensus is per gateway; pid(s) below two fresh agreeing signals: " + ", ".join(
+            f"{pid} ({per_gateway[str(pid)]['fresh_count']} signal(s))" for pid in silent
         )
     else:
-        reason = (
-            "fewer than two fresh agreeing signals for any live pid: "
-            + ", ".join(
-                f"{pid}={per_gateway[str(pid)]['signals']}" for pid in live_pids
-            )
+        reason = "fewer than two fresh agreeing signals for any live pid: " + ", ".join(
+            f"{pid}={per_gateway[str(pid)]['signals']}" for pid in live_pids
         )
     return envelope(
         "gateway.consensus",
