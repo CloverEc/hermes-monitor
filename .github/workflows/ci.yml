@@ -1,0 +1,83 @@
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    name: lint (ruff + mypy)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+          enable-cache: true
+      - name: Install dependencies
+        run: uv sync --extra dev
+      - name: ruff
+        run: uv run ruff check .
+      - name: mypy (core is fully typed)
+        run: uv run mypy src/hermes_fleetwatch
+
+  test:
+    name: test (${{ matrix.os }}, py${{ matrix.python }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        python: ["3.11", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: ${{ matrix.python }}
+          enable-cache: true
+      - name: Install dependencies
+        run: uv sync --extra dev --python ${{ matrix.python }}
+      - name: pytest
+        run: uv run pytest -q
+
+  build-pyz:
+    name: build-pyz
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+          enable-cache: true
+      - name: Install dependencies
+        run: uv sync --extra dev
+      - name: Build fleetwatch.pyz
+        run: uv run python scripts/build_pyz.py dist/fleetwatch.pyz
+      - name: Execute fleetwatch.pyz
+        run: python3 dist/fleetwatch.pyz --json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fleetwatch-pyz
+          path: dist/fleetwatch.pyz
+          if-no-files-found: error
+          retention-days: 14
+
+  # TODO(M1): replace this placeholder with the real rehearsal from DESIGN §9.6 — throwaway
+  # key, `ssh localhost`, run the pyz against a fixture HERMES_HOME, and assert the
+  # no-`-shm` tier-3 copy path works on Linux. Disabled until the collector exists.
+  ssh-localhost-stub:
+    name: ssh-localhost (stub, M1)
+    if: false
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Placeholder
+        run: echo "SSH shim rehearsal arrives in M1 (DESIGN §9.6)."
