@@ -64,8 +64,7 @@
         "E_PARSE",
         "E_STALE_BUDGET",
         "E_JOURNAL_FULL",
-        "E_PARTIAL_NODE",
-        null
+        "E_PARTIAL_NODE"
       ]
     },
     "redactions": {
