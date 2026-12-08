@@ -6,6 +6,7 @@ import json
 import os
 import time
 from pathlib import Path
+from typing import Any
 
 from hermes_fleetwatch.core.config import Config
 from hermes_fleetwatch.core.gateway import collect_gateway
@@ -259,6 +260,91 @@ def test_topology_multi_gateway_for_distinct_pids(tmp_path: Path) -> None:
     # Consensus stays per-pid; it never merges claims across gateways.
     claims = gw["gateway.consensus"]["value"]["claims"]
     assert set(claims) == {"111", "222"}
+
+
+def _retarget(home: Path, pid: int) -> None:
+    """Point every pid-bearing gateway artefact at ``pid`` (fixture surgery)."""
+    for rel in (
+        "gateway.pid",
+        "state/gateway.heartbeat",
+        "state/gateway.lifecycle.json",
+    ):
+        path = home / rel
+        data = json.loads(path.read_text(encoding="utf-8"))
+        data["pid"] = pid
+        path.write_text(json.dumps(data), encoding="utf-8")
+
+
+def _two_gateway_home(tmp_path: Path, *, extra_lock: bool = True) -> Path:
+    from tests.fixtures import build_hermes_home
+
+    home = build_hermes_home(tmp_path / "h", now=int(time.time()))
+    _retarget(home, 111)
+    (home / "profiles" / "maint" / "gateway.lock").write_text(
+        json.dumps({"pid": 222, "kind": "gateway", "start_time": 1}), encoding="utf-8"
+    )
+    if extra_lock:
+        (home / "profiles" / "chief").mkdir(parents=True, exist_ok=True)
+        (home / "profiles" / "chief" / "gateway.lock").write_text(
+            json.dumps({"pid": 222, "kind": "gateway", "start_time": 1}),
+            encoding="utf-8",
+        )
+    return home
+
+
+def _collect_two(tmp_path: Path, home: Path, pids: tuple[int, ...] = (111, 222)) -> dict[str, Any]:
+    return collect_gateway(
+        home,
+        _cfg(home),
+        now=int(time.time()),
+        tmp_root=tmp_path / "s",
+        pid_alive=lambda pid: pid in pids,
+        run=lambda argv: (1, ""),
+    )
+
+
+def test_consensus_is_per_gateway_and_all_must_agree(tmp_path: Path) -> None:
+    """RV-M1 R-B3-2: two live gateways, both confirmed, is ok — not a blanket unknown."""
+    home = _two_gateway_home(tmp_path)
+    consensus = _collect_two(tmp_path, home)["gateway.consensus"]
+    assert consensus["state"] == "ok", consensus["reason"]
+    per = consensus["value"]["per_gateway"]
+    assert set(per) == {"111", "222"}
+    assert per["111"]["verdict"] == "running"
+    assert per["222"]["verdict"] == "running"
+    assert per["222"]["signals"] == ["gateway.lock:chief", "gateway.lock:maint"]
+    assert per["111"]["fresh_count"] >= 2
+    # Multi-gateway: no single pid represents the host.
+    assert consensus["value"]["pid"] is None
+    assert consensus["value"]["topology"] == "multi-gateway"
+
+
+def test_consensus_names_the_failing_gateway(tmp_path: Path) -> None:
+    """One gateway at consensus, one silent => not ok, and the silent pid is named."""
+    home = _two_gateway_home(tmp_path, extra_lock=False)
+    consensus = _collect_two(tmp_path, home)["gateway.consensus"]
+    assert consensus["state"] == "unknown"
+    per = consensus["value"]["per_gateway"]
+    assert per["111"]["verdict"] == "running"
+    assert per["222"]["verdict"] == "insufficient-signals"
+    assert per["222"]["fresh_count"] == 1
+    assert "222" in consensus["reason"]
+    assert consensus["code"] == "E_PARSE"
+
+
+def test_consensus_counts_only_fresh_signals(tmp_path: Path) -> None:
+    """A stale heartbeat drops out of the per-gateway evidence instead of counting."""
+    home = _two_gateway_home(tmp_path)
+    beat = home / "state" / "gateway.heartbeat"
+    data = json.loads(beat.read_text(encoding="utf-8"))
+    data["updated_at"] = int(time.time()) - 48 * 3600
+    beat.write_text(json.dumps(data), encoding="utf-8")
+    consensus = _collect_two(tmp_path, home)["gateway.consensus"]
+    signals = consensus["value"]["per_gateway"]["111"]["signals"]
+    assert "gateway.heartbeat" not in signals
+    assert consensus["state"] == "ok"  # still >= 2 fresh signals
+    # The dead-on-arrival lock pid never becomes a gateway.
+    assert "999999" not in consensus["value"]["per_gateway"]
 
 
 def test_no_live_pid_is_topology_none(tmp_path: Path) -> None:

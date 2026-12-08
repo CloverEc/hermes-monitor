@@ -134,15 +134,12 @@ def collect_gateway(
     topology = _topology(live_pids, locks, served, read_at)
 
     consensus = _consensus(
-        pid_record=pid_record,
-        locks=locks,
+        views=views,
         heartbeat=heartbeat,
         lifecycle=lifecycle,
         state=state,
         heartbeats=heartbeats,
-        pid_alive=pid_alive,
         read_at=read_at,
-        stall_s=stall_s,
         topology=topology["value"]["mode"],
     )
 
@@ -752,35 +749,60 @@ def _topology(
 
 def _consensus(
     *,
-    pid_record: _PidRecord,
-    locks: list[_PidRecord],
+    views: list[dict[str, Any]],
     heartbeat: dict[str, Any],
     lifecycle: dict[str, Any],
     state: dict[str, Any],
     heartbeats: dict[str, Any],
-    pid_alive: Any,
     read_at: int,
-    stall_s: int,
     topology: str,
 ) -> dict[str, Any]:
-    """Count fresh, alive agreeing signals per pid; ``running`` needs at least two."""
+    """Per-gateway consensus (DESIGN §5.1, RV-M1 R-B3-2).
+
+    Signals are counted **per gateway pid** and never merged: a gateway is confirmed
+    when at least two of its own independent, fresh signals agree. The host is ``ok``
+    only if every live gateway reaches that bar — a multi-gateway host is never
+    collapsed into one answer, and one healthy gateway never masks a silent one.
+
+    Every gateway's evidence is reported in ``value.per_gateway``
+    (``{pid: {verdict, signals, fresh_count}}``), so the failing pid is always visible
+    even when the host state is downgraded.
+    """
     claims: dict[int, list[str]] = {}
 
     def claim(pid: int | None, signal_name: str, fresh: bool) -> None:
-        if pid is None or not fresh or not pid_alive(pid):
+        # ``fresh`` is decided by the signal itself (envelope state, or the pw
+        # alive+start-time verdict for boot artifacts) — never assumed.
+        if pid is None or not fresh:
             return
         claims.setdefault(pid, []).append(signal_name)
 
-    pid_age = _file_age(pid_record.path, read_at)
-    claim(pid_record.pid, "gateway.pid", pid_age <= stall_s)
+    for view in views:
+        pid = _as_pid(view.get("pid"))
+        profile = view.get("profile")
+        # Each lock file is a separate writer's attestation, so two profiles behind
+        # one pid really are two independent signals.
+        claim(
+            pid,
+            "gateway.pid" if profile is None else f"gateway.lock:{profile}",
+            view.get("verdict") == "live",
+        )
 
     heartbeat_value = heartbeat.get("value") or {}
     if isinstance(heartbeat_value, dict):
-        claim(_as_pid(heartbeat_value.get("pid")), "gateway.heartbeat", heartbeat["state"] == "ok")
+        claim(
+            _as_pid(heartbeat_value.get("pid")),
+            "gateway.heartbeat",
+            heartbeat["state"] == "ok",
+        )
 
     lifecycle_value = lifecycle.get("value") or {}
     if isinstance(lifecycle_value, dict):
-        claim(_as_pid(lifecycle_value.get("pid")), "gateway.lifecycle", lifecycle["state"] == "ok")
+        claim(
+            _as_pid(lifecycle_value.get("pid")),
+            "gateway.lifecycle",
+            lifecycle["state"] == "ok",
+        )
 
     state_value = state.get("value") or {}
     if isinstance(state_value, dict):
@@ -790,62 +812,81 @@ def _consensus(
     if isinstance(heartbeats_value, dict):
         for row in heartbeats_value.get("rows", []):
             if isinstance(row, dict) and row.get("fresh"):
-                claim(_as_pid(row.get("pid")), "gateway.heartbeats", True)
+                label = row.get("profile") or row.get("pid")
+                claim(_as_pid(row.get("pid")), f"gateway.heartbeats:{label}", True)
 
-    lock_claims = [
-        lock.pid for lock in locks if lock.pid is not None and pid_alive(lock.pid)
-    ]
-    _ = lock_claims  # liveness already reflected below via claim()
-    for lock in locks:
-        claim(lock.pid, "gateway.locks", True)
-
-    agreeing = {pid: sorted(set(names)) for pid, names in claims.items() if len(set(names)) >= 2}
-    if len(agreeing) == 1:
-        pid, names = next(iter(agreeing.items()))
-        value = {
-            "state": "running",
-            "pid": pid,
-            "agreeing_signals": names,
-            "signal_count": len(names),
-            "topology": topology,
-            "claims": {str(key): sorted(set(val)) for key, val in claims.items()},
-            "per_gateway": True,
+    live_pids = sorted(
+        {pid for pid in (_as_pid(view.get("pid")) for view in views if view.get("alive")) if pid}
+    )
+    per_gateway: dict[str, dict[str, Any]] = {}
+    for pid in live_pids:
+        names = sorted(set(claims.get(pid, [])))
+        per_gateway[str(pid)] = {
+            "verdict": "running" if len(names) >= 2 else "insufficient-signals",
+            "signals": names,
+            "fresh_count": len(names),
         }
+
+    claimed_pids = sorted(
+        pid for pid in live_pids if per_gateway[str(pid)]["verdict"] == "running"
+    )
+    value: dict[str, Any] = {
+        "state": "running" if live_pids and len(claimed_pids) == len(live_pids) else "unknown",
+        "pid": claimed_pids[0] if len(claimed_pids) == 1 and len(live_pids) == 1 else None,
+        "signal_count": (
+            per_gateway[str(claimed_pids[0])]["fresh_count"] if len(live_pids) == 1 else 0
+        ),
+        "agreeing_signals": (
+            per_gateway[str(claimed_pids[0])]["signals"] if len(live_pids) == 1 else []
+        ),
+        "topology": topology,
+        "claims": {str(key): sorted(set(val)) for key, val in claims.items()},
+        "per_gateway": per_gateway,
+    }
+    source = "gateway liveness signals (per pid, never merged)"
+
+    if value["state"] == "running":
+        if len(live_pids) == 1:
+            reason = (
+                f"pid {live_pids[0]} confirmed by "
+                f"{value['signal_count']} fresh signals"
+            )
+        else:
+            reason = (
+                "every live gateway reached consensus: "
+                + ", ".join(f"pid {pid}" for pid in live_pids)
+            )
         return envelope(
             "gateway.consensus",
             value=value,
             state="ok",
-            source="gateway liveness signals (per pid)",
-            reason=f"pid {pid} confirmed by {len(names)} fresh signals",
+            source=source,
+            reason=reason,
             read_at=read_at,
         )
 
-    if len(agreeing) > 1:
+    if not live_pids:
+        reason = "no live gateway pid carries any liveness signal"
+    elif claimed_pids:
+        silent = [pid for pid in live_pids if pid not in claimed_pids]
         reason = (
-            "multiple gateways have independent consensus; not merged: "
-            f"{sorted(agreeing)}"
-        )
-    elif claims:
-        reason = (
-            "fewer than two fresh agreeing signals for any pid: "
-            + ", ".join(f"{pid}={sorted(set(names))}" for pid, names in sorted(claims.items()))
+            "consensus is per gateway; pid(s) below two fresh agreeing signals: "
+            + ", ".join(
+                f"{pid} ({per_gateway[str(pid)]['fresh_count']} signal(s))" for pid in silent
+            )
         )
     else:
-        reason = "no live gateway pid has a fresh liveness signal"
-    value = {
-        "state": "unknown",
-        "pid": None,
-        "agreeing_signals": [],
-        "signal_count": 0,
-        "topology": topology,
-        "claims": {str(key): sorted(set(val)) for key, val in claims.items()},
-        "per_gateway": True,
-    }
+        reason = (
+            "fewer than two fresh agreeing signals for any live pid: "
+            + ", ".join(
+                f"{pid}={per_gateway[str(pid)]['signals']}" for pid in live_pids
+            )
+        )
     return envelope(
         "gateway.consensus",
         value=value,
         state="unknown",
-        source="gateway liveness signals (per pid)",
+        source=source,
         reason=reason,
         code="E_PARSE",
         read_at=read_at,
