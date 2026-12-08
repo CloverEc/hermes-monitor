@@ -305,3 +305,21 @@ def test_out_outside_the_homes_still_writes(
     target.parent.mkdir()
     assert main(["snapshot", "--homes", str(home), "--out", str(target), "--board", "*"]) == 0
     assert target.exists()
+
+
+def test_collect_local_sweeps_stale_scratch(home: Path, tmp_path: Path) -> None:
+    """RV-M1 R-B5-2: each run reclaims crashed runs' scratch and leaves none of its own."""
+    from hermes_fleetwatch.core.sqlite_ro import TEMP_DIR_PREFIX
+
+    root = tmp_path / "scratch"
+    root.mkdir()
+    stale = root / f"{TEMP_DIR_PREFIX}crashed"
+    stale.mkdir()
+    os.utime(stale, (1_000_000, 1_000_000))
+
+    cfg = Config.from_mapping({"homes": [str(home)], "boards": {"include": ["*"]}})
+    collect_local(cfg, tmp_root=root)
+
+    assert not stale.exists()
+    leftovers = [entry.name for entry in root.iterdir()]
+    assert leftovers == [], f"collect_local left scratch behind: {leftovers}"

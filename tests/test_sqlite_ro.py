@@ -251,3 +251,54 @@ def test_sweep_stale_temp_dirs(tmp_path: Path) -> None:
     assert fresh.exists()
     assert unrelated.exists()
     assert sweep_stale_temp_dirs(tmp_path / "never-created") == 0
+
+
+def test_copy_tier_removes_its_temp_dir_when_a_copy_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """RV-M1 R-B5-2: a failure mid-copy must not leave a DB-sized scratch behind."""
+    root = tmp_path / "scratch"
+    db = tmp_path / "live.db"
+    conn = sqlite3.connect(db)
+    conn.execute("CREATE TABLE t (x)")
+    conn.close()
+    (tmp_path / "live.db-wal").write_bytes(b"")
+
+    calls = {"n": 0}
+    real_copy = shutil.copy2
+
+    def _flaky(src, dst, *args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise OSError(28, "No space left on device")
+        return real_copy(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr("hermes_fleetwatch.core.sqlite_ro.shutil.copy2", _flaky)
+    read = read_db(db, tmp_root=root)
+    assert read.tier == "unreachable"
+    # An ENOSPC mid-copy is an I/O fault on a readable file, not a missing input.
+    assert read.code == "E_PARSE"
+    assert "copy tier failed" in read.reason
+    assert read.temp_dir is None
+    leftovers = [entry.name for entry in root.iterdir()] if root.is_dir() else []
+    assert leftovers == []
+
+
+def test_backup_tier_falls_back_and_cleans_up_when_backup_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failed Connection.backup() removes its temp dir and reads the live file instead."""
+    root = tmp_path / "scratch"
+    db = tmp_path / "live.db"
+    conn = sqlite3.connect(db)
+    conn.execute("CREATE TABLE t (x)")
+    conn.commit()
+    conn.close()
+    (tmp_path / "live.db-shm").write_bytes(b"")
+
+    monkeypatch.setattr("hermes_fleetwatch.core.sqlite_ro._backup_into", lambda *a: None)
+    with read_db(db, tmp_root=root) as read:
+        assert read.tier == "ro"
+        assert read.code is None
+    leftovers = [entry.name for entry in root.iterdir()] if root.is_dir() else []
+    assert leftovers == []
