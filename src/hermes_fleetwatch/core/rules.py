@@ -1,12 +1,1078 @@
-"""Stall, liveness and guard rules (DESIGN §4.1, §5.4, §5.7, §5.8) — M1/M2 stubs."""
+"""M2a rule engine: N1–N4 verdicts over collected M1 envelopes (DESIGN §5.4/§5.7/§5.8).
+
+Rules are **pure**: they never read the filesystem, never spawn a process and never
+re-derive facts a collector already reported. Every verdict cites the envelope path and
+the value it was derived from. Missing, stale or unreadable signals produce
+``insufficient_evidence`` — never ``ok`` (DESIGN §3.2/§4.1).
+
+The four detectors and their rules:
+
+``N1`` unresponsive worker   ``worker_stalled``, ``claim_expired``, ``continuation_hung``
+``N2`` wait deadlines        ``goal_stalled``, ``loop_stalled``, ``wait_barrier_expired``,
+                            ``ticker_silent``
+``N3`` dispatch guard        ``unintended_worker``, ``unauthorized_claim``,
+                            ``auto_decompose_churn``
+``N4`` worktree integrity    ``worktree_orphan``, ``worktree_lost``,
+                            ``worktree_abnormal_cleanup``, ``worktree_registry_stale``
+"""
 
 from __future__ import annotations
 
-from typing import Any
+import hashlib
+import json
+from dataclasses import dataclass
+from typing import Any, Final
 
-__all__ = ["evaluate_rules"]
+from .config import ThresholdsCfg
+
+__all__ = [
+    "FINDING_SCHEMA_VERSION",
+    "Finding",
+    "detect_n1",
+    "detect_n2",
+    "detect_n3",
+    "detect_n4",
+    "evaluate_findings",
+]
+
+FINDING_SCHEMA_VERSION: Final = 1
+
+CLAIMABLE_STATUSES: Final = frozenset({"triage", "todo", "scheduled", "ready"})
+ACTIVE_GOAL_STATUSES: Final = frozenset({"running", "active"})
+LIVE_TASK_STATUSES: Final = frozenset({"running", "review"})
+
+_SEVERITY_RANK: Final = {"info": 0, "warning": 1, "error": 2, "critical": 3}
+_STATE_RANK: Final = {"ok": 0, "insufficient_evidence": 1, "firing": 2}
 
 
-def evaluate_rules(snapshot: dict[str, Any]) -> list[dict[str, Any]]:
-    """Apply every enabled rule to a node snapshot and return fired findings."""
-    raise NotImplementedError("M1")
+@dataclass(frozen=True)
+class Finding:
+    """One detector verdict with cited evidence (DESIGN §3.2 discipline)."""
+
+    detector: str
+    rule: str
+    severity: str
+    state: str
+    node: str
+    board: str | None
+    profile: str | None
+    subject: str
+    evidence: tuple[dict[str, Any], ...]
+    first_seen: int
+    last_seen: int
+    reason: str
+    finding_id: str = ""
+    schema_version: int = FINDING_SCHEMA_VERSION
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": self.schema_version,
+            "finding_id": self.finding_id,
+            "detector": self.detector,
+            "rule": self.rule,
+            "severity": self.severity,
+            "state": self.state,
+            "node": self.node,
+            "board": self.board,
+            "profile": self.profile,
+            "subject": self.subject,
+            "evidence": list(self.evidence),
+            "first_seen": self.first_seen,
+            "last_seen": self.last_seen,
+            "reason": self.reason,
+        }
+
+
+def _stable_id(
+    detector: str, rule: str, node: str, board: str | None, profile: str | None, subject: str
+) -> str:
+    payload = json.dumps([detector, rule, node, board, profile, subject], separators=(",", ":"))
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+
+
+def _finding(
+    *,
+    detector: str,
+    rule: str,
+    severity: str,
+    state: str,
+    node: str,
+    board: str | None = None,
+    profile: str | None = None,
+    subject: str,
+    evidence: list[tuple[str, Any]],
+    reason: str,
+    now: int,
+) -> Finding:
+    return Finding(
+        detector=detector,
+        rule=rule,
+        severity=severity,
+        state=state,
+        node=node,
+        board=board,
+        profile=profile,
+        subject=subject,
+        evidence=tuple({"path": path, "value": value} for path, value in evidence),
+        first_seen=now,
+        last_seen=now,
+        reason=reason,
+        finding_id=_stable_id(detector, rule, node, board, profile, subject),
+    )
+
+
+def _dedupe(findings: list[Finding]) -> list[Finding]:
+    """Merge findings with the same stable id; keep the worst state/severity."""
+    merged: dict[str, Finding] = {}
+    for item in findings:
+        current = merged.get(item.finding_id)
+        if current is None:
+            merged[item.finding_id] = item
+            continue
+        evidence = list(current.evidence)
+        seen = {entry["path"] for entry in evidence}
+        evidence.extend(entry for entry in item.evidence if entry["path"] not in seen)
+        keep = current
+        if (_STATE_RANK[item.state], _SEVERITY_RANK[item.severity]) > (
+            _STATE_RANK[current.state],
+            _SEVERITY_RANK[current.severity],
+        ):
+            keep = item
+        merged[item.finding_id] = Finding(
+            detector=keep.detector,
+            rule=keep.rule,
+            severity=max([current.severity, item.severity], key=_SEVERITY_RANK.__getitem__),
+            state=max([current.state, item.state], key=_STATE_RANK.__getitem__),
+            node=keep.node,
+            board=keep.board,
+            profile=keep.profile,
+            subject=keep.subject,
+            evidence=tuple(evidence),
+            first_seen=min([current.first_seen, item.first_seen]),
+            last_seen=max([current.last_seen, item.last_seen]),
+            reason=keep.reason,
+            finding_id=keep.finding_id,
+        )
+    return sorted(merged.values(), key=lambda item: (item.detector, item.board or "", item.subject))
+
+
+def _value(envelope: dict[str, Any] | None) -> dict[str, Any] | None:
+    if not isinstance(envelope, dict) or envelope.get("state") not in ("ok", "empty"):
+        return None
+    value = envelope.get("value")
+    return value if isinstance(value, dict) else None
+
+
+def _rows(envelope: dict[str, Any] | None) -> list[dict[str, Any]] | None:
+    value = _value(envelope)
+    if value is None:
+        return None
+    rows = value.get("rows")
+    return [row for row in rows if isinstance(row, dict)] if isinstance(rows, list) else None
+
+
+def _list_rows(envelope: dict[str, Any] | None) -> list[dict[str, Any]] | None:
+    """Rows stored as the envelope's ``value`` list (e.g. ``task_workspaces``)."""
+    if not isinstance(envelope, dict) or envelope.get("state") not in ("ok", "empty"):
+        return None
+    value = envelope.get("value")
+    return [row for row in value if isinstance(row, dict)] if isinstance(value, list) else None
+
+
+def _unreadable(envelope: dict[str, Any] | None) -> bool:
+    return not isinstance(envelope, dict) or envelope.get("state") in ("unreachable", "unknown")
+
+
+def _board_tasks(boards: dict[str, dict[str, Any]], slug: str) -> dict[str, Any] | None:
+    board = boards.get(slug)
+    return board.get("tasks") if isinstance(board, dict) else None
+
+
+def _task_rows(
+    boards: dict[str, dict[str, Any]],
+    task_rows: dict[str, list[dict[str, Any]]] | None,
+) -> dict[str, list[dict[str, Any]]]:
+    if task_rows is not None:
+        return task_rows
+    out: dict[str, list[dict[str, Any]]] = {}
+    for slug in boards:
+        rows = _rows(_board_tasks(boards, slug))
+        out[slug] = rows or []
+    return out
+
+
+def _age(value: Any, now: int) -> int | None:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return max(0, int(now - value))
+    return None
+
+
+# --- N1: unresponsive workers -------------------------------------------------------
+
+
+def detect_n1(
+    *,
+    node: str,
+    boards: dict[str, dict[str, Any]],
+    dispatch_guard: dict[str, Any],
+    goals: dict[str, Any],
+    thresholds: ThresholdsCfg,
+    now: int,
+    task_rows: dict[str, list[dict[str, Any]]] | None = None,
+) -> list[Finding]:
+    """Stalled/dead workers, expired claims and continuation-hung goals."""
+    findings: list[Finding] = []
+    by_board = _task_rows(boards, task_rows)
+    worker_env = dispatch_guard.get("worker_processes")
+    worker_value = _value(worker_env)
+    workers = worker_value.get("workers", []) if worker_value else []
+    workers_ok = worker_value is not None
+
+    for worker in workers if isinstance(workers, list) else []:
+        if not isinstance(worker, dict):
+            continue
+        slug = str(worker.get("board") or "")
+        pid = worker.get("pid")
+        subject = f"pid:{pid}"
+        tasks_env = _board_tasks(boards, slug)
+        if _unreadable(tasks_env):
+            findings.append(
+                _finding(
+                    detector="N1",
+                    rule="worker_stalled",
+                    severity="error",
+                    state="insufficient_evidence",
+                    node=node,
+                    board=slug or None,
+                    subject=subject,
+                    evidence=[
+                        (
+                            f"boards.{slug}.tasks.state",
+                            tasks_env.get("state") if tasks_env else None,
+                        ),
+                        (f"dispatch_guard.worker_processes.workers[{pid}]", worker),
+                    ],
+                    reason=(
+                        "board claims are unreachable/stale: host state unknown, so worker "
+                        "liveness is not judged (DESIGN §4.1)"
+                    ),
+                    now=now,
+                )
+            )
+            continue
+        heartbeat_age = _age(worker.get("last_heartbeat_at"), now)
+        if heartbeat_age is None:
+            findings.append(
+                _finding(
+                    detector="N1",
+                    rule="worker_stalled",
+                    severity="error",
+                    state="insufficient_evidence",
+                    node=node,
+                    board=slug or None,
+                    subject=subject,
+                    evidence=[
+                        ("dispatch_guard.worker_processes.workers", worker),
+                    ],
+                    reason="last_heartbeat_at missing: staleness cannot be computed",
+                    now=now,
+                )
+            )
+            continue
+        alive = worker.get("alive") is True
+        stale = heartbeat_age > thresholds.heartbeat_stale_s
+        if alive and not stale:
+            state, reason = "ok", ""
+        elif stale and not alive:
+            state, reason = "firing", "worker pid not alive and claim heartbeat stale"
+        elif stale:
+            state, reason = "firing", "claim heartbeat older than heartbeat_stale_s"
+        else:
+            state, reason = (
+                "insufficient_evidence",
+                "pid probe says not alive while heartbeat is fresh: contradictory signals",
+            )
+        findings.append(
+            _finding(
+                detector="N1",
+                rule="worker_stalled",
+                severity="error",
+                state=state,
+                node=node,
+                board=slug or None,
+                subject=subject,
+                evidence=[
+                    ("dispatch_guard.worker_processes.workers.alive", alive),
+                    (
+                        "dispatch_guard.worker_processes.workers.last_heartbeat_at",
+                        worker.get("last_heartbeat_at"),
+                    ),
+                    ("computed.heartbeat_age_s", heartbeat_age),
+                    ("thresholds.heartbeat_stale_s", thresholds.heartbeat_stale_s),
+                ],
+                reason=reason,
+                now=now,
+            )
+        )
+
+    for slug, rows in by_board.items():
+        for row in rows:
+            task_id = str(row.get("id") or "")
+            expires = row.get("claim_expires")
+            if not isinstance(expires, (int, float)) or isinstance(expires, bool):
+                continue
+            if str(row.get("status") or "") not in LIVE_TASK_STATUSES:
+                continue
+            expired = int(now - expires)
+            findings.append(
+                _finding(
+                    detector="N1",
+                    rule="claim_expired",
+                    severity="warning",
+                    state="firing" if expired > 0 else "ok",
+                    node=node,
+                    board=slug,
+                    subject=f"task:{task_id}",
+                    evidence=[
+                        (f"boards.{slug}.tasks.rows[{task_id}].claim_expires", expires),
+                        ("computed.claim_expired_by_s", max(0, expired)),
+                    ],
+                    reason=(
+                        "claim_expires is in the past; the claim is reclaimable"
+                        if expired > 0
+                        else ""
+                    ),
+                    now=now,
+                )
+            )
+
+    goal_rows = _rows(goals)
+    if _unreadable(goals):
+        findings.append(
+            _finding(
+                detector="N1",
+                rule="continuation_hung",
+                severity="error",
+                state="insufficient_evidence",
+                node=node,
+                subject="goals",
+                evidence=[("state.goals.state", goals.get("state"))],
+                reason="goal state is unreachable/unknown: continuation progress is not judged",
+                now=now,
+            )
+        )
+    elif goal_rows is not None:
+        fresh_worker = False
+        if workers_ok:
+            fresh_worker = any(
+                isinstance(worker, dict)
+                and worker.get("alive") is True
+                and (_age(worker.get("last_heartbeat_at"), now) or 10**9)
+                <= thresholds.heartbeat_stale_s
+                for worker in workers
+            )
+        for row in goal_rows:
+            if str(row.get("status") or "") not in ACTIVE_GOAL_STATUSES:
+                continue
+            age = row.get("last_turn_age_s")
+            if row.get("last_verdict") != "continue":
+                continue
+            if not isinstance(age, int):
+                state = "insufficient_evidence"
+                reason = "last_turn_age_s missing: continuation stall cannot be judged"
+            elif age <= thresholds.goal_stall_s:
+                state, reason = "ok", ""
+            elif not workers_ok:
+                state, reason = (
+                    "insufficient_evidence",
+                    "worker signal unreadable: cannot tell continuation from an active worker",
+                )
+            elif fresh_worker:
+                state, reason = "ok", ""
+            else:
+                state, reason = (
+                    "firing",
+                    "goal wants continuation but no worker heartbeat is fresh",
+                )
+            findings.append(
+                _finding(
+                    detector="N1",
+                    rule="continuation_hung",
+                    severity="error",
+                    state=state,
+                    node=node,
+                    profile=row.get("profile"),
+                    subject=str(row.get("key") or "goal:?"),
+                    evidence=[
+                        ("state.goals.rows.last_turn_age_s", age),
+                        ("state.goals.rows.last_verdict", row.get("last_verdict")),
+                        ("computed.fresh_worker", fresh_worker),
+                        ("thresholds.goal_stall_s", thresholds.goal_stall_s),
+                    ],
+                    reason=reason,
+                    now=now,
+                )
+            )
+    return _dedupe(findings)
+
+
+# --- N2: goal / loop / barrier / ticker deadlines -----------------------------------
+
+
+def detect_n2(
+    *,
+    node: str,
+    goals: dict[str, Any],
+    loops: dict[str, Any],
+    cron: dict[str, Any],
+    thresholds: ThresholdsCfg,
+    now: int,
+) -> list[Finding]:
+    """Goal/loop stall, wait-barrier expiry and silent cron ticker."""
+    findings: list[Finding] = []
+
+    goal_rows = _rows(goals)
+    if _unreadable(goals):
+        findings.append(
+            _finding(
+                detector="N2",
+                rule="goal_stalled",
+                severity="error",
+                state="insufficient_evidence",
+                node=node,
+                subject="goals",
+                evidence=[("state.goals.state", goals.get("state"))],
+                reason="goal state is unreachable/unknown: deadlines are not judged",
+                now=now,
+            )
+        )
+    elif goal_rows is not None:
+        for row in goal_rows:
+            status = str(row.get("status") or "")
+            subject = str(row.get("key") or "goal:?")
+            if status in ACTIVE_GOAL_STATUSES:
+                age = row.get("last_turn_age_s")
+                if not isinstance(age, int):
+                    state, reason = (
+                        "insufficient_evidence",
+                        "last_turn_age_s missing: goal stall cannot be judged",
+                    )
+                elif age > thresholds.goal_stall_s:
+                    state, reason = "firing", "active goal has not taken a turn within goal_stall_s"
+                else:
+                    state, reason = "ok", ""
+                findings.append(
+                    _finding(
+                        detector="N2",
+                        rule="goal_stalled",
+                        severity="warning",
+                        state=state,
+                        node=node,
+                        profile=row.get("profile"),
+                        subject=subject,
+                        evidence=[
+                            ("state.goals.rows.status", status),
+                            ("state.goals.rows.last_turn_age_s", age),
+                            ("thresholds.goal_stall_s", thresholds.goal_stall_s),
+                        ],
+                        reason=reason,
+                        now=now,
+                    )
+                )
+            if status == "waiting" or row.get("waiting_until") is not None:
+                overdue = row.get("waiting_until_age_s")
+                if not isinstance(overdue, int):
+                    state = "insufficient_evidence"
+                    reason = "waiting_until missing: barrier deadline cannot be judged"
+                    severity = "warning"
+                elif overdue > thresholds.barrier_wait_s:
+                    state, severity = "firing", "error"
+                    reason = "wait barrier overdue beyond _MAX_BARRIER_WAIT_S (DESIGN §5.4)"
+                elif overdue > thresholds.barrier_grace_s:
+                    state, severity = "firing", "warning"
+                    reason = "waiting_until past its grace window"
+                else:
+                    state, severity, reason = "ok", "warning", ""
+                findings.append(
+                    _finding(
+                        detector="N2",
+                        rule="wait_barrier_expired",
+                        severity=severity,
+                        state=state,
+                        node=node,
+                        profile=row.get("profile"),
+                        subject=subject,
+                        evidence=[
+                            ("state.goals.rows.waiting_until_age_s", overdue),
+                            ("thresholds.barrier_grace_s", thresholds.barrier_grace_s),
+                            ("thresholds.barrier_wait_s", thresholds.barrier_wait_s),
+                        ],
+                        reason=reason,
+                        now=now,
+                    )
+                )
+
+    loop_rows = _rows(loops)
+    if _unreadable(loops):
+        findings.append(
+            _finding(
+                detector="N2",
+                rule="loop_stalled",
+                severity="warning",
+                state="insufficient_evidence",
+                node=node,
+                subject="loops",
+                evidence=[("state.loops.state", loops.get("state"))],
+                reason="loop state is unreachable/unknown: overdue deadlines are not judged",
+                now=now,
+            )
+        )
+    elif loop_rows is not None:
+        for row in loop_rows:
+            if str(row.get("status") or "") != "running":
+                continue
+            age = row.get("next_due_age_s")
+            if not isinstance(age, int):
+                state = "insufficient_evidence"
+                reason = "next_due_at missing: overdue cannot be judged"
+            elif age > thresholds.goal_stall_s:
+                state, reason = "firing", "loop is overdue beyond goal_stall_s"
+            else:
+                state, reason = "ok", ""
+            findings.append(
+                _finding(
+                    detector="N2",
+                    rule="loop_stalled",
+                    severity="warning",
+                    state=state,
+                    node=node,
+                    profile=row.get("profile"),
+                    subject=str(row.get("key") or "loop:?"),
+                    evidence=[
+                        ("state.loops.rows.next_due_age_s", age),
+                        ("thresholds.goal_stall_s", thresholds.goal_stall_s),
+                    ],
+                    reason=reason,
+                    now=now,
+                )
+            )
+
+    cron_value = _value(cron)
+    if _unreadable(cron):
+        findings.append(
+            _finding(
+                detector="N2",
+                rule="ticker_silent",
+                severity="warning",
+                state="insufficient_evidence",
+                node=node,
+                subject="cron",
+                evidence=[("state.cron.state", cron.get("state"))],
+                reason="cron state is unreachable/unknown: ticker silence is not judged",
+                now=now,
+            )
+        )
+    elif cron_value is not None:
+        for row in cron_value.get("cron", []) if isinstance(cron_value.get("cron"), list) else []:
+            if not isinstance(row, dict) or row.get("exists") is False:
+                continue
+            profile = row.get("profile")
+            ticker = row.get("ticker_heartbeat")
+            if not isinstance(ticker, dict) or ticker.get("exists") is False:
+                continue
+            age = ticker.get("content_age_s")
+            if not isinstance(age, int):
+                state, reason = "insufficient_evidence", "ticker heartbeat age unreadable"
+            elif age > thresholds.loop_ticker_s:
+                state, reason = "firing", "cron ticker heartbeat silent beyond loop_ticker_s"
+            else:
+                state, reason = "ok", ""
+            findings.append(
+                _finding(
+                    detector="N2",
+                    rule="ticker_silent",
+                    severity="warning",
+                    state=state,
+                    node=node,
+                    profile=profile,
+                    subject=f"profile:{profile or '<root>'}",
+                    evidence=[
+                        ("state.cron.value.cron.ticker_heartbeat.content_age_s", age),
+                        ("thresholds.loop_ticker_s", thresholds.loop_ticker_s),
+                    ],
+                    reason=reason,
+                    now=now,
+                )
+            )
+    return _dedupe(findings)
+
+
+# --- N3: dispatch guard -------------------------------------------------------------
+
+
+def detect_n3(
+    *,
+    node: str,
+    boards: dict[str, dict[str, Any]],
+    dispatch_guard: dict[str, Any],
+    thresholds: ThresholdsCfg,
+    now: int,
+) -> list[Finding]:
+    """Unintended workers, unauthorized claims and auto-decompose churn."""
+    findings: list[Finding] = []
+    worker_env = dispatch_guard.get("worker_processes")
+    worker_value = _value(worker_env)
+    workers = worker_value.get("workers", []) if worker_value else []
+
+    for worker in workers if isinstance(workers, list) else []:
+        if not isinstance(worker, dict) or worker.get("alive") is not True:
+            continue
+        slug = str(worker.get("board") or "")
+        subject = f"pid:{worker.get('pid')}"
+        tasks_env = _board_tasks(boards, slug)
+        rows = _rows(tasks_env)
+        value = _value(tasks_env)
+        truncated = bool(value.get("truncated")) if value else False
+        if rows is None or truncated:
+            findings.append(
+                _finding(
+                    detector="N3",
+                    rule="unintended_worker",
+                    severity="error",
+                    state="insufficient_evidence",
+                    node=node,
+                    board=slug or None,
+                    subject=subject,
+                    evidence=[
+                        (
+                            f"boards.{slug}.tasks.state",
+                            tasks_env.get("state") if tasks_env else None,
+                        ),
+                        (f"boards.{slug}.tasks.value.truncated", truncated),
+                    ],
+                    reason=(
+                        "board task set missing/unreachable/truncated: claimability is not judged"
+                    ),
+                    now=now,
+                )
+            )
+            continue
+        claimable = [
+            row
+            for row in rows
+            if str(row.get("status") or "") in CLAIMABLE_STATUSES
+            and not row.get("assignee")
+            and not row.get("block_kind")
+        ]
+        findings.append(
+            _finding(
+                detector="N3",
+                rule="unintended_worker",
+                severity="error",
+                state="firing" if not claimable else "ok",
+                node=node,
+                board=slug,
+                subject=subject,
+                evidence=[
+                    (f"dispatch_guard.worker_processes.workers[{worker.get('pid')}].alive", True),
+                    (f"boards.{slug}.tasks.claimable_count", len(claimable)),
+                    (f"boards.{slug}.tasks.claimable_ids", [row.get("id") for row in claimable]),
+                ],
+                reason=(
+                    "live-probed worker on a board with zero legitimately claimable tasks"
+                    if not claimable
+                    else ""
+                ),
+                now=now,
+            )
+        )
+
+    if not worker_value:
+        findings.append(
+            _finding(
+                detector="N3",
+                rule="unintended_worker",
+                severity="error",
+                state="insufficient_evidence",
+                node=node,
+                subject="workers",
+                evidence=[
+                    (
+                        "dispatch_guard.worker_processes.state",
+                        worker_env.get("state") if worker_env else None,
+                    )
+                ],
+                reason="board-claim probes unreadable: unintended starts are not judged",
+                now=now,
+            )
+        )
+
+    claims_env = dispatch_guard.get("claim_without_assign")
+    claims_value = _value(claims_env)
+    if claims_value is None:
+        findings.append(
+            _finding(
+                detector="N3",
+                rule="unauthorized_claim",
+                severity="error",
+                state="insufficient_evidence",
+                node=node,
+                subject="claims",
+                evidence=[
+                    (
+                        "dispatch_guard.claim_without_assign.state",
+                        claims_env.get("state") if claims_env else None,
+                    )
+                ],
+                reason="claim/assignment history unreadable: unauthorized claims are not judged",
+                now=now,
+            )
+        )
+    else:
+        evidence_rows = claims_value.get("evidence", [])
+        for row in evidence_rows if isinstance(evidence_rows, list) else []:
+            if not isinstance(row, dict):
+                continue
+            claim_board = row.get("board")
+            findings.append(
+                _finding(
+                    detector="N3",
+                    rule="unauthorized_claim",
+                    severity="error",
+                    state="firing",
+                    node=node,
+                    board=claim_board,
+                    subject=f"task:{row.get('task_id')}",
+                    evidence=[
+                        ("dispatch_guard.claim_without_assign.evidence", row),
+                    ],
+                    reason="claimed task has no preceding assigned event for that task",
+                    now=now,
+                )
+            )
+        if not evidence_rows:
+            findings.append(
+                _finding(
+                    detector="N3",
+                    rule="unauthorized_claim",
+                    severity="error",
+                    state="ok",
+                    node=node,
+                    subject="claims",
+                    evidence=[("dispatch_guard.claim_without_assign.value.count", 0)],
+                    reason="",
+                    now=now,
+                )
+            )
+
+    churn_env = dispatch_guard.get("auto_decompose")
+    churn_value = _value(churn_env)
+    if churn_value is None:
+        findings.append(
+            _finding(
+                detector="N3",
+                rule="auto_decompose_churn",
+                severity="warning",
+                state="insufficient_evidence",
+                node=node,
+                subject="auto_decompose",
+                evidence=[
+                    (
+                        "dispatch_guard.auto_decompose.state",
+                        churn_env.get("state") if churn_env else None,
+                    )
+                ],
+                reason="auto-decomposer task history unreadable: churn is not judged",
+                now=now,
+            )
+        )
+    else:
+        count = churn_value.get("count")
+        count = count if isinstance(count, int) else 0
+        findings.append(
+            _finding(
+                detector="N3",
+                rule="auto_decompose_churn",
+                severity="warning",
+                state="firing" if count > 0 else "ok",
+                node=node,
+                subject="auto_decompose",
+                evidence=[
+                    ("dispatch_guard.auto_decompose.value.count", count),
+                    (
+                        "dispatch_guard.auto_decompose.value.first_20",
+                        churn_value.get("first_20", []),
+                    ),
+                ],
+                reason="auto-decomposer created tasks; expected 0 without an owner marker"
+                if count > 0
+                else "",
+                now=now,
+            )
+        )
+    return _dedupe(findings)
+
+
+# --- N4: worktree integrity ---------------------------------------------------------
+
+
+def detect_n4(
+    *,
+    node: str,
+    worktrees: dict[str, Any],
+    task_rows: dict[str, list[dict[str, Any]]],
+    thresholds: ThresholdsCfg,
+    now: int,
+    previous: dict[str, Any] | None = None,
+) -> list[Finding]:
+    """Lost/orphan/abnormal worktrees and stale git registry entries."""
+    findings: list[Finding] = []
+    value = _value(worktrees)
+    if value is None:
+        findings.append(
+            _finding(
+                detector="N4",
+                rule="worktree_orphan",
+                severity="warning",
+                state="insufficient_evidence",
+                node=node,
+                subject="worktrees",
+                evidence=[("worktrees.status.state", worktrees.get("state"))],
+                reason="workspace scan unreadable: worktree integrity is not judged",
+                now=now,
+            )
+        )
+        return findings
+
+    for board_row in value.get("boards", []) if isinstance(value.get("boards"), list) else []:
+        if not isinstance(board_row, dict):
+            continue
+        slug = str(board_row.get("board") or "")
+        rows = task_rows.get(slug, [])
+        raw_workspaces = board_row.get("workspaces")
+        workspaces: list[Any] = raw_workspaces if isinstance(raw_workspaces, list) else []
+        tw_env = board_row.get("task_workspaces")
+        tw_rows = _list_rows(tw_env)
+        tw_readable = tw_rows is not None
+        dir_exists = board_row.get("workspaces_dir_exists") is True
+
+        if not dir_exists or not tw_readable:
+            why = (
+                "workspaces dir missing/unreadable"
+                if not dir_exists
+                else (
+                    "task_workspaces unreadable "
+                    f"({tw_env.get('state') if isinstance(tw_env, dict) else 'absent'})"
+                )
+            )
+            findings.append(
+                _finding(
+                    detector="N4",
+                    rule="worktree_lost",
+                    severity="error",
+                    state="insufficient_evidence",
+                    node=node,
+                    board=slug,
+                    subject=f"board:{slug}",
+                    evidence=[
+                        ("worktrees.status.value.boards.workspaces_dir_exists", dir_exists),
+                        (
+                            "worktrees.status.value.boards.task_workspaces.state",
+                            tw_env.get("state") if isinstance(tw_env, dict) else None,
+                        ),
+                    ],
+                    reason=f"{why}: lost/abnormal worktrees are not judged (DESIGN §3.2)",
+                    now=now,
+                )
+            )
+            if not workspaces:
+                if not tw_readable and dir_exists:
+                    continue
+                # Registry/repos facts below stay judgeable even when task_workspaces is
+                # unreadable: they depend only on the workspace scan and git output.
+
+        referenced: set[str] = set()
+        for row in tw_rows or []:
+            if isinstance(row.get("workspace_path"), str):
+                referenced.add(row["workspace_path"])
+        for row in rows:
+            if isinstance(row.get("workspace_path"), str):
+                referenced.add(row["workspace_path"])
+
+        for workspace in workspaces:
+            if not isinstance(workspace, dict):
+                continue
+            path = str(workspace.get("path") or "")
+            if path in referenced:
+                findings.append(
+                    _finding(
+                        detector="N4",
+                        rule="worktree_orphan",
+                        severity="warning",
+                        state="ok",
+                        node=node,
+                        board=slug,
+                        subject=f"worktree:{path}",
+                        evidence=[(f"boards.{slug}.workspaces.referenced", True)],
+                        reason="",
+                        now=now,
+                    )
+                )
+            else:
+                findings.append(
+                    _finding(
+                        detector="N4",
+                        rule="worktree_orphan",
+                        severity="warning",
+                        state="firing",
+                        node=node,
+                        board=slug,
+                        subject=f"worktree:{path}",
+                        evidence=[
+                            (f"boards.{slug}.workspaces.path", path),
+                            (f"boards.{slug}.workspaces.exists", workspace.get("exists")),
+                            ("computed.referencing_tasks", sorted(referenced)),
+                        ],
+                        reason=(
+                            "workspace dir exists but no task or task_workspaces row references it"
+                        ),
+                        now=now,
+                    )
+                )
+
+        existing_paths = {
+            str(workspace.get("path")) for workspace in workspaces if isinstance(workspace, dict)
+        }
+        by_id = {str(row.get("id")): row for row in rows}
+        for tw_row in tw_rows or []:
+            task_id = str(tw_row.get("task_id") or "")
+            tw_path = tw_row.get("workspace_path")
+            task = by_id.get(task_id, {})
+            status = str(task.get("status") or "")
+            if status not in LIVE_TASK_STATUSES:
+                if tw_rows is not None:
+                    findings.append(
+                        _finding(
+                            detector="N4",
+                            rule="worktree_lost",
+                            severity="error",
+                            state="ok",
+                            node=node,
+                            board=slug,
+                            subject=f"task:{task_id}",
+                            evidence=[(f"boards.{slug}.tasks.rows[{task_id}].status", status)],
+                            reason="",
+                            now=now,
+                        )
+                    )
+                continue
+            missing = tw_path not in existing_paths
+            findings.append(
+                _finding(
+                    detector="N4",
+                    rule="worktree_lost",
+                    severity="error",
+                    state="firing" if missing else "ok",
+                    node=node,
+                    board=slug,
+                    subject=f"task:{task_id}",
+                    evidence=[
+                        (f"worktrees.task_workspaces.rows[{task_id}].workspace_path", tw_path),
+                        (f"boards.{slug}.tasks.rows[{task_id}].status", status),
+                        ("computed.path_in_workspace_scan", not missing),
+                    ],
+                    reason=(
+                        "live task's persisted workspace path no longer exists" if missing else ""
+                    ),
+                    now=now,
+                )
+            )
+
+        if previous is None and workspaces:
+            findings.append(
+                _finding(
+                    detector="N4",
+                    rule="worktree_abnormal_cleanup",
+                    severity="error",
+                    state="insufficient_evidence",
+                    node=node,
+                    board=slug,
+                    subject=f"cleanup:{slug}",
+                    evidence=[(f"boards.{slug}.workspaces.count", len(workspaces))],
+                    reason=(
+                        "no last-good snapshot store: unexpected deletion cannot be told apart "
+                        "from a healthy gc (DESIGN §5.8)"
+                    ),
+                    now=now,
+                )
+            )
+
+        for repo in board_row.get("repos", []) if isinstance(board_row.get("repos"), list) else []:
+            if not isinstance(repo, dict):
+                continue
+            for entry in repo.get("registry", []) if isinstance(repo.get("registry"), list) else []:
+                if not isinstance(entry, dict) or entry.get("checkout_exists") is not False:
+                    continue
+                findings.append(
+                    _finding(
+                        detector="N4",
+                        rule="worktree_registry_stale",
+                        severity="warning",
+                        state="firing",
+                        node=node,
+                        board=slug,
+                        subject=f"registry:{entry.get('name')}",
+                        evidence=[
+                            ("worktrees.value.boards.repos.registry", entry),
+                        ],
+                        reason=".git/worktrees registry entry points at a missing checkout",
+                        now=now,
+                    )
+                )
+    return _dedupe(findings)
+
+
+# --- assembly -----------------------------------------------------------------------
+
+
+def evaluate_findings(
+    *,
+    node: str,
+    boards: dict[str, dict[str, Any]],
+    goals: dict[str, Any],
+    loops: dict[str, Any],
+    cron: dict[str, Any],
+    dispatch_guard: dict[str, Any],
+    worktrees: dict[str, Any],
+    thresholds: ThresholdsCfg,
+    now: int,
+    previous_worktrees: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Run every detector and return deduped finding envelopes (as plain dicts)."""
+    task_rows: dict[str, list[dict[str, Any]]] = {}
+    for slug in boards:
+        task_rows[slug] = _rows(_board_tasks(boards, slug)) or []
+    findings = [
+        *detect_n1(
+            node=node,
+            boards=boards,
+            dispatch_guard=dispatch_guard,
+            goals=goals,
+            thresholds=thresholds,
+            now=now,
+            task_rows=task_rows,
+        ),
+        *detect_n2(node=node, goals=goals, loops=loops, cron=cron, thresholds=thresholds, now=now),
+        *detect_n3(
+            node=node, boards=boards, dispatch_guard=dispatch_guard, thresholds=thresholds, now=now
+        ),
+        *detect_n4(
+            node=node,
+            worktrees=worktrees,
+            task_rows=task_rows,
+            thresholds=thresholds,
+            now=now,
+            previous=previous_worktrees,
+        ),
+    ]
+    return [finding.to_dict() for finding in _dedupe(findings)]

@@ -1,0 +1,824 @@
+"""M2a rule-engine tests: N1–N4 detectors over §3.2 envelopes (DESIGN §5.4/5.7/5.8).
+
+Every detector is a pure function over collected envelopes. These tests build the
+smallest envelope sets that exercise each verdict, so a rule can be changed without a
+synthetic Hermes home. ``tests/test_findings_cli.py`` covers the end-to-end path.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+from hermes_fleetwatch.core.config import ThresholdsCfg
+from hermes_fleetwatch.core.rules import Finding, detect_n1, detect_n2, detect_n3, detect_n4
+
+NOW = 1_800_000_000
+TH = ThresholdsCfg()
+
+
+def envelope(signal: str, value: Any, *, state: str = "ok", reason: str = "") -> dict[str, Any]:
+    return {
+        "signal": signal,
+        "value": value,
+        "source": "test",
+        "read_at": NOW,
+        "staleness_s": 0,
+        "schema_version": 1,
+        "state": state,
+        "reason": reason,
+        "code": None if state == "ok" else "E_PARSE",
+    }
+
+
+def task(task_id: str, status: str = "running", **extra: Any) -> dict[str, Any]:
+    row: dict[str, Any] = {
+        "id": task_id,
+        "status": status,
+        "assignee": None,
+        "workspace_kind": "worktree",
+        "workspace_path": None,
+        "claim_lock": None,
+        "claim_expires": None,
+        "worker_pid": None,
+        "last_heartbeat_at": None,
+        "block_kind": None,
+    }
+    row.update(extra)
+    return row
+
+
+def board(
+    rows: list[dict[str, Any]], *, state: str = "ok", total: int | None = None
+) -> dict[str, Any]:
+    total = len(rows) if total is None else total
+    return {
+        "tasks": envelope(
+            "kanban.tasks",
+            {"rows": rows, "limit": 500, "total": total, "truncated": False},
+            state=state,
+        ),
+        "events": envelope("kanban.events", {"rows": [], "total": 0, "truncated": False}),
+    }
+
+
+def dispatch(workers: list[dict[str, Any]], *, state: str = "ok") -> dict[str, Any]:
+    return {
+        "worker_processes": envelope(
+            "dispatch_guard.worker_processes",
+            {
+                "workers": workers,
+                "count": len(workers),
+                "dead": [worker for worker in workers if not worker["alive"]],
+                "known_boards": sorted({str(worker["board"]) for worker in workers}),
+                "board_failures": [],
+            },
+            state=state,
+        ),
+        "claim_without_assign": envelope(
+            "dispatch_guard.claim_without_assign", {"evidence": [], "count": 0}, state=state
+        ),
+        "auto_decompose": envelope(
+            "dispatch_guard.auto_decompose", {"count": 0, "first_20": []}, state=state
+        ),
+    }
+
+
+def worker(**extra: Any) -> dict[str, Any]:
+    row: dict[str, Any] = {
+        "pid": 4242,
+        "board": "default",
+        "task_id": "t1",
+        "alive": True,
+        "claim_lock": "host:4242",
+        "status": "running",
+        "last_heartbeat_at": NOW - 10,
+        "worker_started_at": "1|2",
+        "node": None,
+    }
+    row.update(extra)
+    return row
+
+
+def goals(rows: list[dict[str, Any]], *, state: str = "ok") -> dict[str, Any]:
+    return envelope("state.goals", {"rows": rows, "files": [], "count": len(rows)}, state=state)
+
+
+def goal(**extra: Any) -> dict[str, Any]:
+    row: dict[str, Any] = {
+        "key": "goal:s1",
+        "session_id": "s1",
+        "profile": "maint",
+        "status": "running",
+        "last_turn_at": NOW - 10,
+        "last_turn_age_s": 10,
+        "last_verdict": "continue",
+        "waiting_until": None,
+        "waiting_until_age_s": None,
+        "waiting_since": None,
+        "waiting_reason": None,
+        "turns_used": 1,
+        "max_turns": 20,
+        "parse_error": None,
+    }
+    row.update(extra)
+    return row
+
+
+def loops(rows: list[dict[str, Any]], *, state: str = "ok") -> dict[str, Any]:
+    return envelope("state.loops", {"rows": rows, "files": [], "count": len(rows)}, state=state)
+
+
+def loop(**extra: Any) -> dict[str, Any]:
+    row: dict[str, Any] = {
+        "key": "loop:s1",
+        "session_id": "s1",
+        "profile": "maint",
+        "status": "running",
+        "next_due_at": NOW - 10,
+        "next_due_age_s": 10,
+        "last_tick_at": NOW - 10,
+        "ticks_used": 1,
+        "max_ticks": 5,
+        "parse_error": None,
+    }
+    row.update(extra)
+    return row
+
+
+def cron(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    return envelope("state.cron", {"cron": rows, "count": len(rows), "profiles_scanned": len(rows)})
+
+
+def cron_row(**extra: Any) -> dict[str, Any]:
+    row: dict[str, Any] = {
+        "profile": "maint",
+        "exists": True,
+        "jobs": {"exists": True},
+        "ticker_heartbeat": {"exists": True, "content_age_s": 10, "writer_alive": True},
+        "ticker_last_success": {"content_age_s": 10},
+        "executions": {"total": 0},
+        "locks": {},
+    }
+    row.update(extra)
+    return row
+
+
+def worktrees(boards: list[dict[str, Any]], *, state: str = "ok") -> dict[str, Any]:
+    return envelope("worktrees.status", {"boards": boards, "board_count": len(boards)}, state=state)
+
+
+def tw_board(**extra: Any) -> dict[str, Any]:
+    row: dict[str, Any] = {
+        "board": "default",
+        "workspaces_dir": "/ws",
+        "workspaces_dir_exists": True,
+        "workspaces": [],
+        "task_workspaces": envelope("worktrees.task_workspaces", []),
+        "repos": [],
+    }
+    row.update(extra)
+    return row
+
+
+def firing(findings: list[Finding]) -> list[Finding]:
+    return [item for item in findings if item.state == "firing"]
+
+
+def by_rule(findings: list[Finding], rule: str) -> list[Finding]:
+    return [item for item in findings if item.rule == rule]
+
+
+# --- N1: unresponsive workers -------------------------------------------------------
+
+
+def test_n1_healthy_worker_is_ok() -> None:
+    found = detect_n1(
+        node="n1",
+        boards={"default": board([task("t1", worker_pid=4242)])},
+        dispatch_guard=dispatch([worker()]),
+        goals=goals([goal()]),
+        thresholds=TH,
+        now=NOW,
+    )
+    assert by_rule(found, "worker_stalled")[0].state == "ok"
+
+
+def test_n1_stale_heartbeat_fires_at_boundary_plus_one() -> None:
+    found = detect_n1(
+        node="n1",
+        boards={"default": board([task("t1")])},
+        dispatch_guard=dispatch([worker(last_heartbeat_at=NOW - TH.heartbeat_stale_s - 1)]),
+        goals=goals([]),
+        thresholds=TH,
+        now=NOW,
+    )
+    stale = by_rule(found, "worker_stalled")[0]
+    assert stale.state == "firing"
+    assert stale.severity == "error"
+    assert stale.subject == "pid:4242"
+
+
+def test_n1_heartbeat_exactly_at_threshold_is_ok() -> None:
+    found = detect_n1(
+        node="n1",
+        boards={"default": board([task("t1")])},
+        dispatch_guard=dispatch([worker(last_heartbeat_at=NOW - TH.heartbeat_stale_s)]),
+        goals=goals([]),
+        thresholds=TH,
+        now=NOW,
+    )
+    assert by_rule(found, "worker_stalled")[0].state == "ok"
+
+
+def test_n1_dead_pid_with_stale_heartbeat_fires() -> None:
+    found = detect_n1(
+        node="n1",
+        boards={"default": board([task("t1")])},
+        dispatch_guard=dispatch([worker(alive=False, last_heartbeat_at=NOW - 7200)]),
+        goals=goals([]),
+        thresholds=TH,
+        now=NOW,
+    )
+    assert by_rule(found, "worker_stalled")[0].state == "firing"
+
+
+def test_n1_missing_heartbeat_is_insufficient_not_ok() -> None:
+    found = detect_n1(
+        node="n1",
+        boards={"default": board([task("t1")])},
+        dispatch_guard=dispatch([worker(last_heartbeat_at=None)]),
+        goals=goals([]),
+        thresholds=TH,
+        now=NOW,
+    )
+    assert by_rule(found, "worker_stalled")[0].state == "insufficient_evidence"
+
+
+def test_n1_expired_claim_fires_even_when_pid_alive() -> None:
+    found = detect_n1(
+        node="n1",
+        boards={"default": board([task("t1")])},
+        dispatch_guard=dispatch([worker()]),
+        goals=goals([]),
+        thresholds=TH,
+        now=NOW,
+        task_rows={"default": [task("t1", claim_expires=NOW - 1)]},
+    )
+    expired = by_rule(found, "claim_expired")
+    assert expired[0].state == "firing"
+    assert expired[0].severity == "warning"
+
+
+def test_n1_host_unreachable_suppresses_worker_to_insufficient() -> None:
+    found = detect_n1(
+        node="n1",
+        boards={"default": board([task("t1")], state="unreachable")},
+        dispatch_guard=dispatch([worker()]),
+        goals=goals([], state="unreachable"),
+        thresholds=TH,
+        now=NOW,
+    )
+    stalled = by_rule(found, "worker_stalled")[0]
+    assert stalled.state == "insufficient_evidence"
+    assert all(item.state != "ok" for item in found)
+
+
+def test_n1_continuation_hung_without_fresh_worker_fires() -> None:
+    found = detect_n1(
+        node="n1",
+        boards={"default": board([])},
+        dispatch_guard=dispatch([]),
+        goals=goals([goal(last_turn_age_s=1000)]),
+        thresholds=TH,
+        now=NOW,
+    )
+    hung = by_rule(found, "continuation_hung")[0]
+    assert hung.state == "firing"
+    assert hung.severity == "error"
+
+
+def test_n1_continuation_hung_is_suppressed_by_fresh_worker() -> None:
+    found = detect_n1(
+        node="n1",
+        boards={"default": board([task("t1")])},
+        dispatch_guard=dispatch([worker()]),
+        goals=goals([goal(last_turn_age_s=1000)]),
+        thresholds=TH,
+        now=NOW,
+    )
+    assert by_rule(found, "continuation_hung")[0].state == "ok"
+
+
+# --- N2: goal / loop / barrier / ticker deadlines -----------------------------------
+
+
+def test_n2_goal_stall_899_is_ok() -> None:
+    found = detect_n2(
+        node="n1",
+        goals=goals([goal(last_turn_age_s=899)]),
+        loops=loops([]),
+        cron=cron([]),
+        thresholds=TH,
+        now=NOW,
+    )
+    assert by_rule(found, "goal_stalled")[0].state == "ok"
+
+
+def test_n2_goal_stall_901_fires() -> None:
+    found = detect_n2(
+        node="n1",
+        goals=goals([goal(last_turn_age_s=901)]),
+        loops=loops([]),
+        cron=cron([]),
+        thresholds=TH,
+        now=NOW,
+    )
+    stalled = by_rule(found, "goal_stalled")[0]
+    assert stalled.state == "firing"
+    assert stalled.subject == "goal:s1"
+
+
+def test_n2_goal_without_last_turn_is_insufficient() -> None:
+    found = detect_n2(
+        node="n1",
+        goals=goals([goal(last_turn_age_s=None)]),
+        loops=loops([]),
+        cron=cron([]),
+        thresholds=TH,
+        now=NOW,
+    )
+    assert by_rule(found, "goal_stalled")[0].state == "insufficient_evidence"
+
+
+def test_n2_goal_envelope_unreachable_is_insufficient() -> None:
+    found = detect_n2(
+        node="n1",
+        goals=goals([], state="unreachable"),
+        loops=loops([]),
+        cron=cron([]),
+        thresholds=TH,
+        now=NOW,
+    )
+    assert found[0].state == "insufficient_evidence"
+
+
+def test_n2_barrier_expired_after_grace_fires_warning() -> None:
+    found = detect_n2(
+        node="n1",
+        goals=goals([goal(status="waiting", waiting_until=NOW - 121, waiting_until_age_s=121)]),
+        loops=loops([]),
+        cron=cron([]),
+        thresholds=TH,
+        now=NOW,
+    )
+    barrier = by_rule(found, "wait_barrier_expired")[0]
+    assert barrier.state == "firing"
+    assert barrier.severity == "warning"
+
+
+def test_n2_barrier_break_is_insufficient_without_waiting_until() -> None:
+    found = detect_n2(
+        node="n1",
+        goals=goals([goal(status="waiting", waiting_until=None, waiting_until_age_s=None)]),
+        loops=loops([]),
+        cron=cron([]),
+        thresholds=TH,
+        now=NOW,
+    )
+    assert by_rule(found, "wait_barrier_expired")[0].state == "insufficient_evidence"
+
+
+def test_n2_barrier_not_expired_within_grace_is_ok() -> None:
+    found = detect_n2(
+        node="n1",
+        goals=goals([goal(status="waiting", waiting_until=NOW - 60, waiting_until_age_s=60)]),
+        loops=loops([]),
+        cron=cron([]),
+        thresholds=TH,
+        now=NOW,
+    )
+    assert by_rule(found, "wait_barrier_expired")[0].state == "ok"
+
+
+def test_n2_barrier_beyond_cap_is_error() -> None:
+    found = detect_n2(
+        node="n1",
+        goals=goals([goal(status="waiting", waiting_until=NOW - 1801, waiting_until_age_s=1801)]),
+        loops=loops([]),
+        cron=cron([]),
+        thresholds=TH,
+        now=NOW,
+    )
+    assert by_rule(found, "wait_barrier_expired")[0].severity == "error"
+
+
+def test_n2_loop_overdue_901_fires() -> None:
+    found = detect_n2(
+        node="n1",
+        goals=goals([]),
+        loops=loops([loop(next_due_age_s=901)]),
+        cron=cron([]),
+        thresholds=TH,
+        now=NOW,
+    )
+    stalled = by_rule(found, "loop_stalled")[0]
+    assert stalled.state == "firing"
+    assert stalled.subject == "loop:s1"
+
+
+def test_n2_loop_overdue_899_is_ok() -> None:
+    found = detect_n2(
+        node="n1",
+        goals=goals([]),
+        loops=loops([loop(next_due_age_s=899)]),
+        cron=cron([]),
+        thresholds=TH,
+        now=NOW,
+    )
+    assert by_rule(found, "loop_stalled")[0].state == "ok"
+
+
+def test_n2_loop_without_due_time_is_insufficient() -> None:
+    found = detect_n2(
+        node="n1",
+        goals=goals([]),
+        loops=loops([loop(next_due_age_s=None)]),
+        cron=cron([]),
+        thresholds=TH,
+        now=NOW,
+    )
+    assert by_rule(found, "loop_stalled")[0].state == "insufficient_evidence"
+
+
+def test_n2_ticker_silent_201s_fires() -> None:
+    found = detect_n2(
+        node="n1",
+        goals=goals([]),
+        loops=loops([]),
+        cron=cron([cron_row(ticker_heartbeat={"exists": True, "content_age_s": 201})]),
+        thresholds=TH,
+        now=NOW,
+    )
+    ticker = by_rule(found, "ticker_silent")[0]
+    assert ticker.state == "firing"
+    assert ticker.subject == "profile:maint"
+
+
+def test_n2_ticker_silent_200s_is_ok() -> None:
+    found = detect_n2(
+        node="n1",
+        goals=goals([]),
+        loops=loops([]),
+        cron=cron([cron_row(ticker_heartbeat={"exists": True, "content_age_s": 200})]),
+        thresholds=TH,
+        now=NOW,
+    )
+    assert by_rule(found, "ticker_silent")[0].state == "ok"
+
+
+def test_n2_ticker_unreadable_is_insufficient() -> None:
+    found = detect_n2(
+        node="n1",
+        goals=goals([]),
+        loops=loops([]),
+        cron=cron([cron_row(ticker_heartbeat={"exists": True, "content_age_s": None})]),
+        thresholds=TH,
+        now=NOW,
+    )
+    assert by_rule(found, "ticker_silent")[0].state == "insufficient_evidence"
+
+
+# --- N3: unintended worker starts ---------------------------------------------------
+
+
+def test_n3_alive_worker_with_no_claimable_task_fires() -> None:
+    found = detect_n3(
+        node="n1",
+        boards={
+            "default": board(
+                [
+                    task("t1", status="running", worker_pid=4242),
+                    task("t2", status="done"),
+                    task("t3", status="archived"),
+                ]
+            )
+        },
+        dispatch_guard=dispatch([worker()]),
+        thresholds=TH,
+        now=NOW,
+    )
+    unintended = by_rule(found, "unintended_worker")[0]
+    assert unintended.state == "firing"
+    assert unintended.severity == "error"
+    assert unintended.board == "default"
+
+
+def test_n3_alive_worker_with_claimable_task_is_ok() -> None:
+    found = detect_n3(
+        node="n1",
+        boards={"default": board([task("t9", status="ready")])},
+        dispatch_guard=dispatch([worker()]),
+        thresholds=TH,
+        now=NOW,
+    )
+    assert by_rule(found, "unintended_worker")[0].state == "ok"
+
+
+def test_n3_unreachable_board_is_insufficient() -> None:
+    found = detect_n3(
+        node="n1",
+        boards={"default": board([], state="unreachable")},
+        dispatch_guard=dispatch([worker()]),
+        thresholds=TH,
+        now=NOW,
+    )
+    assert by_rule(found, "unintended_worker")[0].state == "insufficient_evidence"
+
+
+def test_n3_unauthorized_claim_fires_error() -> None:
+    guard = dispatch([])
+    guard["claim_without_assign"] = envelope(
+        "dispatch_guard.claim_without_assign",
+        {
+            "evidence": [{"board": "default", "task_id": "t1", "ts": NOW - 5, "run_id": 1}],
+            "count": 1,
+        },
+    )
+    found = detect_n3(
+        node="n1",
+        boards={"default": board([task("t1")])},
+        dispatch_guard=guard,
+        thresholds=TH,
+        now=NOW,
+    )
+    claim = by_rule(found, "unauthorized_claim")[0]
+    assert claim.state == "firing"
+    assert claim.severity == "error"
+    assert claim.subject == "task:t1"
+
+
+def test_n3_auto_decompose_churn_fires_warning() -> None:
+    guard = dispatch([])
+    guard["auto_decompose"] = envelope(
+        "dispatch_guard.auto_decompose", {"count": 2, "first_20": [{"task_id": "c1"}]}
+    )
+    found = detect_n3(
+        node="n1", boards={"default": board([])}, dispatch_guard=guard, thresholds=TH, now=NOW
+    )
+    churn = by_rule(found, "auto_decompose_churn")[0]
+    assert churn.state == "firing"
+    assert churn.severity == "warning"
+
+
+def test_n3_unreadable_dispatch_guard_is_insufficient() -> None:
+    found = detect_n3(
+        node="n1",
+        boards={"default": board([task("t1")])},
+        dispatch_guard={"worker_processes": envelope("x", None, state="unknown")},
+        thresholds=TH,
+        now=NOW,
+    )
+    assert all(item.state == "insufficient_evidence" for item in found)
+
+
+# --- N4: worktree integrity ---------------------------------------------------------
+
+
+def test_n4_unreferenced_workspace_is_orphan() -> None:
+    found = detect_n4(
+        node="n1",
+        worktrees=worktrees(
+            [
+                tw_board(
+                    workspaces=[
+                        {
+                            "name": "orphan-1",
+                            "path": "/ws/orphan-1",
+                            "exists": True,
+                            "registered": None,
+                            "git_state": "unknown",
+                        }
+                    ]
+                )
+            ]
+        ),
+        task_rows={"default": []},
+        thresholds=TH,
+        now=NOW,
+    )
+    orphan = by_rule(found, "worktree_orphan")[0]
+    assert orphan.state == "firing"
+    assert orphan.severity == "warning"
+    assert orphan.subject == "worktree:/ws/orphan-1"
+
+
+def test_n4_referenced_workspace_is_ok() -> None:
+    found = detect_n4(
+        node="n1",
+        worktrees=worktrees(
+            [
+                tw_board(
+                    workspaces=[{"name": "t1", "path": "/ws/t1", "exists": True}],
+                    task_workspaces=envelope(
+                        "worktrees.task_workspaces",
+                        [{"task_id": "t1", "workspace_path": "/ws/t1"}],
+                    ),
+                )
+            ]
+        ),
+        task_rows={"default": [task("t1", status="running")]},
+        thresholds=TH,
+        now=NOW,
+    )
+    assert by_rule(found, "worktree_orphan")[0].state == "ok"
+
+
+def test_n4_lost_workspace_for_running_task_fires_error() -> None:
+    found = detect_n4(
+        node="n1",
+        worktrees=worktrees(
+            [
+                tw_board(
+                    task_workspaces=envelope(
+                        "worktrees.task_workspaces",
+                        [{"task_id": "t1", "workspace_path": "/ws/gone"}],
+                    )
+                )
+            ]
+        ),
+        task_rows={"default": [task("t1", status="running", workspace_path="/ws/gone")]},
+        thresholds=TH,
+        now=NOW,
+    )
+    lost = by_rule(found, "worktree_lost")[0]
+    assert lost.state == "firing"
+    assert lost.severity == "error"
+    assert lost.subject == "task:t1"
+
+
+def test_n4_lost_workspace_for_done_task_is_not_lost() -> None:
+    found = detect_n4(
+        node="n1",
+        worktrees=worktrees(
+            [
+                tw_board(
+                    task_workspaces=envelope(
+                        "worktrees.task_workspaces",
+                        [{"task_id": "t1", "workspace_path": "/ws/gone"}],
+                    )
+                )
+            ]
+        ),
+        task_rows={"default": [task("t1", status="done", workspace_path="/ws/gone")]},
+        thresholds=TH,
+        now=NOW,
+    )
+    assert by_rule(found, "worktree_lost")[0].state == "ok"
+
+
+def test_n4_workspaces_dir_unreadable_is_insufficient() -> None:
+    found = detect_n4(
+        node="n1",
+        worktrees=worktrees(
+            [tw_board(workspaces_dir_exists=False, workspaces=[], task_workspaces=None)]
+        ),
+        task_rows={},
+        thresholds=TH,
+        now=NOW,
+    )
+    assert any(item.state == "insufficient_evidence" for item in found)
+    assert all(item.state != "ok" for item in found)
+
+
+def test_n4_unknown_task_workspaces_is_insufficient() -> None:
+    found = detect_n4(
+        node="n1",
+        worktrees=worktrees(
+            [
+                tw_board(
+                    task_workspaces=envelope(
+                        "worktrees.task_workspaces", None, state="unknown", reason="table absent"
+                    )
+                )
+            ]
+        ),
+        task_rows={"default": [task("t1", status="running", workspace_path="/ws/gone")]},
+        thresholds=TH,
+        now=NOW,
+    )
+    assert by_rule(found, "worktree_lost")[0].state == "insufficient_evidence"
+
+
+def test_n4_registry_stale_checkout_fires_warning() -> None:
+    found = detect_n4(
+        node="n1",
+        worktrees=worktrees(
+            [
+                tw_board(
+                    repos=[
+                        {
+                            "repo": "/repo",
+                            "state": "ok",
+                            "entries": [],
+                            "registry": [
+                                {"name": "old", "checkout": "/ws/old", "checkout_exists": False}
+                            ],
+                        }
+                    ]
+                )
+            ]
+        ),
+        task_rows={},
+        thresholds=TH,
+        now=NOW,
+    )
+    stale = by_rule(found, "worktree_registry_stale")[0]
+    assert stale.state == "firing"
+    assert stale.severity == "warning"
+
+
+def test_n4_absent_previous_snapshot_marks_cleanup_insufficient() -> None:
+    found = detect_n4(
+        node="n1",
+        worktrees=worktrees(
+            [
+                tw_board(
+                    workspaces=[{"name": "t1", "path": "/ws/t1", "exists": True}],
+                    task_workspaces=envelope(
+                        "worktrees.task_workspaces",
+                        [{"task_id": "t1", "workspace_path": "/ws/t1"}],
+                    ),
+                )
+            ]
+        ),
+        task_rows={"default": [task("t1", status="running")]},
+        thresholds=TH,
+        now=NOW,
+    )
+    cleanup = by_rule(found, "worktree_abnormal_cleanup")[0]
+    assert cleanup.state == "insufficient_evidence"
+
+
+# --- shared finding contract --------------------------------------------------------
+
+
+def test_finding_id_is_stable_across_runs_and_time() -> None:
+    args = dict(
+        node="n1",
+        boards={"default": board([])},
+        dispatch_guard=dispatch([]),
+        goals=goals([goal(last_turn_age_s=1000)]),
+        thresholds=TH,
+        now=NOW,
+    )
+    first = detect_n1(**args)
+    args["now"] = NOW + 60
+    second = detect_n1(**args)
+    assert [(f.finding_id, f.rule) for f in first] == [(f.finding_id, f.rule) for f in second]
+
+
+def test_finding_id_changes_with_subject() -> None:
+    a = detect_n2(
+        node="n1",
+        goals=goals([goal(key="goal:a", session_id="a", last_turn_age_s=1000)]),
+        loops=loops([]),
+        cron=cron([]),
+        thresholds=TH,
+        now=NOW,
+    )
+    b = detect_n2(
+        node="n1",
+        goals=goals([goal(key="goal:b", session_id="b", last_turn_age_s=1000)]),
+        loops=loops([]),
+        cron=cron([]),
+        thresholds=TH,
+        now=NOW,
+    )
+    assert a[0].finding_id != b[0].finding_id
+
+
+def test_duplicate_findings_dedupe_to_one_worst_state() -> None:
+    found = detect_n3(
+        node="n1",
+        boards={"default": board([task("t1", status="done")])},
+        dispatch_guard=dispatch([worker(pid=1), worker(pid=1)]),
+        thresholds=TH,
+        now=NOW,
+    )
+    ids = [item.finding_id for item in found]
+    assert len(ids) == len(set(ids))
+
+
+def test_every_finding_carries_evidence_paths() -> None:
+    found = detect_n2(
+        node="n1",
+        goals=goals([goal(last_turn_age_s=1000)]),
+        loops=loops([loop(next_due_age_s=1000)]),
+        cron=cron([cron_row(ticker_heartbeat={"exists": True, "content_age_s": 300})]),
+        thresholds=TH,
+        now=NOW,
+    )
+    assert found
+    for item in found:
+        assert item.evidence
+        assert all(entry["path"] and "value" in entry for entry in item.evidence)
