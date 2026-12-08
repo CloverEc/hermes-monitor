@@ -18,7 +18,7 @@ from hermes_fleetwatch.core.dispatch_guard import (
 def _collect(home: Path, tmp_path: Path, **kwargs):
     return collect_dispatch_guard(
         home,
-        Config.from_mapping({"homes": [str(home)]}),
+        Config.from_mapping({"homes": [str(home)], "boards": {"include": ["*"]}}),
         now=int(time.time()),
         tmp_root=tmp_path / "s",
         **kwargs,

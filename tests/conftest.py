@@ -18,4 +18,4 @@ def home(tmp_path: Path) -> Path:
 
 @pytest.fixture()
 def cfg(home: Path) -> Config:
-    return Config.from_mapping({"homes": [str(home)]})
+    return Config.from_mapping({"homes": [str(home)], "boards": {"include": ["*"]}})

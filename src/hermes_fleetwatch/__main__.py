@@ -3,7 +3,8 @@
 M1b surface: ``snapshot`` reads every configured local ``HERMES_HOME`` (or a single
 ``--home`` override) and prints the assembled JSON snapshot. Exit codes: ``0`` all
 signals read, ``3`` at least one signal was unreachable, ``4`` fatal configuration
-error. ``--json`` emits compact JSON; without
+error. Boards are surfaced only when the config's ``boards.include`` names them, or
+when ``--board`` adds a pattern for this run. ``--json`` emits compact JSON; without
 it the same document is pretty-printed. ``--out`` writes to an explicit path instead
 of stdout — the only file this CLI ever writes.
 """
@@ -12,10 +13,11 @@ from __future__ import annotations
 
 import argparse
 import sys
+from dataclasses import replace
 from pathlib import Path
 from typing import Final
 
-from hermes_fleetwatch.core.config import Config, ConfigError, load_json_file
+from hermes_fleetwatch.core.config import BoardScope, Config, ConfigError, load_json_file
 from hermes_fleetwatch.core.snapshot import collect_local, exit_status
 
 __all__ = ["EXIT_CONFIG", "EXIT_OK", "EXIT_PARTIAL", "build_parser", "main"]
@@ -45,7 +47,20 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="HERMES_HOME",
         help="single HERMES_HOME override for a quick one-home run",
     )
+    snap.add_argument(
+        "--board",
+        metavar="SLUG",
+        action="append",
+        dest="boards",
+        help="add a board slug pattern (fnmatch) to the include scope for this run",
+    )
     snap.add_argument("--out", metavar="FILE", help="write the snapshot to FILE")
+    force = snap.add_argument(
+        "--force",
+        action="store_true",
+        help="allow --out inside a configured HERMES_HOME (read-only invariant override)",
+    )
+    force.default = False
     snap.add_argument("--json", action="store_true", dest="json_output", help="compact JSON")
     return parser
 
@@ -63,6 +78,7 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         cfg = _config_from_args(args)
+        _check_out_path(args, cfg)
         snapshot = collect_local(cfg)
     except ConfigError as exc:
         print(f"error: {exc}", file=sys.stderr)
@@ -95,10 +111,39 @@ def _config_from_args(args: argparse.Namespace) -> Config:
             "--config, --homes or --home is required; refusing to assume an implicit HERMES_HOME"
         )
 
+    if args.boards:
+        cfg = replace(
+            cfg,
+            boards=BoardScope(
+                include=cfg.boards.include + tuple(args.boards),
+                exclude=cfg.boards.exclude,
+            ),
+        )
+
     missing = [str(home) for home in cfg.homes if not home.is_dir()]
     if missing:
         raise ConfigError(f"HERMES_HOME does not exist or is not a directory: {', '.join(missing)}")
     return cfg
+
+
+def _check_out_path(args: argparse.Namespace, cfg: Config) -> None:
+    """Refuse to write the snapshot inside a Hermes home (RV-M1 R-B1-3).
+
+    Reading is read-only by construction; writing the output *into* a home would break
+    that, so it needs an explicit ``--force``.
+    """
+    if not args.out or getattr(args, "force", False):
+        return
+    target = Path(args.out).expanduser().resolve()
+    for home in cfg.homes:
+        try:
+            target.relative_to(home.expanduser().resolve())
+        except ValueError:
+            continue
+        raise ConfigError(
+            f"refusing to write --out inside a configured HERMES_HOME ({home}); "
+            "choose a path outside it or pass --force"
+        )
 
 
 if __name__ == "__main__":

@@ -219,3 +219,36 @@ def test_load_json_file_must_be_object(tmp_path: Path) -> None:
 def test_load_json_file_missing(tmp_path: Path) -> None:
     with pytest.raises(ConfigError, match="cannot read config"):
         load_json_file(tmp_path / "absent.json")
+
+
+def test_boards_scope_defaults_to_include_nothing() -> None:
+    """RV-M1 R-B4-1: include-only, and empty means no board is surfaced."""
+    cfg = Config.from_mapping({"homes": ["/srv/a"]})
+    assert cfg.boards.include == ()
+    assert cfg.boards.exclude == ()
+    assert cfg.boards.matches("default") is False
+
+
+def test_boards_scope_patterns_and_exclude() -> None:
+    cfg = Config.from_mapping(
+        minimal(
+            boards={"include": ["hermes-*", "default"], "exclude": ["hermes-scratch"]}
+        )
+    )
+    assert cfg.boards.matches("hermes-maint") is True
+    assert cfg.boards.matches("default") is True
+    assert cfg.boards.matches("hermes-scratch") is False
+    assert cfg.boards.matches("other-team") is False
+    assert cfg.to_dict()["boards"] == {
+        "include": ["hermes-*", "default"],
+        "exclude": ["hermes-scratch"],
+    }
+
+
+def test_boards_scope_rejects_bad_types() -> None:
+    with pytest.raises(ConfigError):
+        Config.from_mapping(minimal(boards={"include": "hermes-maint"}))
+    with pytest.raises(ConfigError):
+        Config.from_mapping(minimal(boards={"include": [1]}))
+    with pytest.raises(ConfigError):
+        Config.from_mapping(minimal(boards={"surfaced": ["*"]}))

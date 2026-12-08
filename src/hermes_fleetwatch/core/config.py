@@ -11,6 +11,7 @@ parses YAML and hands a plain mapping to :func:`Config.from_mapping`.
 
 from __future__ import annotations
 
+import fnmatch
 import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
@@ -18,6 +19,7 @@ from pathlib import Path
 from typing import Any, Final
 
 __all__ = [
+    "BoardScope",
     "Config",
     "ConfigError",
     "HttpCfg",
@@ -140,11 +142,34 @@ class RedactionCfg:
 
 
 @dataclass(frozen=True)
+class BoardScope:
+    """Which kanban boards may be surfaced at all (DESIGN §6.4, RV-M1 R-B4-1).
+
+    ``include`` is a list of fnmatch-style slug patterns and is **empty by default**:
+    a board that is not explicitly named here is never read, counted, or echoed, so a
+    co-tenant's boards cannot leak into a snapshot by accident. ``exclude`` subtracts
+    from the allowlist and wins over an include match.
+    """
+
+    include: tuple[str, ...] = ()
+    exclude: tuple[str, ...] = ()
+
+    def matches(self, slug: str) -> bool:
+        if not any(fnmatch.fnmatchcase(slug, pattern) for pattern in self.include):
+            return False
+        return not any(fnmatch.fnmatchcase(slug, pattern) for pattern in self.exclude)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"include": list(self.include), "exclude": list(self.exclude)}
+
+
+@dataclass(frozen=True)
 class Config:
     """Validated fleet configuration (DESIGN §6.4)."""
 
     homes: tuple[Path, ...]
     nodes: tuple[NodeConfig, ...] = ()
+    boards: BoardScope = field(default_factory=BoardScope)
     poll: PollCfg = field(default_factory=PollCfg)
     thresholds: ThresholdsCfg = field(default_factory=ThresholdsCfg)
     journal: JournalCfg = field(default_factory=JournalCfg)
@@ -155,6 +180,7 @@ class Config:
         return {
             "homes": [str(home) for home in self.homes],
             "nodes": [node.to_dict() for node in self.nodes],
+            "boards": self.boards.to_dict(),
             "poll": self.poll.to_dict(),
             "thresholds": self.thresholds.to_dict(),
             "journal": self.journal.to_dict(),
@@ -183,6 +209,7 @@ class Config:
         return cls(
             homes=tuple(homes),
             nodes=tuple(nodes),
+            boards=_parse_section(BoardScope, data.get("boards", {}), "boards"),
             poll=_parse_section(PollCfg, data.get("poll", {}), "poll"),
             thresholds=_parse_section(ThresholdsCfg, data.get("thresholds", {}), "thresholds"),
             journal=_parse_section(JournalCfg, data.get("journal", {}), "journal"),
@@ -211,7 +238,16 @@ def load_json_file(path: str | Path) -> Config:
 
 _MISSING: Final = object()
 
-_CONFIG_KEYS: Final = ("homes", "nodes", "poll", "thresholds", "journal", "http", "redaction")
+_CONFIG_KEYS: Final = (
+    "homes",
+    "nodes",
+    "boards",
+    "poll",
+    "thresholds",
+    "journal",
+    "http",
+    "redaction",
+)
 _NODE_KEYS: Final = ("name", "ssh_user", "ssh_key", "enabled")
 _POLL_KEYS: Final = ("interval_s", "stale_factor", "ssh_timeout_s", "copy_small_max_bytes")
 _THRESHOLD_KEYS: Final = (
@@ -228,7 +264,9 @@ _THRESHOLD_KEYS: Final = (
 _JOURNAL_KEYS: Final = ("path", "daily_retention_days", "node_timeout_s")
 _HTTP_KEYS: Final = ("host", "port")
 _REDACTION_KEYS: Final = ("extra_patterns", "extra_patterns_file")
+_BOARD_KEYS: Final = ("include", "exclude")
 _SECTION_KEYS: Final = {
+    "boards": _BOARD_KEYS,
     "poll": _POLL_KEYS,
     "thresholds": _THRESHOLD_KEYS,
     "journal": _JOURNAL_KEYS,
@@ -236,7 +274,7 @@ _SECTION_KEYS: Final = {
     "redaction": _REDACTION_KEYS,
 }
 #: Fields whose value is a list/tuple rather than a scalar; validated separately.
-_LIST_FIELDS: Final = frozenset({"extra_patterns"})
+_LIST_FIELDS: Final = frozenset({"extra_patterns", "include", "exclude"})
 
 
 def _ensure_mapping(value: Any, path: str) -> Mapping[str, Any]:

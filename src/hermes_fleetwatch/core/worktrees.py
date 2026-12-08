@@ -84,7 +84,7 @@ def collect_worktrees(
     """Return the ``worktrees.status`` envelope covering every board of ``home``."""
     read_at = int(time.time()) if now is None else int(now)
     root = Path(home)
-    boards = enumerate_boards(root) if root.is_dir() else []
+    boards = enumerate_boards(root, scope=cfg.boards) if root.is_dir() else []
     if tmp_root is None:
         return {
             "worktrees": envelope(

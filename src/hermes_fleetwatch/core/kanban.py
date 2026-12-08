@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any, Final
 
 from . import envelope
+from .config import BoardScope
 from .redact import redact_text
 from .sqlite_ro import DEFAULT_COPY_SMALL_MAX_BYTES, columns_of, read_db, table_has
 
@@ -156,6 +157,7 @@ def enumerate_boards(
     *,
     kanban_db: str | Path | None = None,
     kanban_home: str | Path | None = None,
+    scope: BoardScope | None = None,
 ) -> list[BoardLocation]:
     """List every local board, default first, then named boards sorted by slug.
 
@@ -200,7 +202,10 @@ def enumerate_boards(
                 is_current=current == entry.name,
             )
         )
-    return [default_board, *named]
+    boards = [default_board, *named]
+    if scope is None:
+        return boards
+    return [board for board in boards if scope.matches(board.slug)]
 
 
 def board_workspaces_dir(board: BoardLocation) -> Path:

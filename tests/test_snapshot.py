@@ -31,7 +31,7 @@ def home(tmp_path: Path) -> Path:
 
 
 def _cfg(home: Path, **extra: object) -> Config:
-    data: dict[str, object] = {"homes": [str(home)]}
+    data: dict[str, object] = {"homes": [str(home)], "boards": {"include": ["*"]}}
     data.update(extra)
     return Config.from_mapping(data)
 
@@ -115,7 +115,7 @@ def test_any_unreachable_makes_partial_exit(home: Path, tmp_path: Path) -> None:
 def test_snapshot_multi_home(home: Path, tmp_path: Path) -> None:
     second = tmp_path / "other-home"
     second.mkdir()
-    cfg = Config.from_mapping({"homes": [str(home), str(second)]})
+    cfg = Config.from_mapping({"homes": [str(home), str(second)], "boards": {"include": ["*"]}})
     snap = collect_local(cfg, tmp_root=tmp_path / "scratch")
     assert isinstance(snap, LocalFleetSnapshot)
     assert len(snap.nodes) == 2
@@ -183,11 +183,49 @@ def test_cli_refuses_without_homes(capsys: pytest.CaptureFixture[str]) -> None:
     assert "--homes" in capsys.readouterr().err
 
 
+def test_out_of_scope_board_never_appears(home: Path, tmp_path: Path) -> None:
+    """RV-M1 R-B4-1: a board that is not included leaves no trace in the snapshot."""
+    cfg = Config.from_mapping(
+        {"homes": [str(home)], "boards": {"include": ["alpha"]}}
+    )
+    snap = collect_local(cfg, tmp_root=tmp_path / "scratch")
+    assert set(snap.boards) == {"alpha"}
+    # The fixture's current pointer names `alpha`, which is in scope and echoed.
+    assert snap.config_echo["current_board"] == "alpha"
+    # Board *data* never mentions the out-of-scope slug; the effective scope is echoed
+    # (include names alpha), which is config, not board content.
+    for section in ("boards", "worktrees", "dispatch_guard"):
+        assert "default" not in json.dumps(snap.to_dict()[section])
+    assert snap.config_echo["boards"] == {"include": ["alpha"], "exclude": []}
+
+
+def test_excluded_board_never_appears(home: Path, tmp_path: Path) -> None:
+    cfg = Config.from_mapping(
+        {"homes": [str(home)], "boards": {"include": ["*"], "exclude": ["alpha"]}}
+    )
+    snap = collect_local(cfg, tmp_root=tmp_path / "scratch")
+    assert set(snap.boards) == {"default"}
+    assert snap.config_echo["current_board"] is None
+    assert "alpha" not in json.dumps(snap.boards)
+    assert "alpha" not in json.dumps(snap.worktrees)
+    assert "alpha" not in json.dumps(snap.dispatch_guard)
+
+
 def test_cli_snapshot_homes(home: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    assert main(["snapshot", "--homes", str(home)]) == 0
+    assert main(["snapshot", "--homes", str(home), "--board", "*"]) == 0
     payload = json.loads(capsys.readouterr().out)
     assert payload["node"]["state"] == "ok"
     assert set(payload["boards"]) == {"default", "alpha"}
+
+
+def test_cli_without_a_board_scope_surfaces_no_boards(
+    home: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """RV-M1 R-B4-1: an unnamed board is never read, so it cannot leak."""
+    assert main(["snapshot", "--homes", str(home)]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["boards"] == {}
+    assert payload["config_echo"]["boards"] == {"include": [], "exclude": []}
 
 
 def test_cli_snapshot_json_is_compact(home: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -235,6 +273,6 @@ def test_cli_partial_exit(
     home: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     (home / "kanban" / "boards" / "alpha" / "kanban.db").unlink()
-    assert main(["snapshot", "--homes", str(home), "--json"]) == EXIT_PARTIAL
+    assert main(["snapshot", "--homes", str(home), "--json", "--board", "*"]) == EXIT_PARTIAL
     payload = json.loads(capsys.readouterr().out)
     assert payload["boards"]["alpha"]["tasks"]["state"] == "unreachable"

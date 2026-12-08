@@ -13,7 +13,7 @@ from hermes_fleetwatch.core.gateway import collect_gateway
 
 
 def _cfg(home: Path) -> Config:
-    return Config.from_mapping({"homes": [str(home)]})
+    return Config.from_mapping({"homes": [str(home)], "boards": {"include": ["*"]}})
 
 
 def test_root_pid_file_is_live(home: Path, tmp_path: Path) -> None:

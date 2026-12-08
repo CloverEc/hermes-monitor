@@ -15,7 +15,9 @@ from hermes_fleetwatch.core.snapshot import (
 
 
 def _cfg(*homes: Path) -> Config:
-    return Config.from_mapping({"homes": [str(home) for home in homes]})
+    return Config.from_mapping(
+        {"homes": [str(home) for home in homes], "boards": {"include": ["*"]}}
+    )
 
 
 def test_single_home_returns_node_snapshot(home: Path, tmp_path: Path) -> None:

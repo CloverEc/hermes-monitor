@@ -12,7 +12,7 @@ from hermes_fleetwatch.core.profiles import CRON_MARKERS, collect_profiles
 def _rows(home: Path, tmp_path: Path) -> dict[str, dict]:
     env = collect_profiles(
         home,
-        Config.from_mapping({"homes": [str(home)]}),
+        Config.from_mapping({"homes": [str(home)], "boards": {"include": ["*"]}}),
         now=int(time.time()),
         tmp_root=tmp_path / "s",
     )

@@ -241,7 +241,7 @@ def _is_envelope(value: dict[str, Any]) -> bool:
 def _collect_home(cfg: Config, home: Path, scratch: Path, read_at: int) -> NodeSnapshot:
     boards: dict[str, dict[str, Any]] = {}
     if home.is_dir():
-        for location in enumerate_boards(home):
+        for location in enumerate_boards(home, scope=cfg.boards):
             data = read_board(
                 location,
                 tmp_root=scratch,
@@ -307,9 +307,16 @@ def _collect_home(cfg: Config, home: Path, scratch: Path, read_at: int) -> NodeS
 def _safe_config(cfg: Config, homes: list[Path] | None = None) -> dict[str, Any]:
     """Config echo with no credentials: no ssh_key, no redaction patterns."""
     effective_homes = cfg.homes if homes is None else homes
+    current = read_current_slug(effective_homes[0]) if effective_homes else None
+    # An out-of-scope board must not even be named: the current pointer is echoed only
+    # when the scope would have read it (RV-M1 R-B4-1).
+    if current is not None and not cfg.boards.matches(current):
+        current = None
     return {
         "homes": [str(home) for home in effective_homes],
         "nodes": [{"name": node.name, "enabled": node.enabled} for node in cfg.nodes],
+        # Effective scope, not the raw config: what this snapshot could have seen.
+        "boards": cfg.boards.to_dict(),
         "poll": cfg.poll.to_dict(),
         "thresholds": cfg.thresholds.to_dict(),
         "http": cfg.http.to_dict(),
@@ -318,5 +325,5 @@ def _safe_config(cfg: Config, homes: list[Path] | None = None) -> dict[str, Any]
             "extra_patterns_file": cfg.redaction.extra_patterns_file,
         },
         "boards_dir": str(effective_homes[0] / "kanban" / "boards") if effective_homes else None,
-        "current_board": read_current_slug(effective_homes[0]) if effective_homes else None,
+        "current_board": current,
     }

@@ -13,7 +13,7 @@ from hermes_fleetwatch.core.worktrees import collect_worktrees, parse_porcelain
 def _collect(home: Path, tmp_path: Path, **kwargs):
     return collect_worktrees(
         home,
-        Config.from_mapping({"homes": [str(home)]}),
+        Config.from_mapping({"homes": [str(home)], "boards": {"include": ["*"]}}),
         now=int(time.time()),
         tmp_root=tmp_path / "s",
         **kwargs,

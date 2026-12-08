@@ -95,7 +95,7 @@ def collect_dispatch_guard(
 
     read_at = int(_time.time()) if now is None else int(now)
     root = Path(home)
-    boards = enumerate_boards(root) if root.is_dir() else []
+    boards = enumerate_boards(root, scope=cfg.boards) if root.is_dir() else []
     if tmp_root is None:
         return {
             name: envelope(
