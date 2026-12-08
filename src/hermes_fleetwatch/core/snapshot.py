@@ -29,6 +29,7 @@ from .kanban import enumerate_boards, read_board, read_current_slug
 from .logs import collect_logs
 from .nodes import node_id
 from .profiles import collect_profiles
+from .rules import evaluate_findings
 from .sqlite_ro import TEMP_DIR_PREFIX, sweep_stale_temp_dirs
 from .state import collect_state
 from .worktrees import collect_worktrees
@@ -88,6 +89,9 @@ class NodeSnapshot:
     dispatch_guard: dict[str, Any] = field(default_factory=dict)
     worktrees: dict[str, Any] = field(default_factory=dict)
     logs: dict[str, Any] = field(default_factory=dict)
+    #: M2a rule verdicts (DESIGN §5.4/§5.7/§5.8). Not §3.2 envelopes: each entry is a
+    #: Finding record with its own state enum (firing/ok/insufficient_evidence).
+    findings: list[dict[str, Any]] = field(default_factory=list)
     schema_version: int = SCHEMA_VERSION
 
     def to_dict(self) -> dict[str, Any]:
@@ -105,6 +109,7 @@ class NodeSnapshot:
             "dispatch_guard": self.dispatch_guard,
             "worktrees": self.worktrees,
             "logs": self.logs,
+            "findings": self.findings,
             "config_echo": self.config_echo,
         }
 
@@ -286,8 +291,38 @@ def _collect_home(cfg: Config, home: Path, scratch: Path, read_at: int) -> NodeS
         tmp_root=scratch,
         copy_small_max_bytes=cfg.poll.copy_small_max_bytes,
     )
+    dispatch_guard = collect_dispatch_guard(
+        home,
+        cfg,
+        now=read_at,
+        tmp_root=scratch,
+        copy_small_max_bytes=cfg.poll.copy_small_max_bytes,
+    )
+    worktrees = collect_worktrees(
+        home,
+        cfg,
+        now=read_at,
+        tmp_root=scratch,
+        copy_small_max_bytes=cfg.poll.copy_small_max_bytes,
+    )
+    node = node_id(home, version=_live_gateway_version(gateway))
+    node_value = node.get("value")
+    node_name = (
+        str(node_value.get("node_id") or home) if isinstance(node_value, dict) else str(home)
+    )
+    findings = evaluate_findings(
+        node=node_name,
+        boards=boards,
+        goals=state_sections["goals"],
+        loops=state_sections["loops"],
+        cron=state_sections["cron"],
+        dispatch_guard=dispatch_guard,
+        worktrees=worktrees,
+        thresholds=cfg.thresholds,
+        now=read_at,
+    )
     return NodeSnapshot(
-        node=node_id(home, version=_live_gateway_version(gateway)),
+        node=node,
         boards=boards,
         gateway=gateway,
         profiles=collect_profiles(
@@ -300,21 +335,10 @@ def _collect_home(cfg: Config, home: Path, scratch: Path, read_at: int) -> NodeS
         goals=state_sections["goals"],
         loops=state_sections["loops"],
         cron=state_sections["cron"],
-        dispatch_guard=collect_dispatch_guard(
-            home,
-            cfg,
-            now=read_at,
-            tmp_root=scratch,
-            copy_small_max_bytes=cfg.poll.copy_small_max_bytes,
-        ),
-        worktrees=collect_worktrees(
-            home,
-            cfg,
-            now=read_at,
-            tmp_root=scratch,
-            copy_small_max_bytes=cfg.poll.copy_small_max_bytes,
-        ),
+        dispatch_guard=dispatch_guard,
+        worktrees=worktrees,
         logs=collect_logs(home, cfg, now=read_at),
+        findings=findings,
         config_echo=_safe_config(cfg, [home]),
         home=str(home),
         read_at=read_at,
