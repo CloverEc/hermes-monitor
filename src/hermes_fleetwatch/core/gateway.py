@@ -1,0 +1,784 @@
+"""Gateway liveness collection (DESIGN §5.1) — signals only, no verdicts beyond consensus.
+
+Everything here is a read of host-local files plus ``os.kill(pid, 0)`` probes:
+
+* ``<home>/gateway.pid`` and every ``profiles/*/gateway.lock`` (pid records),
+* ``state/gateway.heartbeat`` (writer pid + ``updated_at``),
+* ``state/gateway.lifecycle.json`` (phase/pid),
+* ``gateway_state.json`` (per-platform map, ``served_profiles``, session store, code sha),
+* ``gateway_heartbeats`` rows in ``state.db`` via :mod:`hermes_fleetwatch.core.sqlite_ro`.
+
+Two rules from the owner's design drive the shape:
+
+1. **Topology first.** Distinct live pids decide ``multiplex`` (one gateway serving more
+   than one profile) versus ``multi-gateway`` (one process per profile/home). Consensus is
+   computed *per pid* and never merged across gateways.
+2. **Never trust the literal ``running`` string.** A status or platform state is only
+   ``running`` when its writer timestamp is inside the age cutoff *and* the pid is alive;
+   otherwise it is reported as stale/unknown with the literal kept alongside.
+
+``auth.json`` is never opened: credential trouble is judged from ``error_code`` values and
+(§5.1 secondary source) the log collector.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import time
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Final
+
+from . import envelope
+from .config import Config
+from .proc import RunFn, run_argv
+from .proc import pid_alive as default_pid_alive
+from .sqlite_ro import read_db, table_has
+
+__all__ = [
+    "AUTH_ERROR_CODES",
+    "GATEWAY_SIGNALS",
+    "collect_gateway",
+    "parse_timestamp",
+]
+
+GATEWAY_SIGNALS: Final[tuple[str, ...]] = (
+    "gateway.pid",
+    "gateway.locks",
+    "gateway.heartbeat",
+    "gateway.lifecycle",
+    "gateway.state",
+    "gateway.heartbeats",
+    "gateway.topology",
+    "gateway.consensus",
+)
+
+#: Platform ``error_code`` values DESIGN §5.1 names as credential/auth anomalies.
+AUTH_ERROR_CODES: Final[frozenset[str]] = frozenset(
+    {
+        "adapter_unavailable",
+        "whatsapp_unpaired",
+        "token_in_use_elsewhere",
+        "multiplex_shared_ingress",
+        "multiplex_no_shared_listener",
+    }
+)
+
+#: Platform states that claim liveness; they need a fresh timestamp to mean anything.
+_LIVE_STATES: Final[frozenset[str]] = frozenset({"running", "connected", "ok", "healthy"})
+
+
+@dataclass(frozen=True)
+class _PidRecord:
+    """One ``gateway.pid``/``gateway.lock`` record."""
+
+    path: Path
+    pid: int | None
+    profile: str | None
+    hermes_home: str | None
+    parse_error: str | None
+
+    @property
+    def label(self) -> str:
+        return self.profile or "root"
+
+
+def collect_gateway(
+    home: str | Path,
+    cfg: Config,
+    *,
+    run: RunFn = run_argv,
+    pid_alive: Any = default_pid_alive,
+    now: int | None = None,
+    tmp_root: str | Path | None = None,
+    copy_small_max_bytes: int | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Collect every §5.1 gateway signal for one home.
+
+    Returns a mapping of signal name to a DESIGN §3.2 envelope. ``run`` is accepted for
+    interface symmetry with the other collectors; gateway reads need no subprocess. The
+    default ``pid_alive`` is the probe-only ``os.kill(pid, 0)`` helper; tests inject a
+    fake so no real process table is touched.
+    """
+    _ = run  # no external command is needed for liveness; probes go through pid_alive
+    read_at = int(time.time()) if now is None else int(now)
+    root = Path(home)
+    stall_s = int(cfg.thresholds.heartbeat_stall_s)
+
+    pid_record = _read_pid_file(root / "gateway.pid", profile=None, read_at=read_at)
+    locks = _read_profile_locks(root, read_at=read_at)
+    heartbeat = _read_heartbeat(root / "state" / "gateway.heartbeat", read_at, stall_s)
+    lifecycle = _read_lifecycle(root / "state" / "gateway.lifecycle.json", read_at, stall_s)
+    state = _read_gateway_state(root / "gateway_state.json", read_at, stall_s)
+    heartbeats = _read_heartbeats_table(
+        root / "state.db",
+        read_at=read_at,
+        stall_s=stall_s,
+        tmp_root=tmp_root,
+        copy_small_max_bytes=copy_small_max_bytes,
+    )
+
+    records = [pid_record, *locks]
+    views = [_record_view(record, pid_alive) for record in records]
+    live_pids = {view["pid"] for view in views if view["alive"]}
+    served = state["value"].get("served_profiles", []) if isinstance(state["value"], dict) else []
+    topology = _topology(live_pids, locks, served, read_at)
+
+    consensus = _consensus(
+        pid_record=pid_record,
+        locks=locks,
+        heartbeat=heartbeat,
+        lifecycle=lifecycle,
+        state=state,
+        heartbeats=heartbeats,
+        pid_alive=pid_alive,
+        read_at=read_at,
+        stall_s=stall_s,
+        topology=topology["value"]["mode"],
+    )
+
+    return {
+        "gateway.pid": _pid_envelope(pid_record, pid_alive, read_at),
+        "gateway.locks": _locks_envelope(locks, pid_alive, read_at),
+        "gateway.heartbeat": heartbeat,
+        "gateway.lifecycle": lifecycle,
+        "gateway.state": state,
+        "gateway.heartbeats": heartbeats,
+        "gateway.topology": topology,
+        "gateway.consensus": consensus,
+    }
+
+
+#: Discriminator override hook (tests can monkeypatch this module-level mapping).
+
+
+def _read_pid_file(path: Path, *, profile: str | None, read_at: int) -> _PidRecord:
+    data, err = _load_json(path)
+    if data is None:
+        return _PidRecord(path, None, profile, None, err)
+    pid = _as_pid(data.get("pid"))
+    hermes_home = data.get("hermes_home")
+    return _PidRecord(
+        path=path,
+        pid=pid,
+        profile=profile,
+        hermes_home=hermes_home if isinstance(hermes_home, str) else None,
+        parse_error=None if pid is not None else "pid field missing or invalid",
+    )
+
+
+def _read_profile_locks(home: Path, *, read_at: int) -> list[_PidRecord]:
+    profiles_dir = home / "profiles"
+    try:
+        entries = sorted(profiles_dir.iterdir(), key=lambda item: item.name)
+    except OSError:
+        return []
+    locks: list[_PidRecord] = []
+    for entry in entries:
+        if not entry.is_dir() or entry.name.endswith(".deleted"):
+            continue
+        lock = entry / "gateway.lock"
+        if not lock.is_file():
+            continue
+        locks.append(_read_pid_file(lock, profile=entry.name, read_at=read_at))
+    return locks
+
+
+def _record_view(
+    record: _PidRecord, pid_alive: Callable[[int], bool]
+) -> dict[str, Any]:
+    alive = bool(record.pid is not None and pid_alive(record.pid))
+    return {
+        "label": record.label,
+        "profile": record.profile,
+        "path": str(record.path),
+        "pid": record.pid,
+        "hermes_home": record.hermes_home,
+        "alive": alive,
+        "parse_error": record.parse_error,
+        "file_age_s": _file_age(record.path),
+    }
+
+
+def _pid_envelope(record: _PidRecord, pid_alive: Any, read_at: int) -> dict[str, Any]:
+    source = str(record.path)
+    if not record.path.exists():
+        return envelope(
+            "gateway.pid",
+            value=None,
+            state="unknown",
+            source=source,
+            reason="gateway.pid not found — gateway may not be running",
+            code="E_PARSE",
+            read_at=read_at,
+        )
+    view = _record_view(record, pid_alive)
+    if record.parse_error:
+        return envelope(
+            "gateway.pid",
+            value=view,
+            state="unknown",
+            source=source,
+            reason=f"unparseable pid record: {record.parse_error}",
+            code="E_PARSE",
+            read_at=read_at,
+        )
+    return envelope(
+        "gateway.pid",
+        value=view,
+        state="ok",
+        source=source,
+        reason="" if view["alive"] else f"pid {record.pid} is not alive",
+        read_at=read_at,
+        staleness_s=view["file_age_s"],
+    )
+
+
+def _locks_envelope(locks: list[_PidRecord], pid_alive: Any, read_at: int) -> dict[str, Any]:
+    source = "profiles/*/gateway.lock"
+    if not locks:
+        return envelope(
+            "gateway.locks",
+            value=[],
+            state="empty",
+            source=source,
+            reason="no per-profile gateway.lock files",
+            read_at=read_at,
+        )
+    rows = [_record_view(record, pid_alive) for record in locks]
+    return envelope("gateway.locks", value=rows, state="ok", source=source, read_at=read_at)
+
+
+def _read_heartbeat(path: Path, read_at: int, stall_s: int) -> dict[str, Any]:
+    source = str(path)
+    data, err = _load_json(path)
+    if data is None:
+        return envelope(
+            "gateway.heartbeat",
+            value=None,
+            state="unknown",
+            source=source,
+            reason=f"gateway heartbeat unavailable: {err}",
+            code="E_PARSE",
+            read_at=read_at,
+        )
+    pid = _as_pid(data.get("pid"))
+    stamp = _first_timestamp(data.get("updated_at"), data.get("written_at"), data.get("ts"))
+    age = _age(stamp, read_at)
+    if age is None:
+        age = _file_age(path)
+    fresh = age <= stall_s
+    value = {
+        "pid": pid,
+        "updated_at": stamp,
+        "age_s": age,
+        "fresh": fresh,
+        "loop_tick_socket": data.get("loop_tick_socket"),
+        "loop_tick_tcp_port": data.get("loop_tick_tcp_port"),
+    }
+    return envelope(
+        "gateway.heartbeat",
+        value=value,
+        state="ok" if fresh else "stale",
+        source=source,
+        reason="" if fresh else f"heartbeat age {age}s exceeds {stall_s}s cutoff",
+        code=None if fresh else "E_STALE_BUDGET",
+        read_at=read_at,
+        staleness_s=age,
+    )
+
+
+def _read_lifecycle(path: Path, read_at: int, stall_s: int) -> dict[str, Any]:
+    source = str(path)
+    data, err = _load_json(path)
+    if data is None:
+        return envelope(
+            "gateway.lifecycle",
+            value=None,
+            state="unknown",
+            source=source,
+            reason=f"lifecycle record unavailable: {err}",
+            code="E_PARSE",
+            read_at=read_at,
+        )
+    pid = _as_pid(data.get("pid"))
+    age = _file_age(path)
+    fresh = age <= stall_s
+    value = {
+        "phase": data.get("phase"),
+        "pid": pid,
+        "started_at": data.get("started_at"),
+        "create_time": data.get("create_time"),
+        "file_age_s": age,
+        "fresh": fresh,
+    }
+    return envelope(
+        "gateway.lifecycle",
+        value=value,
+        state="ok" if fresh else "stale",
+        source=source,
+        reason="" if fresh else f"lifecycle file age {age}s exceeds {stall_s}s cutoff",
+        code=None if fresh else "E_STALE_BUDGET",
+        read_at=read_at,
+        staleness_s=age,
+    )
+
+
+def _read_gateway_state(path: Path, read_at: int, stall_s: int) -> dict[str, Any]:
+    source = str(path)
+    data, err = _load_json(path)
+    if data is None:
+        return envelope(
+            "gateway.state",
+            value=None,
+            state="unknown",
+            source=source,
+            reason=f"gateway_state.json unavailable: {err}",
+            code="E_PARSE",
+            read_at=read_at,
+        )
+
+    updated_raw = data.get("updated_at")
+    updated = _first_timestamp(updated_raw)
+    state_age = _age(updated, read_at)
+    if state_age is None:
+        state_age = _file_age(path)
+    state_fresh = state_age <= stall_s
+
+    platforms = _platform_entries(data.get("platforms"), read_at, stall_s)
+    anomalies = [row for row in platforms if row["auth_anomaly"]]
+    session_store = data.get("session_store")
+    session_status = session_store.get("status") if isinstance(session_store, dict) else None
+    literal = data.get("gateway_state")
+    literal_trusted = bool(literal in _LIVE_STATES and state_fresh)
+    effective = literal if literal_trusted else ("stale" if literal in _LIVE_STATES else literal)
+
+    value = {
+        "pid": _as_pid(data.get("pid")),
+        "literal_state": literal,
+        "effective_state": effective,
+        "updated_at": updated,
+        "age_s": state_age,
+        "fresh": state_fresh,
+        "exit_reason": data.get("exit_reason"),
+        "restart_requested": data.get("restart_requested"),
+        "active_agents": data.get("active_agents"),
+        "served_profiles": _str_list(data.get("served_profiles")),
+        "parked_profiles": _str_list(data.get("parked_profiles")),
+        "session_store_status": session_status,
+        "code_sha": data.get("code_sha"),
+        "code_version": data.get("code_version"),
+        "multiplex_standalone_reason": data.get("multiplex_standalone_reason"),
+        "platforms": platforms,
+        "auth_anomalies": anomalies,
+        "auth_error_codes": sorted({row["error_code"] for row in anomalies}),
+    }
+    if not state_fresh:
+        return envelope(
+            "gateway.state",
+            value=value,
+            state="stale",
+            source=source,
+            reason=(
+                f"gateway_state.json age {state_age}s exceeds {stall_s}s cutoff; "
+                f"literal state {literal!r} not trusted"
+            ),
+            code="E_STALE_BUDGET",
+            read_at=read_at,
+            staleness_s=state_age,
+        )
+    return envelope(
+        "gateway.state",
+        value=value,
+        state="ok",
+        source=source,
+        reason="" if not anomalies else f"{len(anomalies)} platform auth anomaly signal(s)",
+        read_at=read_at,
+        staleness_s=state_age,
+    )
+
+
+def _platform_entries(raw: Any, read_at: int, stall_s: int) -> list[dict[str, Any]]:
+    """Normalize the platform map.
+
+    Production emits ``{profile: {platform: {...}}}``; older/flat logs use
+    ``platform`` or ``profile:platform`` keys. Both shapes are accepted.
+    """
+    if not isinstance(raw, dict):
+        return []
+    rows: list[dict[str, Any]] = []
+    for key, entry in raw.items():
+        if not isinstance(key, str) or not isinstance(entry, dict):
+            continue
+        if "state" not in entry and any(isinstance(sub, dict) for sub in entry.values()):
+            for sub_key, sub_entry in entry.items():
+                if isinstance(sub_key, str) and isinstance(sub_entry, dict):
+                    rows.append(_platform_row(key, sub_key, sub_entry, read_at, stall_s))
+            continue
+        profile, _, platform = key.rpartition(":")
+        if not platform:
+            platform, profile = key, ""
+        rows.append(_platform_row(profile or None, platform, entry, read_at, stall_s))
+    rows.sort(key=lambda row: ((row["profile"] or ""), row["platform"]))
+    return rows
+
+
+def _platform_row(
+    profile: str | None,
+    platform: str,
+    entry: dict[str, Any],
+    read_at: int,
+    stall_s: int,
+) -> dict[str, Any]:
+    stamp = _first_timestamp(entry.get("updated_at"))
+    age = _age(stamp, read_at)
+    fresh = age is not None and age <= stall_s
+    literal = entry.get("state")
+    error_code = entry.get("error_code")
+    error_code = error_code if isinstance(error_code, str) else None
+    needs_attention = bool(entry.get("needs_attention"))
+    if literal in _LIVE_STATES and not fresh:
+        effective = "stale"
+    elif needs_attention:
+        effective = "attention"
+    else:
+        effective = literal if isinstance(literal, str) else "unknown"
+    return {
+        "profile": profile,
+        "platform": platform,
+        "literal_state": literal,
+        "effective_state": effective,
+        "error_code": error_code,
+        "error_message_present": bool(entry.get("error_message")),
+        "needs_attention": needs_attention,
+        "retrying_since": entry.get("retrying_since"),
+        "age_s": age,
+        "fresh": fresh,
+        "auth_anomaly": needs_attention or (error_code in AUTH_ERROR_CODES),
+    }
+
+
+def _read_heartbeats_table(
+    state_db: Path,
+    *,
+    read_at: int,
+    stall_s: int,
+    tmp_root: str | Path | None,
+    copy_small_max_bytes: int | None,
+) -> dict[str, Any]:
+    source = f"{state_db}#gateway_heartbeats"
+    if not state_db.is_file():
+        return envelope(
+            "gateway.heartbeats",
+            value=None,
+            state="unknown",
+            source=source,
+            reason="state.db not present; gateway_heartbeats not readable",
+            code="E_PARSE",
+            read_at=read_at,
+        )
+    if tmp_root is None:
+        return envelope(
+            "gateway.heartbeats",
+            value=None,
+            state="unknown",
+            source=source,
+            reason="no tmp_root supplied for SQLite tiers",
+            code="E_PARSE",
+            read_at=read_at,
+        )
+    kwargs: dict[str, Any] = {"tmp_root": tmp_root}
+    if copy_small_max_bytes is not None:
+        kwargs["copy_small_max_bytes"] = copy_small_max_bytes
+    with read_db(state_db, **kwargs) as db:
+        if not db.ok or db.conn is None:
+            return envelope(
+                "gateway.heartbeats",
+                value=None,
+                state="unreachable",
+                source=source,
+                reason=f"{db.reason} (state.db, rung {db.tier})",
+                code=db.code or "E_PARSE",
+                read_at=read_at,
+            )
+        if not table_has(db.conn, "gateway_heartbeats"):
+            return envelope(
+                "gateway.heartbeats",
+                value={"rows": [], "table": None},
+                state="unknown",
+                source=source,
+                reason="gateway_heartbeats table absent (feature-detected)",
+                code="E_SCHEMA_MISMATCH",
+                read_at=read_at,
+            )
+        cols = ("backend_id", "pid", "started_at", "last_heartbeat", "profile", "host")
+        try:
+            present = {
+                str(row[0])
+                for row in db.conn.execute(
+                    "SELECT name FROM pragma_table_info('gateway_heartbeats')"
+                )
+            }
+            selected = [col for col in cols if col in present]
+            rows = db.conn.execute(
+                f"SELECT {', '.join(selected)} FROM gateway_heartbeats"
+            ).fetchall()
+        except sqlite3.Error as exc:
+            return envelope(
+                "gateway.heartbeats",
+                value=None,
+                state="unknown",
+                source=source,
+                reason=f"gateway_heartbeats query failed: {exc}",
+                code="E_PARSE",
+                read_at=read_at,
+            )
+
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        record = dict(zip(selected, row, strict=False))
+        stamp = _first_timestamp(record.get("last_heartbeat"))
+        age = _age(stamp, read_at)
+        out.append(
+            {
+                "backend_id": record.get("backend_id"),
+                "pid": _as_pid(record.get("pid")),
+                "profile": record.get("profile"),
+                "host": record.get("host"),
+                "last_heartbeat": stamp,
+                "age_s": age,
+                "fresh": age is not None and age <= stall_s,
+            }
+        )
+    return envelope(
+        "gateway.heartbeats",
+        value={"rows": out, "table": "gateway_heartbeats"},
+        state="empty" if not out else "ok",
+        source=source,
+        reason="zero gateway_heartbeats rows" if not out else "",
+        read_at=read_at,
+    )
+
+
+def _topology(
+    live_pids: set[int], locks: list[_PidRecord], served: list[str], read_at: int
+) -> dict[str, Any]:
+    """DESIGN §5.1: one shared live pid => multiplex; distinct pids => multi-gateway."""
+    lock_profiles = sorted({lock.profile for lock in locks if lock.profile})
+    distinct = sorted(live_pids)
+    if not distinct:
+        mode = "none"
+        reason = "no live gateway pid observed across root gateway.pid and profile locks"
+    elif len(distinct) == 1:
+        shared = len(lock_profiles) > 1 or len(served) > 1
+        mode = "multiplex" if shared else "single"
+        reason = (
+            f"one live gateway pid {distinct[0]} serves {len(lock_profiles)} profile lock(s) "
+            f"and {len(served)} served_profile(s)"
+        )
+    else:
+        mode = "multi-gateway"
+        reason = f"{len(distinct)} distinct live gateway pids: {distinct}"
+    value = {
+        "mode": mode,
+        "live_pids": distinct,
+        "profile_locks": lock_profiles,
+        "served_profiles": served,
+        "reason": reason,
+    }
+    return envelope(
+        "gateway.topology",
+        value=value,
+        state="ok" if distinct else "unknown",
+        source="gateway.pid + profiles/*/gateway.lock + gateway_state.json",
+        reason="" if distinct else reason,
+        code=None if distinct else "E_PARSE",
+        read_at=read_at,
+    )
+
+
+def _consensus(
+    *,
+    pid_record: _PidRecord,
+    locks: list[_PidRecord],
+    heartbeat: dict[str, Any],
+    lifecycle: dict[str, Any],
+    state: dict[str, Any],
+    heartbeats: dict[str, Any],
+    pid_alive: Any,
+    read_at: int,
+    stall_s: int,
+    topology: str,
+) -> dict[str, Any]:
+    """Count fresh, alive agreeing signals per pid; ``running`` needs at least two."""
+    claims: dict[int, list[str]] = {}
+
+    def claim(pid: int | None, signal_name: str, fresh: bool) -> None:
+        if pid is None or not fresh or not pid_alive(pid):
+            return
+        claims.setdefault(pid, []).append(signal_name)
+
+    pid_age = _file_age(pid_record.path)
+    claim(pid_record.pid, "gateway.pid", pid_age <= stall_s)
+
+    heartbeat_value = heartbeat.get("value") or {}
+    if isinstance(heartbeat_value, dict):
+        claim(_as_pid(heartbeat_value.get("pid")), "gateway.heartbeat", heartbeat["state"] == "ok")
+
+    lifecycle_value = lifecycle.get("value") or {}
+    if isinstance(lifecycle_value, dict):
+        claim(_as_pid(lifecycle_value.get("pid")), "gateway.lifecycle", lifecycle["state"] == "ok")
+
+    state_value = state.get("value") or {}
+    if isinstance(state_value, dict):
+        claim(_as_pid(state_value.get("pid")), "gateway.state", state["state"] == "ok")
+
+    heartbeats_value = heartbeats.get("value") or {}
+    if isinstance(heartbeats_value, dict):
+        for row in heartbeats_value.get("rows", []):
+            if isinstance(row, dict) and row.get("fresh"):
+                claim(_as_pid(row.get("pid")), "gateway.heartbeats", True)
+
+    lock_claims = [
+        lock.pid for lock in locks if lock.pid is not None and pid_alive(lock.pid)
+    ]
+    _ = lock_claims  # liveness already reflected below via claim()
+    for lock in locks:
+        claim(lock.pid, "gateway.locks", True)
+
+    agreeing = {pid: sorted(set(names)) for pid, names in claims.items() if len(set(names)) >= 2}
+    if len(agreeing) == 1:
+        pid, names = next(iter(agreeing.items()))
+        value = {
+            "state": "running",
+            "pid": pid,
+            "agreeing_signals": names,
+            "signal_count": len(names),
+            "topology": topology,
+            "claims": {str(key): sorted(set(val)) for key, val in claims.items()},
+            "per_gateway": True,
+        }
+        return envelope(
+            "gateway.consensus",
+            value=value,
+            state="ok",
+            source="gateway liveness signals (per pid)",
+            reason=f"pid {pid} confirmed by {len(names)} fresh signals",
+            read_at=read_at,
+        )
+
+    if len(agreeing) > 1:
+        reason = (
+            "multiple gateways have independent consensus; not merged: "
+            f"{sorted(agreeing)}"
+        )
+    elif claims:
+        reason = (
+            "fewer than two fresh agreeing signals for any pid: "
+            + ", ".join(f"{pid}={sorted(set(names))}" for pid, names in sorted(claims.items()))
+        )
+    else:
+        reason = "no live gateway pid has a fresh liveness signal"
+    value = {
+        "state": "unknown",
+        "pid": None,
+        "agreeing_signals": [],
+        "signal_count": 0,
+        "topology": topology,
+        "claims": {str(key): sorted(set(val)) for key, val in claims.items()},
+        "per_gateway": True,
+    }
+    return envelope(
+        "gateway.consensus",
+        value=value,
+        state="unknown",
+        source="gateway liveness signals (per pid)",
+        reason=reason,
+        code="E_PARSE",
+        read_at=read_at,
+    )
+
+
+def _load_json(path: Path) -> tuple[dict[str, Any] | None, str]:
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None, "file not found"
+    except OSError as exc:
+        return None, f"unreadable: {exc}"
+    except UnicodeDecodeError as exc:
+        return None, f"not utf-8: {exc}"
+    try:
+        data = json.loads(text)
+    except ValueError as exc:
+        return None, f"invalid JSON: {exc}"
+    if not isinstance(data, dict):
+        return None, f"expected a JSON object, got {type(data).__name__}"
+    return data, ""
+
+
+def parse_timestamp(value: Any) -> float | None:
+    """Parse ISO-8601 (naive = UTC) or epoch seconds/milliseconds into epoch seconds."""
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (int, float)):
+        number = float(value)
+        if abs(number) > 1e11:  # milliseconds (gateway start_time style)
+            number /= 1000.0
+        return number
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        try:
+            return float(text)
+        except ValueError:
+            return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.timestamp()
+
+
+def _first_timestamp(*values: Any) -> float | None:
+    for value in values:
+        parsed = parse_timestamp(value)
+        if parsed is not None:
+            return parsed
+    return None
+
+
+def _age(stamp: float | None, read_at: int) -> int | None:
+    if stamp is None:
+        return None
+    return max(0, int(read_at - stamp))
+
+
+def _file_age(path: Path) -> int:
+    try:
+        return max(0, int(time.time() - os.stat(path).st_mtime))
+    except OSError:
+        return 0
+
+
+def _as_pid(value: Any) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if 0 < value <= 2**31 - 1 else None
+    if isinstance(value, str) and value.strip().isdigit():
+        return int(value.strip())
+    return None
+
+
+def _str_list(value: Any) -> list[str]:
+    if not isinstance(value, list):
+        return []
+    return sorted(str(item) for item in value if isinstance(item, str))

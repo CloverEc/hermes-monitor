@@ -1,0 +1,611 @@
+"""N3 dispatch-guard **collection** (DESIGN §5.7) — detection and reporting only.
+
+Four independent signals, none of which acts on anything:
+
+1. ``claim_without_assign`` — a ``claimed`` event with no prior assignment event while the
+   task's ``assignee`` is NULL (reconstructed from ``task_events`` + ``task_runs``).
+2. ``auto_decompose`` — tasks created by ``auto-decomposer`` inside the window, with the
+   first 20 ids and their parent links (expected count is zero).
+3. ``worker_processes`` — processes whose environment binds ``HERMES_KANBAN_BOARD``; macOS
+   via the injectable ``ps`` seam, Linux via ``/proc/<pid>/environ``. Only pid, age and
+   command *name* are reported — never a full argv, never an environment dump.
+4. ``config_drift`` — the four ``kanban:`` keys that matter, parsed line-by-line from
+   ``config.yaml`` without importing YAML; other sections are refused, not read.
+
+Severity, thresholds and alerting are M2's job. Nothing here kills, reclaims or assigns.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import sqlite3
+import sys
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Final
+
+from . import envelope
+from .config import Config
+from .kanban import BoardLocation, enumerate_boards, read_board
+from .proc import RunFn, run_argv
+from .redact import redact_text
+from .sqlite_ro import read_db, table_has
+
+__all__ = [
+    "ASSIGN_EVENT_KINDS",
+    "CLAIM_EVENT_KINDS",
+    "DRIFT_KEYS",
+    "collect_dispatch_guard",
+    "parse_kanban_block",
+    "parse_ps_env",
+]
+
+ASSIGN_EVENT_KINDS: Final[frozenset[str]] = frozenset(
+    {"assigned", "assign", "worker_assigned", "assigned_worker"}
+)
+CLAIM_EVENT_KINDS: Final[frozenset[str]] = frozenset({"claimed", "claim", "claimed_worker"})
+
+DRIFT_KEYS: Final[tuple[str, ...]] = (
+    "auto_decompose",
+    "dispatch_in_gateway",
+    "dispatch_interval_seconds",
+    "failure_limit",
+)
+
+_BOARD_ENV: Final = "HERMES_KANBAN_BOARD"
+_KANBAN_HEADER_RE: Final = re.compile(r"^kanban:\s*(?:#.*)?$")
+_KEY_RE: Final = re.compile(
+    r"^(?P<indent>\s+)(?P<key>" + "|".join(DRIFT_KEYS) + r")\s*:\s*(?P<value>.*?)\s*$"
+)
+
+
+@dataclass(frozen=True)
+class ClaimEvidence:
+    node: str | None
+    board: str
+    task_id: str
+    ts: int | None
+    run_id: int | None
+    status: str | None
+
+
+def collect_dispatch_guard(
+    home: str | Path,
+    cfg: Config,
+    *,
+    now: int | None = None,
+    tmp_root: str | Path | None = None,
+    run: RunFn = run_argv,
+    get_config: Callable[[], Mapping[str, Any]] | None = None,
+    since_s: int = 86_400,
+    node: str | None = None,
+    copy_small_max_bytes: int | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Collect all four §5.7 signal families for one home (no verdicts)."""
+    import time as _time
+
+    read_at = int(_time.time()) if now is None else int(now)
+    root = Path(home)
+    boards = enumerate_boards(root) if root.is_dir() else []
+    if tmp_root is None:
+        return {
+            name: envelope(
+                signal,
+                value=None,
+                state="unknown",
+                source="kanban boards",
+                reason="no tmp_root supplied for SQLite tiers",
+                code="E_PARSE",
+                read_at=read_at,
+            )
+            for name, signal in (
+                ("claim_without_assign", "dispatch_guard.claim_without_assign"),
+                ("auto_decompose", "dispatch_guard.auto_decompose"),
+                ("worker_processes", "dispatch_guard.worker_processes"),
+                ("config_drift", "dispatch_guard.config_drift"),
+            )
+        }
+
+    evidence: list[ClaimEvidence] = []
+    auto_rows: list[dict[str, Any]] = []
+    board_read_failures: list[dict[str, Any]] = []
+    board_slugs: list[str] = []
+    for board in boards:
+        board_slugs.append(board.slug)
+        data = read_board(
+            board,
+            tmp_root=tmp_root,
+            limit=20_000,
+            now=read_at,
+            **(
+                {"copy_small_max_bytes": copy_small_max_bytes}
+                if copy_small_max_bytes is not None
+                else {}
+            ),
+        )
+        if data.tasks["state"] in ("unreachable", "unknown"):
+            board_read_failures.append(
+                {
+                    "board": board.slug,
+                    "state": data.tasks["state"],
+                    "reason": data.tasks["reason"],
+                }
+            )
+            continue
+        tasks = [row for row in data.tasks["value"] or [] if isinstance(row, dict)]
+        events = [row for row in data.events["value"] or [] if isinstance(row, dict)]
+        evidence.extend(
+            _claims_without_assign(board, tasks, events, node=node)
+        )
+        auto_rows.extend(
+            _auto_decomposed(board, tasks, since=read_at - max(0, int(since_s)))
+        )
+        _attach_parents(board, auto_rows, tmp_root=tmp_root)
+
+    return {
+        "claim_without_assign": _claim_envelope(evidence, board_read_failures, read_at),
+        "auto_decompose": _auto_envelope(auto_rows, board_read_failures, read_at),
+        "worker_processes": collect_board_worker_processes(
+            board_slugs, now=read_at, run=run, node=node
+        ),
+        "config_drift": collect_dispatch_config(
+            root / "config.yaml", read_at=read_at, get_config=get_config
+        ),
+    }
+
+
+def _claims_without_assign(
+    board: BoardLocation,
+    tasks: list[dict[str, Any]],
+    events: list[dict[str, Any]],
+    *,
+    node: str | None,
+) -> list[ClaimEvidence]:
+    unassigned = {
+        str(task["id"]): task
+        for task in tasks
+        if task.get("id") is not None and task.get("assignee") in (None, "")
+    }
+    by_task: dict[str, list[dict[str, Any]]] = {}
+    for event in events:
+        task_id = event.get("task_id")
+        if isinstance(task_id, str):
+            by_task.setdefault(task_id, []).append(event)
+    evidence: list[ClaimEvidence] = []
+    for task_id, rows in by_task.items():
+        if task_id not in unassigned:
+            continue
+        ordered = sorted(
+            rows,
+            key=lambda row: (_as_int(row.get("created_at")) or 0, _as_int(row.get("id")) or 0),
+        )
+        saw_assign = False
+        for event in ordered:
+            kind = str(event.get("kind") or "").strip().lower()
+            if kind in ASSIGN_EVENT_KINDS:
+                saw_assign = True
+            elif kind in CLAIM_EVENT_KINDS and not saw_assign:
+                evidence.append(
+                    ClaimEvidence(
+                        node=node,
+                        board=board.slug,
+                        task_id=task_id,
+                        ts=_as_int(event.get("created_at")),
+                        run_id=_as_int(event.get("run_id")),
+                        status=unassigned[task_id].get("status"),
+                    )
+                )
+    evidence.sort(key=lambda item: (item.board, item.ts or 0, item.task_id))
+    return evidence
+
+
+def _auto_decomposed(
+    board: BoardLocation, tasks: list[dict[str, Any]], *, since: int
+) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    for task in tasks:
+        if task.get("created_by") != "auto-decomposer":
+            continue
+        created = _as_int(task.get("created_at"))
+        if created is not None and created < since:
+            continue
+        rows.append(
+            {
+                "board": board.slug,
+                "task_id": str(task.get("id")),
+                "created_at": created,
+                "status": task.get("status"),
+                "parent_refs": [],
+            }
+        )
+    rows.sort(key=lambda row: (row["created_at"] or 0, row["task_id"]))
+    return rows
+
+
+def _attach_parents(
+    board: BoardLocation,
+    rows: list[dict[str, Any]],
+    *,
+    tmp_root: str | Path,
+) -> None:
+    wanted = {row["task_id"] for row in rows if row["board"] == board.slug}
+    if not wanted:
+        return
+    links: dict[str, list[str]] = {}
+    with read_db(board.db_path, tmp_root=tmp_root) as db:
+        if not db.ok or db.conn is None or not table_has(db.conn, "task_links"):
+            return
+        try:
+            parents = db.conn.execute(
+                "SELECT parent_id, child_id FROM task_links"
+            ).fetchall()
+        except sqlite3.Error:
+            return
+    for parent, child in parents:
+        if str(child) in wanted:
+            links.setdefault(str(child), []).append(str(parent))
+    for row in rows:
+        if row["board"] == board.slug:
+            row["parent_refs"] = sorted(links.get(row["task_id"], []))
+
+
+def _claim_envelope(
+    evidence: list[ClaimEvidence], failures: list[dict[str, Any]], read_at: int
+) -> dict[str, Any]:
+    value = {
+        "evidence": [
+            {
+                "node": item.node,
+                "board": item.board,
+                "task_id": item.task_id,
+                "ts": item.ts,
+                "run_id": item.run_id,
+                "status": item.status,
+            }
+            for item in evidence
+        ],
+        "count": len(evidence),
+        "board_failures": failures,
+    }
+    if failures and not evidence:
+        return envelope(
+            "dispatch_guard.claim_without_assign",
+            value=value,
+            state="unknown",
+            source="kanban task_events + task_runs",
+            reason=f"no board could be sequenced: {failures[0]['reason']}",
+            code="E_SCHEMA_MISMATCH",
+            read_at=read_at,
+        )
+    if not evidence:
+        return envelope(
+            "dispatch_guard.claim_without_assign",
+            value=value,
+            state="empty",
+            source="kanban task_events + task_runs",
+            reason="zero claim-without-assign sequences across readable boards",
+            read_at=read_at,
+        )
+    return envelope(
+        "dispatch_guard.claim_without_assign",
+        value=value,
+        state="ok",
+        source="kanban task_events + task_runs",
+        reason=f"{len(evidence)} unassigned claim event(s) collected (rule eval M2)",
+        read_at=read_at,
+    )
+
+
+def _auto_envelope(
+    rows: list[dict[str, Any]], failures: list[dict[str, Any]], read_at: int
+) -> dict[str, Any]:
+    value = {
+        "count": len(rows),
+        "first_20": rows[:20],
+        "board_failures": failures,
+        "note": "tasks created_by=auto-decomposer in the window; expected zero (DESIGN §5.7)",
+    }
+    if failures and not rows:
+        return envelope(
+            "dispatch_guard.auto_decompose",
+            value=value,
+            state="unknown",
+            source="kanban tasks.created_by",
+            reason=f"no board could be read: {failures[0]['reason']}",
+            code="E_SCHEMA_MISMATCH",
+            read_at=read_at,
+        )
+    if not rows:
+        return envelope(
+            "dispatch_guard.auto_decompose",
+            value=value,
+            state="empty",
+            source="kanban tasks.created_by",
+            reason="zero auto-decomposer tasks in the window",
+            read_at=read_at,
+        )
+    return envelope(
+        "dispatch_guard.auto_decompose",
+        value=value,
+        state="ok",
+        source="kanban tasks.created_by",
+        reason=f"{len(rows)} auto-decomposer task(s) collected (rule eval M2)",
+        read_at=read_at,
+    )
+
+
+def collect_board_worker_processes(
+    board_slugs: Sequence[str],
+    *,
+    now: int,
+    run: RunFn = run_argv,
+    node: str | None = None,
+) -> dict[str, Any]:
+    """Signal 3: processes whose environment binds a kanban board (pid/age/name only)."""
+    known = sorted(set(board_slugs))
+    processes, error, source = _scan_process_table(run)
+    matched: list[dict[str, Any]] = []
+    unknown: list[dict[str, Any]] = []
+    for process in processes:
+        board = process.get("board")
+        record = {
+            "pid": process["pid"],
+            "board": board,
+            "age_s": process["age_s"],
+            "command_name": process["command_name"],
+            "node": node,
+        }
+        if board in known:
+            matched.append(record)
+        else:
+            unknown.append(record)
+    value = {"processes": matched, "unmatched": unknown, "known_boards": known}
+    if error is not None:
+        return envelope(
+            "dispatch_guard.worker_processes",
+            value=value,
+            state="unknown",
+            source=source,
+            reason=error,
+            code="E_PARSE",
+            read_at=now,
+        )
+    if not matched and not unknown:
+        return envelope(
+            "dispatch_guard.worker_processes",
+            value=value,
+            state="empty",
+            source=source,
+            reason="zero processes bind HERMES_KANBAN_BOARD",
+            read_at=now,
+        )
+    return envelope(
+        "dispatch_guard.worker_processes",
+        value=value,
+        state="ok",
+        source=source,
+        reason="",
+        read_at=now,
+    )
+
+
+def _scan_process_table(
+    run: RunFn,
+) -> tuple[list[dict[str, Any]], str | None, str]:
+    if sys.platform == "darwin":
+        rc, out = run(["ps", "-axeww", "-o", "pid=,etime=,command="])
+        if rc != 0:
+            return [], f"ps exited {rc}", "ps -axeww"
+        return parse_ps_env(out), None, "ps -axeww"
+    if sys.platform.startswith("linux"):
+        processes: list[dict[str, Any]] = []
+        try:
+            entries = list(Path("/proc").iterdir())
+        except OSError as exc:
+            return [], f"/proc unreadable: {exc}", "/proc/*/environ"
+        for entry in entries:
+            if not entry.name.isdigit():
+                continue
+            pid = int(entry.name)
+            try:
+                raw = (entry / "environ").read_bytes()
+            except OSError:
+                continue
+            board = _env_value(raw, _BOARD_ENV)
+            if board is None:
+                continue
+            name = _proc_comm(entry)
+            processes.append(
+                {"pid": pid, "board": board, "age_s": None, "command_name": name}
+            )
+        return processes, None, "/proc/*/environ"
+    return [], f"unsupported platform {sys.platform!r}; process scan skipped", "n/a"
+
+
+def parse_ps_env(output: str) -> list[dict[str, Any]]:
+    """Parse ``ps -axeww -o pid=,etime=,command=`` output for HERMES_KANBAN_BOARD."""
+    processes: list[dict[str, Any]] = []
+    for line in output.splitlines():
+        parts = line.strip().split(None, 2)
+        if len(parts) < 3 or not parts[0].isdigit():
+            continue
+        pid = int(parts[0])
+        age_s = _parse_etime(parts[1])
+        command = parts[2]
+        board = _env_from_command(command, _BOARD_ENV)
+        if board is None:
+            continue
+        name = _command_name(command)
+        processes.append(
+            {"pid": pid, "board": board, "age_s": age_s, "command_name": name}
+        )
+    return processes
+
+
+def _env_from_command(command: str, key: str) -> str | None:
+    match = re.search(r"(?:^|\s)" + re.escape(key) + r"=([^\s]+)", command)
+    return match.group(1) if match else None
+
+
+def _env_value(raw: bytes, key: str) -> str | None:
+    prefix = key.encode() + b"="
+    for chunk in raw.split(b"\0"):
+        if chunk.startswith(prefix):
+            return chunk[len(prefix) :].decode("utf-8", errors="replace")
+    return None
+
+
+def _proc_comm(proc_dir: Path) -> str:
+    try:
+        return (proc_dir / "comm").read_text(encoding="utf-8").strip() or "unknown"
+    except OSError:
+        return "unknown"
+
+
+def _command_name(command: str) -> str:
+    """Basename of the executable only; arguments/env are deliberately dropped."""
+    for token in command.split():
+        if "=" in token and not token.startswith("/"):
+            continue
+        stripped = token.strip("\"'")
+        if not stripped:
+            continue
+        return redact_text(os.path.basename(stripped))
+    return "unknown"
+
+
+def _parse_etime(text: str) -> int | None:
+    match = re.fullmatch(r"(?:(\d+)-)?(?:(\d+):)?(\d+):(\d+)", text.strip())
+    if not match:
+        return None
+    days = int(match.group(1) or 0)
+    hours = int(match.group(2) or 0)
+    minutes = int(match.group(3))
+    seconds = int(match.group(4))
+    return days * 86_400 + hours * 3600 + minutes * 60 + seconds
+
+
+def collect_dispatch_config(
+    config_path: Path,
+    *,
+    read_at: int,
+    get_config: Callable[[], Mapping[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Signal 4: ``kanban:`` dispatch keys from config.yaml, no YAML import."""
+    source = str(config_path)
+    values, error, absent = parse_kanban_block(config_path)
+    effective: dict[str, Any] = {}
+    effective_error: str | None = None
+    if get_config is not None:
+        try:
+            raw = get_config()
+            section = raw.get("kanban") if isinstance(raw, Mapping) else None
+            if isinstance(section, Mapping):
+                effective = {key: section[key] for key in DRIFT_KEYS if key in section}
+        except Exception as exc:  # plugin getter is outside our trust boundary
+            effective_error = f"get_config failed: {exc}"
+
+    value = {
+        "path": source,
+        "exists": config_path.is_file(),
+        "file_values": values,
+        "effective_values": effective,
+        "missing_keys": [key for key in DRIFT_KEYS if key not in values],
+        "effective_error": effective_error,
+        "note": "collection only; drift verdict is M2",
+    }
+    if absent:
+        return envelope(
+            "dispatch_guard.config_drift",
+            value=value,
+            state="empty",
+            source=source,
+            reason="no kanban: block in config.yaml",
+            read_at=read_at,
+        )
+    if error is not None:
+        return envelope(
+            "dispatch_guard.config_drift",
+            value=value,
+            state="unreachable",
+            source=source,
+            reason=error,
+            code="E_AUTH_DENIED",
+            read_at=read_at,
+        )
+    return envelope(
+        "dispatch_guard.config_drift",
+        value=value,
+        state="ok",
+        source=source,
+        read_at=read_at,
+    )
+
+
+def parse_kanban_block(path: Path) -> tuple[dict[str, Any], str | None, bool]:
+    """Return ``(values, error, absent)`` for the ``kanban:`` block of ``path``.
+
+    Only the four DRIFT_KEYS are recognized; once the block ends the parser stops and
+    never touches another section. Values are parsed as bool/int when they look like
+    one, otherwise kept as raw strings for M2 to judge.
+    """
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return {}, None, True
+    except (OSError, UnicodeDecodeError) as exc:
+        return {}, f"config.yaml unreadable: {exc}", False
+
+    values: dict[str, Any] = {}
+    in_block = False
+    block_indent: int | None = None
+    for raw_line in text.splitlines():
+        if not in_block:
+            if _KANBAN_HEADER_RE.match(raw_line):
+                in_block = True
+            continue
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(raw_line) - len(raw_line.lstrip(" "))
+        if indent == 0:
+            break  # next top-level section: refuse to read it
+        key_match = _KEY_RE.match(raw_line)
+        if key_match and (block_indent is None or len(key_match.group("indent")) == block_indent):
+            block_indent = len(key_match.group("indent"))
+            values[key_match.group("key")] = _parse_scalar(key_match.group("value"))
+        elif block_indent is None:
+            block_indent = indent
+    if not in_block:
+        return {}, None, True
+    return values, None, False
+
+
+def _parse_scalar(raw: str) -> Any:
+    text = raw.split("#", 1)[0].strip()
+    if len(text) >= 2 and text[0] == text[-1] and text[0] in "\"'":
+        text = text[1:-1]
+    lowered = text.lower()
+    if lowered in ("true", "yes", "on"):
+        return True
+    if lowered in ("false", "no", "off"):
+        return False
+    if re.fullmatch(r"-?\d+", text):
+        return int(text)
+    if re.fullmatch(r"-?\d+\.\d+", text):
+        return float(text)
+    return text
+
+
+def _as_int(value: Any) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(value)
+    if isinstance(value, str) and value.strip().lstrip("-").isdigit():
+        return int(value.strip())
+    return None
