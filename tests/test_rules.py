@@ -338,6 +338,49 @@ def test_n2_goal_stall_901_fires() -> None:
     assert stalled.subject == "goal:s1"
 
 
+def test_n2_inactive_goal_with_leftover_wait_age_is_not_a_barrier() -> None:
+    # Live shape: state.py computes waiting_until_age_s=now when waiting_until is absent
+    # on a paused/done goal. A finished goal is not a live wait barrier (DESIGN §5.4).
+    goals = envelope(
+        "state.goals",
+        {
+            "rows": [
+                goal(
+                    key="goal:paused", status="paused", waiting_until=0.0, waiting_until_age_s=NOW
+                ),
+                goal(key="goal:done", status="done", waiting_until=0.0, waiting_until_age_s=NOW),
+            ]
+        },
+    )
+    found = detect_n2(
+        node="n1", goals=goals, loops=loops([]), cron=cron([]), thresholds=TH, now=NOW
+    )
+    assert not [item for item in found if item.state == "firing"]
+
+
+def test_n2_active_goal_with_leftover_wait_age_is_not_a_barrier() -> None:
+    goals = envelope(
+        "state.goals",
+        {
+            "rows": [
+                goal(
+                    key="goal:active",
+                    status="active",
+                    last_turn_age_s=10,
+                    waiting_until=0.0,
+                    waiting_until_age_s=NOW,
+                )
+            ]
+        },
+    )
+    found = detect_n2(
+        node="n1", goals=goals, loops=loops([]), cron=cron([]), thresholds=TH, now=NOW
+    )
+    assert not [
+        item for item in found if item.rule == "wait_barrier_expired" and item.state == "firing"
+    ]
+
+
 def test_n2_goal_without_last_turn_is_insufficient() -> None:
     found = detect_n2(
         node="n1",

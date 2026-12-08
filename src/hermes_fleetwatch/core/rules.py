@@ -479,9 +479,15 @@ def detect_n2(
                         now=now,
                     )
                 )
-            if status == "waiting" or row.get("waiting_until") is not None:
+            waiting_until = row.get("waiting_until")
+            if status == "waiting":
                 overdue = row.get("waiting_until_age_s")
-                if not isinstance(overdue, int):
+                if (
+                    not isinstance(waiting_until, (int, float))
+                    or isinstance(waiting_until, bool)
+                    or waiting_until <= 0
+                    or not isinstance(overdue, int)
+                ):
                     state = "insufficient_evidence"
                     reason = "waiting_until missing: barrier deadline cannot be judged"
                     severity = "warning"
