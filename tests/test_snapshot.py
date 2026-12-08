@@ -1,0 +1,229 @@
+"""Snapshot assembly and CLI contract tests (DESIGN §3.2, §6.3, §11 M1)."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from hermes_fleetwatch.__main__ import EXIT_CONFIG, EXIT_PARTIAL, main
+from hermes_fleetwatch.core import ENVELOPE_STATES, envelope
+from hermes_fleetwatch.core.config import Config
+from hermes_fleetwatch.core.snapshot import (
+    BOARD_SIGNALS,
+    EXIT_OK,
+    NodeSnapshot,
+    collect_local,
+    envelope_states,
+    exit_status,
+    has_unreachable,
+    iter_envelopes,
+)
+from tests.fixtures import build_hermes_home
+
+
+@pytest.fixture()
+def home(tmp_path: Path) -> Path:
+    return build_hermes_home(tmp_path)
+
+
+def _cfg(home: Path, **extra: object) -> Config:
+    data: dict[str, object] = {"homes": [str(home)]}
+    data.update(extra)
+    return Config.from_mapping(data)
+
+
+def _fake_snapshot(state: str) -> NodeSnapshot:
+    shared = envelope("kanban.tasks", value=[], state=state, reason="test")
+    board = {signal: shared for signal in BOARD_SIGNALS}
+    return NodeSnapshot(
+        node=envelope("node.identity", state="ok", value={}),
+        boards={"default": board},
+        gateway=envelope("gateway.status", state="unknown"),
+        profiles=envelope("profiles.status", state="unknown"),
+        config_echo={},
+        home="/tmp/hermes",
+        read_at=1,
+    )
+
+
+def test_snapshot_shape(home: Path, tmp_path: Path) -> None:
+    snap = collect_local(_cfg(home), tmp_root=tmp_path / "scratch", now=1_000_000)
+    doc = snap.to_dict()
+    assert doc["schema_version"] == 1
+    assert doc["home"] == str(home)
+    assert doc["read_at"] == 1_000_000
+    assert set(doc["boards"]) == {"default", "alpha"}
+    for slug, board in doc["boards"].items():
+        assert set(board) == set(BOARD_SIGNALS), slug
+    assert doc["node"]["state"] == "ok"
+    assert doc["node"]["value"]["install_id"] == "0123456789abcdef0123456789abcdef"
+
+
+def test_gateway_and_profiles_are_m1b_placeholders(home: Path, tmp_path: Path) -> None:
+    doc = collect_local(_cfg(home), tmp_root=tmp_path / "scratch").to_dict()
+    assert doc["gateway"]["state"] == "unknown"
+    assert doc["gateway"]["reason"] == "gateway collector lands in M1b"
+    assert doc["profiles"]["state"] == "unknown"
+    assert doc["profiles"]["reason"] == "profile collector lands in M1b"
+
+
+def test_every_snapshot_state_is_in_the_enum(home: Path, tmp_path: Path) -> None:
+    snap = collect_local(_cfg(home), tmp_root=tmp_path / "scratch")
+    states = envelope_states(snap)
+    assert states
+    assert states <= set(ENVELOPE_STATES)
+    assert states == {"ok", "unknown"}
+    for item in iter_envelopes(snap):
+        assert item["state"] in ENVELOPE_STATES
+        if item["state"] in ("unreachable", "stale"):
+            assert item["code"] in {
+                "E_TRANSPORT_TIMEOUT",
+                "E_TRANSPORT_REFUSED",
+                "E_AUTH_DENIED",
+                "E_SCHEMA_MISMATCH",
+                "E_LOCK_ABSENT_RO_FAIL",
+                "E_PARSE",
+                "E_STALE_BUDGET",
+                "E_JOURNAL_FULL",
+                "E_PARTIAL_NODE",
+            }
+
+
+def test_healthy_snapshot_is_exit_zero(home: Path, tmp_path: Path) -> None:
+    snap = collect_local(_cfg(home), tmp_root=tmp_path / "scratch")
+    assert not has_unreachable(snap)
+    assert exit_status(snap) == EXIT_OK == 0
+
+
+def test_any_unreachable_makes_partial_exit(home: Path, tmp_path: Path) -> None:
+    (home / "kanban" / "boards" / "alpha" / "kanban.db").unlink()
+    snap = collect_local(_cfg(home), tmp_root=tmp_path / "scratch")
+    assert has_unreachable(snap)
+    assert exit_status(snap) == EXIT_PARTIAL == 3
+    assert snap.boards["alpha"]["tasks"]["state"] == "unreachable"
+    assert snap.boards["default"]["tasks"]["state"] == "ok"
+
+
+def test_snapshot_is_single_home(home: Path, tmp_path: Path) -> None:
+    second = tmp_path / "other-home"
+    second.mkdir()
+    cfg = Config.from_mapping({"homes": [str(home), str(second)]})
+    snap = collect_local(cfg, tmp_root=tmp_path / "scratch")
+    assert set(snap.boards) == {"default", "alpha"}
+    assert snap.config_echo["homes"] == [str(home), str(second)]
+
+
+def test_home_missing_yields_unknown_node_without_crash(tmp_path: Path) -> None:
+    snap = collect_local(
+        Config.from_mapping({"homes": [str(tmp_path / "nope")]}),
+        tmp_root=tmp_path / "scratch",
+    )
+    assert snap.boards == {}
+    assert snap.node["state"] == "unknown"
+
+
+def test_config_echo_has_no_secrets(tmp_path: Path) -> None:
+    cfg = Config.from_mapping(
+        {
+            "homes": ["/srv/hermes"],
+            "nodes": [
+                {
+                    "name": "thinkpad",
+                    "ssh_user": "ops",
+                    "ssh_key": "/home/ops/.ssh/id_secret",
+                    "enabled": True,
+                }
+            ],
+            "redaction": {"extra_patterns": ["SUPER-SECRET-[0-9]+"]},
+        }
+    )
+    echo = collect_local(cfg, tmp_root=tmp_path / "scratch").config_echo
+    encoded = json.dumps(echo)
+    assert "ssh_key" not in encoded
+    assert "id_secret" not in encoded
+    assert "SUPER-SECRET" not in encoded
+    assert echo["nodes"] == [{"name": "thinkpad", "enabled": True}]
+    assert echo["redaction"]["extra_patterns_count"] == 1
+
+
+def test_snapshot_to_json_roundtrips(home: Path, tmp_path: Path) -> None:
+    snap = collect_local(_cfg(home), tmp_root=tmp_path / "scratch", now=123)
+    parsed = json.loads(snap.to_json())
+    assert parsed["read_at"] == 123
+    assert parsed["schema_version"] == 1
+
+
+def test_node_snapshot_exit_helpers_ignore_unknown() -> None:
+    assert exit_status(_fake_snapshot("unknown")) == EXIT_OK
+    assert exit_status(_fake_snapshot("empty")) == EXIT_OK
+    assert exit_status(_fake_snapshot("unreachable")) == EXIT_PARTIAL
+
+
+def test_collect_local_leaves_no_temp_artifacts(home: Path, tmp_path: Path) -> None:
+    scratch = tmp_path / "scratch"
+    collect_local(_cfg(home), tmp_root=scratch)
+    assert list(scratch.iterdir()) == []
+
+
+def test_cli_refuses_without_homes(capsys: pytest.CaptureFixture[str]) -> None:
+    assert main([]) == EXIT_CONFIG == 4
+    assert "--homes" in capsys.readouterr().err
+
+
+def test_cli_snapshot_homes(home: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    assert main(["snapshot", "--homes", str(home)]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["node"]["state"] == "ok"
+    assert set(payload["boards"]) == {"default", "alpha"}
+
+
+def test_cli_snapshot_json_is_compact(home: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    assert main(["snapshot", "--homes", str(home), "--json"]) == 0
+    out = capsys.readouterr().out.strip()
+    assert "\n" not in out
+    assert json.loads(out)["schema_version"] == 1
+
+
+def test_cli_snapshot_out_file(
+    home: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    target = tmp_path / "snapshot.json"
+    assert main(["snapshot", "--homes", str(home), "--out", str(target)]) == 0
+    assert capsys.readouterr().out == ""
+    assert json.loads(target.read_text(encoding="utf-8"))["home"] == str(home)
+
+
+def test_cli_snapshot_from_config(
+    home: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    config = tmp_path / "config.json"
+    config.write_text(json.dumps({"homes": [str(home)]}), encoding="utf-8")
+    assert main(["snapshot", "--config", str(config)]) == EXIT_OK
+    assert json.loads(capsys.readouterr().out)["home"] == str(home)
+
+
+def test_cli_missing_home_is_config_error(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert main(["snapshot", "--homes", str(tmp_path / "nope")]) == EXIT_CONFIG
+    assert "does not exist" in capsys.readouterr().err
+
+
+def test_cli_bad_config_is_config_error(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    config = tmp_path / "config.json"
+    config.write_text("{not json", encoding="utf-8")
+    assert main(["snapshot", "--config", str(config)]) == EXIT_CONFIG
+    assert "invalid JSON" in capsys.readouterr().err
+
+
+def test_cli_partial_exit(
+    home: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (home / "kanban" / "boards" / "alpha" / "kanban.db").unlink()
+    assert main(["snapshot", "--homes", str(home), "--json"]) == EXIT_PARTIAL
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["boards"]["alpha"]["tasks"]["state"] == "unreachable"

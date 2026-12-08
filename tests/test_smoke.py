@@ -108,14 +108,14 @@ def test_shim_envelope_shape_matches_core() -> None:
     assert shim_payload["schema_version"] == core_payload["schema_version"] == 1
 
 
-def test_cli_main_prints_envelope(capsys: pytest.CaptureFixture[str]) -> None:
+def test_cli_refuses_without_homes(capsys: pytest.CaptureFixture[str]) -> None:
     from hermes_fleetwatch.__main__ import main as cli_main
 
-    assert cli_main([]) == 0
-    payload = json.loads(capsys.readouterr().out)
-    assert payload["signal"] == "cli"
-    assert payload["state"] == "unknown"
-    assert REQUIRED_ENVELOPE_KEYS <= set(payload)
+    assert cli_main([]) == 4
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "--homes" in captured.err
+    assert "a subcommand is required" in captured.err
 
 
 def test_mcp_stub_exits_2(capsys: pytest.CaptureFixture[str]) -> None:
