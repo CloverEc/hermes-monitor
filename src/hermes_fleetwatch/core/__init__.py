@@ -67,6 +67,7 @@ ERROR_STATES: Final[dict[str, tuple[str, ...]]] = {
     "E_PARSE": ("unknown",),
     "E_NOT_FOUND": ("unreachable", "unknown"),
     "E_PLATFORM_UNSUPPORTED": ("unknown",),
+    "E_PID_REUSED": ("unknown",),
     "E_STALE_BUDGET": ("stale",),
     "E_JOURNAL_FULL": ("ok",),
     "E_PARTIAL_NODE": ENVELOPE_STATES,

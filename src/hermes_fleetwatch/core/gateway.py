@@ -170,7 +170,7 @@ def _read_pid_file(path: Path, *, profile: str | None, read_at: int) -> _PidReco
         profile=profile,
         hermes_home=hermes_home if isinstance(hermes_home, str) else None,
         parse_error=None if pid is not None else "pid field missing or invalid",
-        start_time=_first_timestamp(
+        start_time=_recorded_start_time(
             data.get("start_time"), data.get("create_time"), data.get("started_at")
         ),
     )
@@ -256,24 +256,104 @@ def _ps_start_time(pid: int, run: RunFn) -> str | None:
     return _normalize_lstart(out)
 
 
-def _start_time_verdict(pid: int, recorded: float | None, run: RunFn) -> tuple[bool | None, str]:
-    """Compare the recorded start time with the live process's (RV-M1 R-B3-1).
+#: Maximum allowed distance between the recorded start time and `ps -o lstart=`.
+#: Locks may fingerprint a different boot event than the pid file (live host: 111 s
+#: apart), while a genuine pid reuse differs by days (DESIGN §5.1, M1d F1).
+START_TIME_TOLERANCE_S: Final = 3600.0
 
-    Returns ``(True, ...)`` on a match, ``(False, ...)`` when the pid now belongs to a
-    different process ("pid reused"), and ``(None, ...)`` when there is nothing to
-    compare — an unverifiable probe must not downgrade a healthy gateway.
+#: Plausible epoch-second window for a process start (2001-09-09 .. 2103-01-01).
+_EPOCH_S_MIN: Final = 1_000_000_000.0
+_EPOCH_S_MAX: Final = 4_200_000_000.0
+
+#: Scales upstream writers use for `start_time`: seconds, macOS ``create_time * 100``
+#: (centiseconds, live-verified), milliseconds, microseconds.
+_START_TIME_SCALES: Final = (1.0, 100.0, 1000.0, 1_000_000.0)
+
+
+def _normalize_start_time(recorded: float | None) -> float | None:
+    """Recorded ``start_time`` -> epoch seconds, or ``None`` when unusable (§5.1 F1).
+
+    Upstream writes the same field at several scales: epoch seconds in older locks,
+    epoch milliseconds, and on macOS ``round(process_birth() * 100)`` — centiseconds.
+    The live host's ``179657828738`` is that centisecond value (``1796578287.38`` s,
+    matching ``ps -o lstart=``); reading it as milliseconds yields 1975 and a bogus
+    "pid reused". Pick the scale that lands in a plausible process-start window; a
+    value that fits none (the ``< 1e9`` boot-relative sentinel, ``0``, junk) means
+    "no record" and the caller degrades to pid-alive only instead of guessing.
+    """
+    if recorded is None:
+        return None
+    try:
+        number = float(recorded)
+    except (TypeError, ValueError):
+        return None
+    if number <= 0:
+        return None
+    for scale in _START_TIME_SCALES:
+        seconds = number / scale
+        if _EPOCH_S_MIN <= seconds <= _EPOCH_S_MAX:
+            return seconds
+    return None
+
+
+def _lstart_epoch(text: str) -> float | None:
+    """Parse normalized ``ps -o lstart=`` output back into epoch seconds."""
+    try:
+        moment = datetime.strptime(text, "%a %b %d %H:%M:%S %Y")
+    except ValueError:
+        return None
+    return moment.timestamp()
+
+
+def _recorded_start_time(*values: Any) -> float | None:
+    """First raw start-time candidate, kept at its recorded scale (M1d F1).
+
+    Numbers are not rescaled here so :func:`_normalize_start_time` can pick the scale;
+    ISO-8601 strings (``started_at``) come back as epoch seconds already.
+    """
+    for value in values:
+        if value is None or isinstance(value, bool):
+            continue
+        if isinstance(value, (int, float)):
+            return float(value)
+        if isinstance(value, str):
+            text = value.strip()
+            if not text:
+                continue
+            try:
+                return float(text)
+            except ValueError:
+                parsed = parse_timestamp(text)
+                if parsed is not None:
+                    return parsed
+    return None
+
+
+def _start_time_verdict(pid: int, recorded: float | None, run: RunFn) -> tuple[bool | None, str]:
+    """Compare the recorded start time with the live process's (RV-M1 R-B3-1, M1d F1).
+
+    Returns ``(True, ...)`` within :data:`START_TIME_TOLERANCE_S`, ``(False, ...)`` when
+    the pid now belongs to a different process ("pid reused"), and ``(None, ...)`` when
+    there is nothing to compare — an unverifiable probe must not downgrade a gateway.
     """
     if recorded is None:
         return None, "no recorded start time; pid-alive only"
+    expected_epoch = _normalize_start_time(recorded)
+    if expected_epoch is None:
+        return None, f"recorded start time {recorded:g} is an unusable sentinel; pid-alive only"
     observed = _ps_start_time(pid, run)
     if observed is None:
         return None, "process start time unverifiable (ps gave no answer)"
-    expected = _normalize_lstart(_local_lstart(recorded))
-    if expected is None:
-        return None, "recorded start time unparseable"
-    if observed == expected:
-        return True, f"start time matches ps ({observed})"
-    return False, f"pid reused: ps says {observed!r}, record says {expected!r}"
+    observed_epoch = _lstart_epoch(observed)
+    if observed_epoch is None:
+        return None, f"ps start time {observed!r} unparseable; pid-alive only"
+    drift = abs(observed_epoch - expected_epoch)
+    if drift <= START_TIME_TOLERANCE_S:
+        return True, f"start time matches ps within {START_TIME_TOLERANCE_S:.0f}s ({observed})"
+    return False, (
+        f"pid reused: ps says {observed!r}, record says {_local_lstart(expected_epoch)!r} "
+        f"({drift:.0f}s apart, tolerance {START_TIME_TOLERANCE_S:.0f}s)"
+    )
 
 
 def _pid_envelope(
@@ -308,7 +388,7 @@ def _pid_envelope(
             state="unknown",
             source=source,
             reason=view["start_time_detail"],
-            code="E_SCHEMA_MISMATCH",
+            code="E_PID_REUSED",
             read_at=read_at,
         )
     return envelope(
@@ -343,7 +423,7 @@ def _locks_envelope(
             state="unknown",
             source=source,
             reason=f"pid reused by another process for profile(s): {', '.join(reused)}",
-            code="E_SCHEMA_MISMATCH",
+            code="E_PID_REUSED",
             read_at=read_at,
         )
     return envelope("gateway.locks", value=rows, state="ok", source=source, read_at=read_at)
@@ -414,7 +494,7 @@ def _read_lifecycle(
             read_at=read_at,
         )
     pid = _as_pid(data.get("pid"))
-    recorded = _first_timestamp(
+    recorded = _recorded_start_time(
         data.get("start_time"), data.get("create_time"), data.get("started_at")
     )
     alive = bool(pid is not None and pid_alive(pid))
@@ -459,7 +539,7 @@ def _read_lifecycle(
             state="unknown",
             source=source,
             reason=detail,
-            code="E_SCHEMA_MISMATCH",
+            code="E_PID_REUSED",
             read_at=read_at,
         )
     return envelope(

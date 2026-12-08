@@ -64,6 +64,7 @@
         "E_PARSE",
         "E_NOT_FOUND",
         "E_PLATFORM_UNSUPPORTED",
+        "E_PID_REUSED",
         "E_STALE_BUDGET",
         "E_JOURNAL_FULL",
         "E_PARTIAL_NODE"
