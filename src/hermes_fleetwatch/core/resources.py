@@ -149,10 +149,7 @@ def _collect_cpu(
         "cpu_percent_total": round(sum(row["cpu_percent"] for row in stats), 2),
         "partial": proc_error is not None,
     }
-    reason = (
-        f"load {load[0]:.2f}/{load[1]:.2f}/{load[2]:.2f}; "
-        f"{len(pids)} live gateway pid(s)"
-    )
+    reason = f"load {load[0]:.2f}/{load[1]:.2f}/{load[2]:.2f}; {len(pids)} live gateway pid(s)"
     if proc_error is not None:
         value["proc_error"] = proc_error
         reason += f"; per-pid cpu unreadable ({proc_error})"
@@ -180,12 +177,8 @@ def _collect_memory(
 ) -> dict[str, Any]:
     host = _host_memory(platform, run, meminfo_path)
     rss_known = proc_error is None
-    gateway_rss = (
-        sum(row["rss_kb"] * 1024 for row in stats) if rss_known else None
-    )
-    per_pid = [
-        {"pid": row["pid"], "rss_bytes": row["rss_kb"] * 1024} for row in stats
-    ]
+    gateway_rss = sum(row["rss_kb"] * 1024 for row in stats) if rss_known else None
+    per_pid = [{"pid": row["pid"], "rss_bytes": row["rss_kb"] * 1024} for row in stats]
     value: dict[str, Any] = {
         "host_total_bytes": host.get("total_bytes"),
         "host_available_bytes": host.get("available_bytes"),
@@ -234,9 +227,7 @@ def _collect_memory(
     )
 
 
-def _host_memory(
-    platform: str, run: RunFn, meminfo_path: str | Path | None
-) -> dict[str, Any]:
+def _host_memory(platform: str, run: RunFn, meminfo_path: str | Path | None) -> dict[str, Any]:
     """Host RAM totals: ``/proc/meminfo`` (Linux) or the optional macOS probe."""
     if platform.startswith("linux"):
         path = Path("/proc/meminfo") if meminfo_path is None else Path(meminfo_path)
@@ -368,9 +359,7 @@ def _collect_disk(
 # --- usage -------------------------------------------------------------------------
 
 
-def _collect_usage(
-    home: Path, cfg: Config, sampled_at: float, read_at: int
-) -> dict[str, Any]:
+def _collect_usage(home: Path, cfg: Config, sampled_at: float, read_at: int) -> dict[str, Any]:
     home_path = Path(home)
     if not home_path.exists():
         return envelope(
@@ -416,9 +405,8 @@ def _collect_usage(
             read_at=read_at,
         )
 
-    reason = (
-        f"{du['entries']} entries / {du['total_bytes']} bytes; buckets "
-        + ", ".join(f"{name}={du['buckets'][name]}" for name in BUCKET_NAMES)
+    reason = f"{du['entries']} entries / {du['total_bytes']} bytes; buckets " + ", ".join(
+        f"{name}={du['buckets'][name]}" for name in BUCKET_NAMES
     )
     if du["partial"] and du["reason"]:
         reason += f"; partial: {du['reason']}"
@@ -434,9 +422,7 @@ def _collect_usage(
     )
 
 
-def _du_cached(
-    home: Path, ttl_s: int, max_entries: int, sampled_at: float
-) -> dict[str, Any]:
+def _du_cached(home: Path, ttl_s: int, max_entries: int, sampled_at: float) -> dict[str, Any]:
     """Return the subtree walk, reusing a process-lifetime in-memory result.
 
     Nothing is written to disk: the cache dies with the process, so a snapshot
@@ -479,9 +465,7 @@ def _du_tree(home: Path, *, max_entries: int) -> dict[str, Any]:
         if not bucket_root.is_dir():
             # An absent bucket is normal, not an unreadable one: zero, not partial.
             continue
-        walked = _walk_subtree(
-            bucket_root, share, skip_top=frozenset(), label=f"{name}/"
-        )
+        walked = _walk_subtree(bucket_root, share, skip_top=frozenset(), label=f"{name}/")
         buckets[name] = walked["bytes"]
         entries += walked["entries"]
         total_bytes += walked["bytes"]
@@ -490,9 +474,7 @@ def _du_tree(home: Path, *, max_entries: int) -> dict[str, Any]:
         reasons.extend(walked["reasons"])
 
     other_budget = max(1, max_entries - share * len(BUCKET_NAMES))
-    other = _walk_subtree(
-        home, other_budget, skip_top=frozenset(BUCKET_NAMES), label="other"
-    )
+    other = _walk_subtree(home, other_budget, skip_top=frozenset(BUCKET_NAMES), label="other")
     entries += other["entries"]
     total_bytes += other["bytes"]
     errors += other["errors"]
@@ -528,9 +510,7 @@ def _walk_subtree(
         filename = getattr(exc, "filename", None) or str(exc)
         reasons.append(f"unreadable path: {filename}")
 
-    for dirpath, dirnames, filenames in os.walk(
-        str(root), followlinks=False, onerror=_onerror
-    ):
+    for dirpath, dirnames, filenames in os.walk(str(root), followlinks=False, onerror=_onerror):
         if skip_top and dirpath == str(root):
             dirnames[:] = [name for name in dirnames if name not in skip_top]
         dirnames.sort()
@@ -539,8 +519,7 @@ def _walk_subtree(
                 partial = True
                 capped = True
                 reasons.append(
-                    f"entry budget reached for {label} ({budget}); "
-                    "subtree size is a lower bound"
+                    f"entry budget reached for {label} ({budget}); subtree size is a lower bound"
                 )
                 break
             entries += 1
@@ -591,9 +570,7 @@ def _profile_log_sizes(profiles_dir: Path) -> dict[str, int]:
             continue
         total = 0
         logs_dir = os.path.join(profile.path, "logs")
-        for dirpath, dirnames, filenames in os.walk(
-            logs_dir, followlinks=False, onerror=None
-        ):
+        for dirpath, dirnames, filenames in os.walk(logs_dir, followlinks=False, onerror=None):
             dirnames.sort()
             for name in filenames:
                 size = _file_size(Path(dirpath) / name)
@@ -649,16 +626,12 @@ def _gateway_live_pids(gateway: dict[str, Any] | None) -> list[int]:
     if not isinstance(raw, (list, tuple)):
         return []
     pids = {
-        item
-        for item in raw
-        if isinstance(item, int) and not isinstance(item, bool) and item > 0
+        item for item in raw if isinstance(item, int) and not isinstance(item, bool) and item > 0
     }
     return sorted(pids)
 
 
-def _ps_stats(
-    pids: Sequence[int], run: RunFn
-) -> tuple[list[dict[str, Any]], str | None]:
+def _ps_stats(pids: Sequence[int], run: RunFn) -> tuple[list[dict[str, Any]], str | None]:
     """Read ``pid``/``rss``/``%cpu`` for ``pids`` through the shared seam."""
     if not pids:
         return [], None
@@ -680,9 +653,7 @@ def _ps_stats(
             continue
         if pid not in wanted or rss_kb < 0:
             continue
-        rows.append(
-            {"pid": pid, "rss_kb": rss_kb, "cpu_percent": cpu_percent}
-        )
+        rows.append({"pid": pid, "rss_kb": rss_kb, "cpu_percent": cpu_percent})
     if output.strip() and not rows:
         return [], "ps output unparsable"
     return rows, None

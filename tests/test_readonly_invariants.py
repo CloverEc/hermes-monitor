@@ -250,4 +250,3 @@ def test_sysctl_literal_is_confined_to_the_proc_seam() -> None:
             ):
                 offenders.append(f"{rel}:{node.lineno}")
     assert not offenders, f"sysctl literal outside core/proc.py at {offenders}"
-

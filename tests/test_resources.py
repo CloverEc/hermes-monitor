@@ -141,9 +141,7 @@ def test_config_accepts_resources_overrides(tmp_path: Path) -> None:
 
 def test_config_rejects_unknown_resources_keys(tmp_path: Path) -> None:
     with pytest.raises(ConfigError):
-        Config.from_mapping(
-            {"homes": [str(tmp_path)], "resources": {"disk_free_min": 1}}
-        )
+        Config.from_mapping({"homes": [str(tmp_path)], "resources": {"disk_free_min": 1}})
 
 
 @pytest.mark.parametrize(
@@ -660,9 +658,10 @@ def test_du_cache_is_in_memory_and_ttl_scoped(tmp_path: Path, monkeypatch) -> No
     assert first["resources.usage"]["value"]["cached"] is False
     second = collect_resources(home, cfg, now=1001, **kwargs)
     assert second["resources.usage"]["value"]["cached"] is True
-    assert second["resources.usage"]["value"]["total_bytes"] == first[
-        "resources.usage"
-    ]["value"]["total_bytes"]
+    assert (
+        second["resources.usage"]["value"]["total_bytes"]
+        == first["resources.usage"]["value"]["total_bytes"]
+    )
 
 
 def test_du_cache_ttl_zero_never_caches(tmp_path: Path, monkeypatch) -> None:
@@ -707,9 +706,7 @@ def test_snapshot_exposes_resource_envelopes(home: Path, cfg: Config) -> None:
 
 
 def test_snapshot_config_echo_lists_resource_budgets(home: Path) -> None:
-    cfg = Config.from_mapping(
-        {"homes": [str(home)], "resources": {"du_max_entries": 12}}
-    )
+    cfg = Config.from_mapping({"homes": [str(home)], "resources": {"du_max_entries": 12}})
     document = collect_local(cfg, now=1_700_000_000).to_dict()
     assert document["config_echo"]["resources"]["du_max_entries"] == 12
 
