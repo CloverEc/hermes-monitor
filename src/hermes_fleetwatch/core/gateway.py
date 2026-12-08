@@ -81,6 +81,9 @@ class _PidRecord:
     profile: str | None
     hermes_home: str | None
     parse_error: str | None
+    #: Kernel start time the writer recorded (``start_time``/``create_time``), if any.
+    #: Boot artifacts are judged by pid-alive + this value, never by file mtime.
+    start_time: float | None = None
 
     @property
     def label(self) -> str:
@@ -99,12 +102,12 @@ def collect_gateway(
 ) -> dict[str, dict[str, Any]]:
     """Collect every §5.1 gateway signal for one home.
 
-    Returns a mapping of signal name to a DESIGN §3.2 envelope. ``run`` is accepted for
-    interface symmetry with the other collectors; gateway reads need no subprocess. The
-    default ``pid_alive`` is the probe-only ``os.kill(pid, 0)`` helper; tests inject a
-    fake so no real process table is touched.
+    Returns a mapping of signal name to a DESIGN §3.2 envelope. ``run`` is the read-only
+    proc seam (``proc.run_argv``): it is used for ``ps -o lstart= -p <pid>``, which is how
+    a recorded start time is checked against the live process. The default ``pid_alive``
+    is the probe-only ``os.kill(pid, 0)`` helper; tests inject a fake so no real process
+    table is touched.
     """
-    _ = run  # no external command is needed for liveness; probes go through pid_alive
     read_at = int(time.time()) if now is None else int(now)
     root = Path(home)
     stall_s = int(cfg.thresholds.heartbeat_stall_s)
@@ -112,7 +115,9 @@ def collect_gateway(
     pid_record = _read_pid_file(root / "gateway.pid", profile=None, read_at=read_at)
     locks = _read_profile_locks(root, read_at=read_at)
     heartbeat = _read_heartbeat(root / "state" / "gateway.heartbeat", read_at, stall_s)
-    lifecycle = _read_lifecycle(root / "state" / "gateway.lifecycle.json", read_at, stall_s)
+    lifecycle = _read_lifecycle(
+        root / "state" / "gateway.lifecycle.json", read_at, pid_alive=pid_alive, run=run
+    )
     state = _read_gateway_state(root / "gateway_state.json", read_at, stall_s)
     heartbeats = _read_heartbeats_table(
         root / "state.db",
@@ -123,7 +128,7 @@ def collect_gateway(
     )
 
     records = [pid_record, *locks]
-    views = [_record_view(record, pid_alive) for record in records]
+    views = [_record_view(record, pid_alive, run, read_at) for record in records]
     live_pids = {view["pid"] for view in views if view["alive"]}
     served = state["value"].get("served_profiles", []) if isinstance(state["value"], dict) else []
     topology = _topology(live_pids, locks, served, read_at)
@@ -142,8 +147,8 @@ def collect_gateway(
     )
 
     return {
-        "gateway.pid": _pid_envelope(pid_record, pid_alive, read_at),
-        "gateway.locks": _locks_envelope(locks, pid_alive, read_at),
+        "gateway.pid": _pid_envelope(pid_record, pid_alive, read_at, run),
+        "gateway.locks": _locks_envelope(locks, pid_alive, read_at, run),
         "gateway.heartbeat": heartbeat,
         "gateway.lifecycle": lifecycle,
         "gateway.state": state,
@@ -168,6 +173,9 @@ def _read_pid_file(path: Path, *, profile: str | None, read_at: int) -> _PidReco
         profile=profile,
         hermes_home=hermes_home if isinstance(hermes_home, str) else None,
         parse_error=None if pid is not None else "pid field missing or invalid",
+        start_time=_first_timestamp(
+            data.get("start_time"), data.get("create_time"), data.get("started_at")
+        ),
     )
 
 
@@ -189,9 +197,29 @@ def _read_profile_locks(home: Path, *, read_at: int) -> list[_PidRecord]:
 
 
 def _record_view(
-    record: _PidRecord, pid_alive: Callable[[int], bool]
+    record: _PidRecord,
+    pid_alive: Callable[[int], bool],
+    run: RunFn = run_argv,
+    read_at: int | None = None,
 ) -> dict[str, Any]:
+    """One pid record judged the DESIGN §5.1 way: pid-alive + recorded start time.
+
+    File mtime is reported for information only — boot artifacts (``gateway.pid``,
+    ``gateway.lock``, ``gateway.lifecycle.json``) stay in place for the whole life of a
+    healthy gateway, so ageing them past a freshness budget produced false staleness
+    (RV-M1 R-B3-1).
+    """
     alive = bool(record.pid is not None and pid_alive(record.pid))
+    match: bool | None = None
+    detail = "not alive; start time not compared"
+    if alive and record.pid is not None:
+        match, detail = _start_time_verdict(record.pid, record.start_time, run)
+    if not alive:
+        verdict = "dead"
+    elif match is False:
+        verdict = "reused"
+    else:
+        verdict = "live"
     return {
         "label": record.label,
         "profile": record.profile,
@@ -199,12 +227,63 @@ def _record_view(
         "pid": record.pid,
         "hermes_home": record.hermes_home,
         "alive": alive,
+        "verdict": verdict,
         "parse_error": record.parse_error,
-        "file_age_s": _file_age(record.path),
+        "start_time": record.start_time,
+        "start_time_match": match,
+        "start_time_detail": detail,
+        "file_age_s": _file_age(record.path, read_at),
     }
 
 
-def _pid_envelope(record: _PidRecord, pid_alive: Any, read_at: int) -> dict[str, Any]:
+def _normalize_lstart(text: str) -> str | None:
+    """Collapse ``ps -o lstart=``'s padding so the value compares as one format."""
+    collapsed = " ".join(text.split())
+    return collapsed or None
+
+
+def _local_lstart(epoch: float) -> str:
+    """Render an epoch the way ``ps -o lstart=`` prints it (local time, day padded)."""
+    moment = datetime.fromtimestamp(epoch)
+    return f"{moment.strftime('%a %b')} {moment.day:>2} {moment.strftime('%H:%M:%S %Y')}"
+
+
+def _ps_start_time(pid: int, run: RunFn) -> str | None:
+    """``ps -o lstart= -p <pid>`` through the proc seam; ``None`` when unverifiable."""
+    try:
+        rc, out = run(["ps", "-o", "lstart=", "-p", str(pid)])
+    except OSError:
+        return None
+    if rc != 0:
+        return None
+    return _normalize_lstart(out)
+
+
+def _start_time_verdict(
+    pid: int, recorded: float | None, run: RunFn
+) -> tuple[bool | None, str]:
+    """Compare the recorded start time with the live process's (RV-M1 R-B3-1).
+
+    Returns ``(True, ...)`` on a match, ``(False, ...)`` when the pid now belongs to a
+    different process ("pid reused"), and ``(None, ...)`` when there is nothing to
+    compare — an unverifiable probe must not downgrade a healthy gateway.
+    """
+    if recorded is None:
+        return None, "no recorded start time; pid-alive only"
+    observed = _ps_start_time(pid, run)
+    if observed is None:
+        return None, "process start time unverifiable (ps gave no answer)"
+    expected = _normalize_lstart(_local_lstart(recorded))
+    if expected is None:
+        return None, "recorded start time unparseable"
+    if observed == expected:
+        return True, f"start time matches ps ({observed})"
+    return False, f"pid reused: ps says {observed!r}, record says {expected!r}"
+
+
+def _pid_envelope(
+    record: _PidRecord, pid_alive: Any, read_at: int, run: RunFn = run_argv
+) -> dict[str, Any]:
     source = str(record.path)
     if not record.path.exists():
         return envelope(
@@ -216,7 +295,7 @@ def _pid_envelope(record: _PidRecord, pid_alive: Any, read_at: int) -> dict[str,
             code="E_PARSE",
             read_at=read_at,
         )
-    view = _record_view(record, pid_alive)
+    view = _record_view(record, pid_alive, run, read_at)
     if record.parse_error:
         return envelope(
             "gateway.pid",
@@ -227,6 +306,16 @@ def _pid_envelope(record: _PidRecord, pid_alive: Any, read_at: int) -> dict[str,
             code="E_PARSE",
             read_at=read_at,
         )
+    if view["verdict"] == "reused":
+        return envelope(
+            "gateway.pid",
+            value=view,
+            state="unknown",
+            source=source,
+            reason=view["start_time_detail"],
+            code="E_SCHEMA_MISMATCH",
+            read_at=read_at,
+        )
     return envelope(
         "gateway.pid",
         value=view,
@@ -234,11 +323,12 @@ def _pid_envelope(record: _PidRecord, pid_alive: Any, read_at: int) -> dict[str,
         source=source,
         reason="" if view["alive"] else f"pid {record.pid} is not alive",
         read_at=read_at,
-        staleness_s=view["file_age_s"],
     )
 
 
-def _locks_envelope(locks: list[_PidRecord], pid_alive: Any, read_at: int) -> dict[str, Any]:
+def _locks_envelope(
+    locks: list[_PidRecord], pid_alive: Any, read_at: int, run: RunFn = run_argv
+) -> dict[str, Any]:
     source = "profiles/*/gateway.lock"
     if not locks:
         return envelope(
@@ -249,7 +339,18 @@ def _locks_envelope(locks: list[_PidRecord], pid_alive: Any, read_at: int) -> di
             reason="no per-profile gateway.lock files",
             read_at=read_at,
         )
-    rows = [_record_view(record, pid_alive) for record in locks]
+    rows = [_record_view(record, pid_alive, run, read_at) for record in locks]
+    reused = [row["label"] for row in rows if row["verdict"] == "reused"]
+    if reused:
+        return envelope(
+            "gateway.locks",
+            value=rows,
+            state="unknown",
+            source=source,
+            reason=f"pid reused by another process for profile(s): {', '.join(reused)}",
+            code="E_SCHEMA_MISMATCH",
+            read_at=read_at,
+        )
     return envelope("gateway.locks", value=rows, state="ok", source=source, read_at=read_at)
 
 
@@ -270,7 +371,7 @@ def _read_heartbeat(path: Path, read_at: int, stall_s: int) -> dict[str, Any]:
     stamp = _first_timestamp(data.get("updated_at"), data.get("written_at"), data.get("ts"))
     age = _age(stamp, read_at)
     if age is None:
-        age = _file_age(path)
+        age = _file_age(path, read_at)
     fresh = age <= stall_s
     value = {
         "pid": pid,
@@ -292,7 +393,19 @@ def _read_heartbeat(path: Path, read_at: int, stall_s: int) -> dict[str, Any]:
     )
 
 
-def _read_lifecycle(path: Path, read_at: int, stall_s: int) -> dict[str, Any]:
+def _read_lifecycle(
+    path: Path,
+    read_at: int,
+    *,
+    pid_alive: Any = default_pid_alive,
+    run: RunFn = run_argv,
+) -> dict[str, Any]:
+    """``gateway.lifecycle.json`` is phase evidence keyed to a live pid (no age budget).
+
+    The record is written once at boot and never refreshed, so its mtime says nothing
+    about health (RV-M1 R-B3-1): a 48 h-old file whose pid is still alive *and* still
+    the same process (recorded start time matches) is ``ok``.
+    """
     source = str(path)
     data, err = _load_json(path)
     if data is None:
@@ -306,25 +419,61 @@ def _read_lifecycle(path: Path, read_at: int, stall_s: int) -> dict[str, Any]:
             read_at=read_at,
         )
     pid = _as_pid(data.get("pid"))
-    age = _file_age(path)
-    fresh = age <= stall_s
+    recorded = _first_timestamp(
+        data.get("start_time"), data.get("create_time"), data.get("started_at")
+    )
+    alive = bool(pid is not None and pid_alive(pid))
+    match: bool | None = None
+    detail = "no live pid to compare"
+    if alive and pid is not None:
+        match, detail = _start_time_verdict(pid, recorded, run)
     value = {
         "phase": data.get("phase"),
         "pid": pid,
         "started_at": data.get("started_at"),
         "create_time": data.get("create_time"),
-        "file_age_s": age,
-        "fresh": fresh,
+        "start_time_match": match,
+        "start_time_detail": detail,
+        "alive": alive,
+        "file_age_s": _file_age(path, read_at),
     }
+    if pid is None:
+        return envelope(
+            "gateway.lifecycle",
+            value=value,
+            state="unknown",
+            source=source,
+            reason="lifecycle record has no usable pid",
+            code="E_PARSE",
+            read_at=read_at,
+        )
+    if not alive:
+        return envelope(
+            "gateway.lifecycle",
+            value=value,
+            state="unknown",
+            source=source,
+            reason=f"lifecycle pid {pid} is not alive — phase describes no running gateway",
+            code="E_NOT_FOUND",
+            read_at=read_at,
+        )
+    if match is False:
+        return envelope(
+            "gateway.lifecycle",
+            value=value,
+            state="unknown",
+            source=source,
+            reason=detail,
+            code="E_SCHEMA_MISMATCH",
+            read_at=read_at,
+        )
     return envelope(
         "gateway.lifecycle",
         value=value,
-        state="ok" if fresh else "stale",
+        state="ok",
         source=source,
-        reason="" if fresh else f"lifecycle file age {age}s exceeds {stall_s}s cutoff",
-        code=None if fresh else "E_STALE_BUDGET",
+        reason=f"phase {data.get('phase')!r} attested by live pid {pid}",
         read_at=read_at,
-        staleness_s=age,
     )
 
 
@@ -346,7 +495,7 @@ def _read_gateway_state(path: Path, read_at: int, stall_s: int) -> dict[str, Any
     updated = _first_timestamp(updated_raw)
     state_age = _age(updated, read_at)
     if state_age is None:
-        state_age = _file_age(path)
+        state_age = _file_age(path, read_at)
     state_fresh = state_age <= stall_s
 
     platforms = _platform_entries(data.get("platforms"), read_at, stall_s)
@@ -622,7 +771,7 @@ def _consensus(
             return
         claims.setdefault(pid, []).append(signal_name)
 
-    pid_age = _file_age(pid_record.path)
+    pid_age = _file_age(pid_record.path, read_at)
     claim(pid_record.pid, "gateway.pid", pid_age <= stall_s)
 
     heartbeat_value = heartbeat.get("value") or {}
@@ -761,9 +910,15 @@ def _age(stamp: float | None, read_at: int) -> int | None:
     return max(0, int(read_at - stamp))
 
 
-def _file_age(path: Path) -> int:
+def _file_age(path: Path, read_at: int | None = None) -> int:
+    """Seconds since ``path``'s mtime, measured against the collector's ``read_at``.
+
+    ``read_at`` is threaded through so a replayed snapshot cannot mix clock sources
+    (RV-M1 R-B3-7); it defaults to now only for ad-hoc callers.
+    """
+    now = time.time() if read_at is None else read_at
     try:
-        return max(0, int(time.time() - os.stat(path).st_mtime))
+        return max(0, int(now - os.stat(path).st_mtime))
     except OSError:
         return 0
 

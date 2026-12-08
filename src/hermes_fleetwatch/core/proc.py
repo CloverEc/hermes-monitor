@@ -26,6 +26,11 @@ __all__ = ["DEFAULT_TIMEOUT_S", "PID_MAX", "RunFn", "pid_alive", "run_argv"]
 #: Liveness probes must never hang; every command is read-only and fast.
 DEFAULT_TIMEOUT_S: Final = 5.0
 
+#: Commands run under a C locale so their output is parseable regardless of the
+#: operator's ``LANG``: ``ps -o lstart=`` prints ``Wed Dec  9 02:58:56 2026`` under
+#: ``LC_ALL=C`` but month/day names (or ``12/ 9``) under other locales.
+DETERMINISTIC_ENV: Final = {"LC_ALL": "C", "LANG": "C"}
+
 #: ``pid_t`` upper bound is platform specific; reject obvious garbage early.
 PID_MAX: Final = 2**31 - 1
 
@@ -46,6 +51,7 @@ def run_argv(argv: Sequence[str], *, timeout_s: float = DEFAULT_TIMEOUT_S) -> tu
             text=True,
             timeout=timeout_s,
             check=False,
+            env={**os.environ, **DETERMINISTIC_ENV},
         )
     except (OSError, subprocess.SubprocessError, ValueError):
         return 127, ""

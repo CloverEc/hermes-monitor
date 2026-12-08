@@ -45,7 +45,99 @@ def test_heartbeat_and_lifecycle_are_read(home: Path, tmp_path: Path) -> None:
     assert gw["gateway.heartbeat"]["value"]["pid"] == os.getpid()
     assert gw["gateway.heartbeat"]["value"]["fresh"] is True
     assert gw["gateway.lifecycle"]["value"]["phase"] == "running"
-    assert gw["gateway.lifecycle"]["value"]["fresh"] is True
+    # No freshness budget on boot artifacts (RV-M1 R-B3-1): the record is attested by
+    # the live pid and its recorded start time, not by mtime.
+    assert gw["gateway.lifecycle"]["value"]["alive"] is True
+    assert gw["gateway.lifecycle"]["value"]["start_time_match"] is True
+    assert gw["gateway.lifecycle"]["state"] == "ok"
+
+
+def _rewrite(path: Path, **fields: object) -> None:
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data.update(fields)
+    path.write_text(json.dumps(data), encoding="utf-8")
+
+
+def _age(path: Path, hours: float = 48.0) -> None:
+    stamp = time.time() - hours * 3600
+    os.utime(path, (stamp, stamp))
+
+
+def test_boot_artifacts_are_not_mtime_aged(home: Path, tmp_path: Path) -> None:
+    """RV-M1 R-B3-1: pid/lock/lifecycle are judged by liveness, never by file age."""
+    _age(home / "gateway.pid")
+    _age(home / "state" / "gateway.lifecycle.json")
+    gw = collect_gateway(home, _cfg(home), now=int(time.time()), tmp_root=tmp_path / "s")
+    assert gw["gateway.pid"]["state"] == "ok"
+    assert gw["gateway.pid"]["value"]["verdict"] == "live"
+    assert gw["gateway.lifecycle"]["state"] == "ok"
+    # The age is still reported, it just carries no verdict.
+    assert gw["gateway.lifecycle"]["value"]["file_age_s"] > 47 * 3600
+
+
+def test_heartbeat_is_still_mtime_aged(home: Path, tmp_path: Path) -> None:
+    """Only the *derived* heartbeat artefacts keep a freshness budget."""
+    _rewrite(home / "state" / "gateway.heartbeat", updated_at=int(time.time()) - 48 * 3600)
+    gw = collect_gateway(home, _cfg(home), now=int(time.time()), tmp_root=tmp_path / "s")
+    beat = gw["gateway.heartbeat"]
+    assert beat["state"] == "stale"
+    assert beat["code"] == "E_STALE_BUDGET"
+
+
+def test_pid_reuse_is_unknown_not_healthy(home: Path, tmp_path: Path) -> None:
+    """A live pid whose recorded start time differs is a different process entirely."""
+    _rewrite(home / "gateway.pid", start_time=1_000_000_000.0)
+    _rewrite(
+        home / "profiles" / "maint" / "gateway.lock",
+        pid=os.getpid(),
+        start_time=1_000_000_000.0,
+    )
+    gw = collect_gateway(home, _cfg(home), now=int(time.time()), tmp_root=tmp_path / "s")
+    pid = gw["gateway.pid"]
+    assert pid["state"] == "unknown"
+    assert pid["code"] == "E_SCHEMA_MISMATCH"
+    assert pid["value"]["start_time_match"] is False
+    assert pid["value"]["verdict"] == "reused"
+    locks = gw["gateway.locks"]
+    assert locks["state"] == "unknown"
+    assert locks["code"] == "E_SCHEMA_MISMATCH"
+    assert locks["value"][0]["verdict"] == "reused"
+
+
+def test_lifecycle_for_dead_pid_is_unknown(tmp_path: Path) -> None:
+    """Phase evidence is only evidence while the pid it names is alive."""
+    from tests.fixtures import build_hermes_home, spawn_and_reap_pid
+
+    home = build_hermes_home(tmp_path, now=int(time.time()))
+    _rewrite(home / "state" / "gateway.lifecycle.json", pid=spawn_and_reap_pid())
+    gw = collect_gateway(home, _cfg(home), now=int(time.time()), tmp_root=tmp_path / "s")
+    life = gw["gateway.lifecycle"]
+    assert life["state"] == "unknown"
+    assert life["code"] == "E_NOT_FOUND"
+    assert life["value"]["alive"] is False
+
+
+def test_start_time_probe_uses_the_proc_seam(home: Path, tmp_path: Path) -> None:
+    """``ps -o lstart= -p <pid>`` goes through the injected read-only seam."""
+    from hermes_fleetwatch.core.gateway import _local_lstart, _normalize_lstart
+
+    recorded = json.loads((home / "gateway.pid").read_text(encoding="utf-8"))["start_time"]
+    expected = _normalize_lstart(_local_lstart(recorded))
+    seen: list[list[str]] = []
+
+    def fake_run(argv: list[str]) -> tuple[int, str]:
+        seen.append(list(argv))
+        return 0, expected + "\n"
+
+    gw = collect_gateway(
+        home, _cfg(home), now=int(time.time()), tmp_root=tmp_path / "s", run=fake_run
+    )
+    assert gap_ok(seen)
+    assert gw["gateway.pid"]["value"]["start_time_match"] is True
+
+
+def gap_ok(seen: list[list[str]]) -> bool:
+    return bool(seen) and seen[0][:3] == ["ps", "-o", "lstart="] and seen[0][3] == "-p"
 
 
 def test_gateway_state_platforms_are_nested(home: Path, tmp_path: Path) -> None:

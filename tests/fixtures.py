@@ -18,7 +18,10 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import subprocess
+import sys
 import time
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Final
 
@@ -101,6 +104,43 @@ CREATE TABLE task_workspaces (
     created_at INTEGER NOT NULL
 );
 """
+
+
+def process_start_epoch(pid: int) -> float:
+    """Epoch seconds at which ``pid`` started, read with ``ps -o lstart=``.
+
+    Portable across macOS and Linux and parsed back with the same local-time format the
+    collector uses, so a fixture built from this value compares equal to a live probe.
+    """
+    try:
+        completed = subprocess.run(
+            ["ps", "-o", "lstart=", "-p", str(pid)],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=10,
+            env={**os.environ, "LC_ALL": "C", "LANG": "C"},
+        )
+    except (OSError, subprocess.SubprocessError):
+        return float(int(time.time()))
+    text = " ".join(completed.stdout.split())
+    if not text:
+        return float(int(time.time()))
+    try:
+        return datetime.strptime(text, "%a %b %d %H:%M:%S %Y").timestamp()
+    except ValueError:
+        return float(int(time.time()))
+
+
+def spawn_and_reap_pid() -> int:
+    """Return a pid that really existed and has been reaped (portable "dead pid").
+
+    Beats a hard-coded ``999999``: it avoids both collision with a live process on a
+    busy host and any assumption about pid numbering (RV-M1 R-B5-1).
+    """
+    child = subprocess.Popen([sys.executable, "-c", "pass"])
+    child.wait()
+    return int(child.pid)
 
 
 def build_hermes_home(root: Path, *, now: int | None = None) -> Path:
@@ -405,13 +445,16 @@ def _write_gateway_files(home: Path, now: int) -> None:
     state_dir = home / "state"
     state_dir.mkdir(parents=True, exist_ok=True)
     pid = os.getpid()
+    # The real start time of this very process, so the collector's "pid alive AND
+    # recorded start time matches" verdict is exercised end-to-end, not faked.
+    started = process_start_epoch(pid)
     (home / "gateway.pid").write_text(
         json.dumps(
             {
                 "pid": pid,
                 "kind": "gateway",
                 "argv": ["hermes", "gateway"],
-                "start_time": now - 100,
+                "start_time": started,
                 "hermes_home": str(home),
                 "pidns": 1,
             }
@@ -424,7 +467,7 @@ def _write_gateway_files(home: Path, now: int) -> None:
                 "pid": pid,
                 "updated_at": now,
                 "monotonic": 123.4,
-                "start_time": now - 100,
+                "start_time": started,
                 "loop_tick_socket": True,
                 "loop_tick_tcp_port": 0,
             }
@@ -437,9 +480,9 @@ def _write_gateway_files(home: Path, now: int) -> None:
                 "phase": "running",
                 "pid": pid,
                 "pidns": 1,
-                "start_time": now - 100,
-                "started_at": now - 100,
-                "create_time": now - 100,
+                "start_time": started,
+                "started_at": started,
+                "create_time": started,
             }
         ),
         encoding="utf-8",
