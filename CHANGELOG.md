@@ -86,6 +86,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     boot-drift case, days-drift -> `E_PID_REUSED`, `_normalize_start_time` units, and
     cron-absent profiles with no `unreachable` envelope anywhere.
 
+- **M2a — detection rules (N1–N4) and `findings` CLI.** Rules are pure functions over the
+  M1 envelopes: no filesystem reads, no subprocesses, no new mutation surface.
+  - `core.rules` — stable-hash `Finding` records (`finding_id`, detector, rule, severity,
+    state, node/board/profile, subject, cited evidence paths+values, first/last seen,
+    reason) plus `evaluate_findings()` assembly with dedupe by stable id.
+  - **N1** `worker_stalled` (claim heartbeat vs `heartbeat_stale_s`, pid probe),
+    `claim_expired`, `continuation_hung` (goal wants continuation with no fresh worker).
+  - **N2** `goal_stalled` (>900 s), `loop_stalled` (overdue >900 s), `wait_barrier_expired`
+    (grace 120 s, error beyond `_MAX_BARRIER_WAIT_S` 1800 s), `ticker_silent` (>200 s).
+  - **N3** `unintended_worker` (live board claim on a board with zero legitimately
+    claimable tasks), `unauthorized_claim`, `auto_decompose_churn`; reuses the §5.7
+    collector output verbatim (macOS env stays `E_PLATFORM_UNSUPPORTED`, never "healthy").
+  - **N4** `worktree_orphan`, `worktree_lost`, `worktree_registry_stale`, and
+    `worktree_abnormal_cleanup` (reported `insufficient_evidence` until the M2b last-good
+    snapshot store exists).
+  - **Never fabricate:** any missing, stale or unreachable input yields
+    `insufficient_evidence`, and an unreachable board suppresses worker findings instead
+    of reporting them healthy (DESIGN §4.1).
+  - `core.snapshot` adds the `findings` section; `core.config.ThresholdsCfg` wires the
+    §6.4 defaults (claim heartbeat 3600 s, stale claim 14400 s, goal 900 s, ticker 200 s,
+    barrier 1800 s, grace 120 s, blocked 24 h) with the existing strict unknown-key
+    rejection.
+  - `hermes-fleetwatch findings --homes … [--board SLUG] [--json] [--all]` prints firing
+    and insufficient verdicts by default, exit `0` (nothing firing), `3` (any firing) or
+    `4` (config error).
+  - `schema/core/finding.schema.json` publishes the Finding contract; every emitted
+    finding is validated and asserted secret-free.
+  - Tests: 332 -> 384, adding per-detector firing/healthy/insufficient cases, 899/901 s
+    and 200/201 s boundaries, stable-id/dedupe, host-unknown suppression, and CLI/schema
+    coverage.
+
 ### Changed
 
 - README status now reads "M1 complete pending review (core engine + collectors)".
