@@ -240,21 +240,24 @@ def test_topology_multiplex_for_one_shared_pid(home: Path, tmp_path: Path) -> No
 
 
 def test_topology_multi_gateway_for_distinct_pids(tmp_path: Path) -> None:
+    # No recorded start_time on purpose: this test is about topology, and a start-time
+    # comparison would run a real ``ps`` against pids that may or may not exist on the
+    # runner (pid 111/222 are often taken), making the test host-dependent. With no
+    # recorded start time the verdict is pid-alive only, which the seam controls.
     home = tmp_path / "h"
     for profile in ("p1", "p2"):
         (home / "profiles" / profile).mkdir(parents=True)
         (home / "profiles" / profile / "gateway.lock").write_text(
-            json.dumps({"pid": 222, "kind": "gateway", "start_time": 1}), encoding="utf-8"
+            json.dumps({"pid": 222, "kind": "gateway"}), encoding="utf-8"
         )
-    (home / "gateway.pid").write_text(
-        json.dumps({"pid": 111, "kind": "gateway", "start_time": 1}), encoding="utf-8"
-    )
+    (home / "gateway.pid").write_text(json.dumps({"pid": 111, "kind": "gateway"}), encoding="utf-8")
     gw = collect_gateway(
         home,
         _cfg(home),
         now=int(time.time()),
         tmp_root=tmp_path / "s",
         pid_alive=lambda pid: pid in (111, 222),
+        run=lambda argv: (1, ""),
     )
     topo = gw["gateway.topology"]["value"]
     assert topo["mode"] == "multi-gateway"
