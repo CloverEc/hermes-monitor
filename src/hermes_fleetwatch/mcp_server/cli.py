@@ -19,6 +19,8 @@ EXIT_NOT_IMPLEMENTED = 2
 
 def main_stub(argv: list[str] | None = None) -> int:
     """Print one envelope and return exit code 2 (documented "not implemented")."""
-    payload = envelope(signal="mcp", state="unknown", reason="MCP server ships in M3")
+    payload = envelope(
+        signal="mcp", state="unknown", reason="MCP server ships in M3", code="E_PARTIAL_NODE"
+    )
     print(json.dumps(payload, sort_keys=True))
     return EXIT_NOT_IMPLEMENTED

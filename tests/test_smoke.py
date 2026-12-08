@@ -11,7 +11,13 @@ from pathlib import Path
 import pytest
 
 import hermes_fleetwatch
-from hermes_fleetwatch.core import ENVELOPE_STATES, ERROR_CODES, envelope
+from hermes_fleetwatch.core import (
+    ENVELOPE_STATES,
+    ERROR_CODES,
+    ERROR_STATES,
+    envelope,
+    legal_states,
+)
 from hermes_fleetwatch.mcp_server.cli import EXIT_NOT_IMPLEMENTED, main_stub
 from hermes_fleetwatch.shim import _envelope as shim_envelope
 
@@ -38,10 +44,16 @@ EXPECTED_ERROR_CODES = (
     "E_SCHEMA_MISMATCH",
     "E_LOCK_ABSENT_RO_FAIL",
     "E_PARSE",
+    "E_NOT_FOUND",
+    "E_PLATFORM_UNSUPPORTED",
+    "E_PID_REUSED",
     "E_STALE_BUDGET",
     "E_JOURNAL_FULL",
     "E_PARTIAL_NODE",
 )
+
+#: DESIGN §3.3 (state -> the code a coded state must carry in these tests).
+CODED_STATES = {"stale": "E_STALE_BUDGET", "unreachable": "E_NOT_FOUND", "unknown": "E_PARSE"}
 
 
 def test_version() -> None:
@@ -58,7 +70,14 @@ def test_error_codes_match_design() -> None:
 
 @pytest.mark.parametrize("state", EXPECTED_STATES)
 def test_envelope_accepts_every_state(state: str) -> None:
-    payload = envelope(signal="test", state=state, source="/tmp/x", reason="r", read_at=1)
+    payload = envelope(
+        signal="test",
+        state=state,
+        source="/tmp/x",
+        reason="r",
+        read_at=1,
+        code=CODED_STATES.get(state),
+    )
     assert payload["state"] == state
     assert REQUIRED_ENVELOPE_KEYS <= set(payload)
     assert payload["read_at"] == 1
@@ -66,18 +85,51 @@ def test_envelope_accepts_every_state(state: str) -> None:
     assert payload["schema_version"] == 1
 
 
-@pytest.mark.parametrize("code", EXPECTED_ERROR_CODES)
-def test_envelope_accepts_every_error_code(code: str) -> None:
-    payload = envelope(signal="test", state="unreachable", reason="r", code=code)
+@pytest.mark.parametrize(
+    ("code", "state"), [(code, states[0]) for code, states in ERROR_STATES.items()]
+)
+def test_envelope_accepts_every_error_code(code: str, state: str) -> None:
+    payload = envelope(signal="test", state=state, reason="r", code=code)
     assert payload["code"] == code
+    assert payload["state"] == state
+
+
+@pytest.mark.parametrize(
+    ("state", "code"),
+    [
+        ("unreachable", "E_PARSE"),
+        ("unreachable", "E_PLATFORM_UNSUPPORTED"),
+        ("unknown", "E_AUTH_DENIED"),
+        ("ok", "E_STALE_BUDGET"),
+        ("stale", "E_PARSE"),
+        ("empty", "E_NOT_FOUND"),
+        ("empty", "E_PARSE"),
+        ("unknown", None),
+        ("unreachable", None),
+        ("stale", None),
+        ("bogus", None),
+        ("unknown", "E_NOPE"),
+    ],
+)
+def test_envelope_rejects_illegal_pairs(state: str, code: str | None) -> None:
+    """The §3.3 matrix is enforced, not just documented (RV-M1 R-B2-2)."""
+    with pytest.raises(ValueError):
+        envelope(signal="test", state=state, reason="r", code=code)
+
+
+def test_legal_states_helper() -> None:
+    assert legal_states(None) == ENVELOPE_STATES
+    assert legal_states("E_NOT_FOUND") == ("unreachable", "unknown")  # §3.1 install_id
+    assert legal_states("E_PARSE") == ("unknown",)
+    assert legal_states("E_JOURNAL_FULL") == ("ok",)
 
 
 def test_envelope_defaults() -> None:
-    payload = envelope("sig")
+    payload = envelope("sig", code="E_PARSE")
     assert payload["value"] is None
     assert payload["source"] == ""
     assert payload["reason"] == ""
-    assert payload["code"] is None
+    assert payload["code"] == "E_PARSE"
     assert payload["state"] == "unknown"
     assert isinstance(payload["read_at"], int) and payload["read_at"] > 0
 
@@ -92,7 +144,7 @@ def test_envelope_rejects_unknown_state_and_code() -> None:
 def test_empty_is_distinct_from_unreachable() -> None:
     empty = envelope("kanban.boards", value=[], state="empty", reason="read ok, zero rows")
     unreachable = envelope(
-        "kanban.boards", state="unreachable", reason="db missing", code="E_PARSE"
+        "kanban.boards", state="unreachable", reason="db missing", code="E_NOT_FOUND"
     )
     assert empty["value"] == []
     assert unreachable["value"] is None
@@ -102,20 +154,20 @@ def test_empty_is_distinct_from_unreachable() -> None:
 def test_shim_envelope_shape_matches_core() -> None:
     # shim.py cannot import the package inside a zipapp, so its envelope is a local copy;
     # this keeps the copies from drifting.
-    shim_payload = shim_envelope("shim", "unknown", "reason")
-    core_payload = envelope("shim", state="unknown", reason="reason")
+    shim_payload = shim_envelope("shim", "unknown", "reason", "E_PARTIAL_NODE")
+    core_payload = envelope("shim", state="unknown", reason="reason", code="E_PARTIAL_NODE")
     assert set(shim_payload) == set(core_payload)
     assert shim_payload["schema_version"] == core_payload["schema_version"] == 1
 
 
-def test_cli_main_prints_envelope(capsys: pytest.CaptureFixture[str]) -> None:
+def test_cli_refuses_without_homes(capsys: pytest.CaptureFixture[str]) -> None:
     from hermes_fleetwatch.__main__ import main as cli_main
 
-    assert cli_main([]) == 0
-    payload = json.loads(capsys.readouterr().out)
-    assert payload["signal"] == "cli"
-    assert payload["state"] == "unknown"
-    assert REQUIRED_ENVELOPE_KEYS <= set(payload)
+    assert cli_main([]) == 4
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "--homes" in captured.err
+    assert "a subcommand is required" in captured.err
 
 
 def test_mcp_stub_exits_2(capsys: pytest.CaptureFixture[str]) -> None:

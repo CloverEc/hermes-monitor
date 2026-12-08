@@ -14,11 +14,11 @@ concurrency:
 
 jobs:
   lint:
-    name: lint (ruff + mypy)
+    name: lint (ruff + format + mypy)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86  # v5.4.2
         with:
           python-version: "3.12"
           enable-cache: true
@@ -26,6 +26,10 @@ jobs:
         run: uv sync --extra dev
       - name: ruff
         run: uv run ruff check .
+      # Formatting is a review artefact, not a style opinion: a diff that reflows code
+      # hides the real change (RV-M1 R-B5-3).
+      - name: ruff format (check only)
+        run: uv run ruff format --check .
       - name: mypy (core is fully typed)
         run: uv run mypy src/hermes_fleetwatch
 
@@ -38,8 +42,8 @@ jobs:
         os: [ubuntu-latest, macos-latest]
         python: ["3.11", "3.12"]
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86  # v5.4.2
         with:
           python-version: ${{ matrix.python }}
           enable-cache: true
@@ -52,8 +56,8 @@ jobs:
     name: build-pyz
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86  # v5.4.2
         with:
           python-version: "3.12"
           enable-cache: true
@@ -63,7 +67,7 @@ jobs:
         run: uv run python scripts/build_pyz.py dist/fleetwatch.pyz
       - name: Execute fleetwatch.pyz
         run: python3 dist/fleetwatch.pyz --json
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
         with:
           name: fleetwatch-pyz
           path: dist/fleetwatch.pyz

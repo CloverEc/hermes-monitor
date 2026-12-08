@@ -1,0 +1,138 @@
+"""The single injectable subprocess / pid-probe seam (DESIGN §5.1, §5.7, §5.8).
+
+Core is read-only: the only external commands fleetwatch ever runs are
+
+* ``ps`` for the pid/environment scan (§5.7 signal 3),
+* ``git worktree list --porcelain`` and ``git -C <repo> rev-parse HEAD`` (§5.8).
+
+Both go through :data:`RunFn`, a plain ``argv -> (returncode, stdout)`` callable that
+tests replace with a synthetic-output stub. Process liveness is a probe-only
+``os.kill(pid, 0)`` — the *only* signal call in the package; nothing here can send a
+real signal, and no command mutates state.
+
+``subprocess`` is stdlib and therefore allowed by the import guard, but it is imported
+in this module only, so an audit has exactly one place to check.
+"""
+
+from __future__ import annotations
+
+import os
+import subprocess
+from collections.abc import Callable, Sequence
+from typing import Final
+
+from . import FleetwatchError
+
+__all__ = [
+    "ALLOWED_EXECUTABLES",
+    "ALLOWED_GIT_SUBCOMMANDS",
+    "DEFAULT_TIMEOUT_S",
+    "PID_MAX",
+    "RunFn",
+    "check_argv",
+    "pid_alive",
+    "run_argv",
+]
+
+#: Liveness probes must never hang; every command is read-only and fast.
+DEFAULT_TIMEOUT_S: Final = 5.0
+
+#: Commands run under a C locale so their output is parseable regardless of the
+#: operator's ``LANG``: ``ps -o lstart=`` prints ``Wed Dec  9 02:58:56 2026`` under
+#: ``LC_ALL=C`` but month/day names (or ``12/ 9``) under other locales.
+DETERMINISTIC_ENV: Final = {"LC_ALL": "C", "LANG": "C"}
+
+#: Runtime allowlist (DESIGN §9.2 invariant 1). The AST test proves ``subprocess`` lives
+#: only here; this tuple proves *what* may be spawned, evaluated on every call.
+ALLOWED_EXECUTABLES: Final[frozenset[str]] = frozenset({"ps", "git"})
+
+#: ``git`` may only run read-only plumbing: ``worktree list`` and ``rev-parse``.
+ALLOWED_GIT_SUBCOMMANDS: Final[frozenset[tuple[str, ...]]] = frozenset(
+    {("worktree", "list"), ("rev-parse",)}
+)
+
+#: ``pid_t`` upper bound is platform specific; reject obvious garbage early.
+PID_MAX: Final = 2**31 - 1
+
+#: The injectable seam: ``run(argv) -> (returncode, stdout)``.
+RunFn = Callable[[Sequence[str]], "tuple[int, str]"]
+
+
+def _git_subcommand(args: Sequence[str]) -> tuple[str, ...]:
+    """The first non-option token(s) of a ``git`` invocation, skipping ``-C <path>``."""
+    index = 0
+    while index < len(args):
+        token = args[index]
+        if token == "-C":
+            index += 2
+            continue
+        if token.startswith("-"):
+            index += 1
+            continue
+        return tuple(args[index : index + 2])
+    return ()
+
+
+def check_argv(argv: Sequence[str]) -> None:
+    """Refuse anything outside the read-only allowlist, *before* spawning it.
+
+    Raises :class:`FleetwatchError` so a caller bug can never turn into an arbitrary
+    subprocess; the AST sweep in ``tests/test_readonly_invariants.py`` is the static
+    half of the same invariant.
+    """
+    if not argv:
+        raise FleetwatchError("refusing to run an empty argv")
+    program = str(argv[0])
+    if program not in ALLOWED_EXECUTABLES:
+        raise FleetwatchError(
+            f"refusing to run {program!r}; fleetwatch may only run {sorted(ALLOWED_EXECUTABLES)}"
+        )
+    if program == "git":
+        sub = _git_subcommand([str(token) for token in argv[1:]])
+        if not any(sub[: len(allowed)] == allowed for allowed in ALLOWED_GIT_SUBCOMMANDS):
+            raise FleetwatchError(
+                f"refusing to run git {' '.join(sub)!r}; allowed: "
+                + ", ".join(" ".join(pair) for pair in sorted(ALLOWED_GIT_SUBCOMMANDS))
+            )
+
+
+def run_argv(argv: Sequence[str], *, timeout_s: float = DEFAULT_TIMEOUT_S) -> tuple[int, str]:
+    """Run an allowlisted read-only command and return ``(returncode, stdout)``.
+
+    Raises :class:`FleetwatchError` for a command outside :func:`check_argv` (that is a
+    programming error, never a runtime condition). A missing binary, timeout or OS error
+    on an allowed command becomes ``(127, "")`` so the caller can emit an envelope
+    instead of crashing a poll.
+    """
+    check_argv(argv)
+    try:
+        completed = subprocess.run(
+            list(argv),
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+            check=False,
+            env={**os.environ, **DETERMINISTIC_ENV},
+        )
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return 127, ""
+    return completed.returncode, completed.stdout or ""
+
+
+def pid_alive(pid: int) -> bool:
+    """Probe whether ``pid`` exists with ``os.kill(pid, 0)`` (signal 0 = no signal).
+
+    ``PermissionError`` means the process exists but belongs to another user: alive.
+    Non-positive / out-of-range pids are rejected without a syscall.
+    """
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0 or pid > PID_MAX:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True

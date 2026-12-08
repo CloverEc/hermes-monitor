@@ -7,7 +7,88 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-Nothing yet.
+### Added
+
+- **M1a — core engine.** A read-only, stdlib-only engine that every surface shares:
+  - `core.sqlite_ro` — DESIGN §3.4 tier engine. Prefers a consistent
+    `Connection.backup()` snapshot when a live `-shm` proves the DB is open; otherwise
+    copies a small DB (`db` + `-wal` + `-shm`) in one traversal (at most one checkpoint
+    behind) and never copies a large DB without a lock. `table_has`/`columns_of`
+    feature-detect older schemas; `sweep_stale_temp_dirs` clears abandoned copies.
+  - `core.config` — validated `Config`/`NodeConfig`/`PollCfg`/`ThresholdsCfg`/`JournalCfg`
+    /`HttpCfg`/`RedactionCfg` dataclasses mirroring DESIGN §6.4, `from_mapping()` with
+    field-path errors, `to_dict()`, and `load_json_file()`.
+  - `core.kanban` — local board enumeration (default + named boards, `current`) and row
+    reads for tasks/runs/events/comments, with DESIGN §3.2 envelopes per signal,
+    unknown statuses passed through lowercased, and N3/N4 seed fields collected.
+  - `core.nodes` — DESIGN §3.1 install identity (`install_id|hostname|version`), with a
+    non-durable `unknown` fallback when `install_id` is missing or malformed.
+  - `core.redact` — credential scrubbing for token shapes, bearer headers, and
+    `password`/`secret`/`token` key-value or JSON pairs, recursively over payloads.
+  - `core.snapshot` — `collect_local()` assembly with per-board envelopes, freshness,
+    a secret-free `config_echo`, and 0/3/4 exit classification.
+- `hermes-fleetwatch snapshot --config PATH | --homes PATH | --home PATH [--out FILE] [--json]`,
+  refusing to assume an implicit `HERMES_HOME`.
+
+- **M1b — collectors.** Collection-only signals (rule evaluation, severity and verdicts stay
+  in M2):
+  - `core.proc` — the single injectable `run(argv)` / `pid_alive(pid)` seam. Only `ps`,
+    `git worktree list --porcelain` and `git -C <repo> rev-parse HEAD` are permitted; the
+    only signal use is the probe `os.kill(pid, 0)`. Nothing is ever killed.
+  - `core.gateway` (§5.1) — root `gateway.pid`, per-profile `gateway.lock`, heartbeat,
+    lifecycle, `gateway_state.json` (nested `{profile: {platform: …}}` and flat keys),
+    `gateway_heartbeats` rows, per-pid liveness. Literal `running` is never trusted alone:
+    effective state requires row freshness, and consensus needs ≥2 agreeing fresh signals,
+    otherwise `unknown`. Topology is `none|single|multiplex|multi-gateway`, with claims kept
+    per PID and never merged.
+  - `core.logs` (§5.1) — tail-capped (4 MiB) reads of `logs/errors.log` and `gateway.log`
+    with timestamp-prefixed multiline attachment, logger allowlist, and
+    `(file, first-line sha8)` fingerprints; classifies auth failures (401/403/token/oauth),
+    transport errors and rate limits. `auth.json` is never opened.
+  - `core.profiles` (§5.2) — tombstone-aware profile enumeration with active-session age,
+    log freshness, read-only `state.db` tier probe and cron marker facts. No credential
+    judgement.
+  - `core.state` (§5.4/§5.5) — `goal:%`/`loop:%` `state_meta` rows from the root DB and
+    every profile DB, feature-detected into raw signals (wait barrier, next due, max ticks),
+    plus cron `jobs.json`, ticker heartbeat/last-success, `executions.db` status counts and
+    lock ages (never acquired). A large DB without `-shm` is `unreachable` per §3.4 and is
+    never copied.
+  - `core.dispatch_guard` (§5.7, detection only) — claim-without-assign evidence from
+    board events/runs, auto-decomposer creations with parent refs, `ps`/`/proc` worker
+    scans matched to known boards (redacted command names), and a dependency-free
+    `kanban:` block parser for the four dispatch knobs.
+  - `core.worktrees` (§5.8, detection only) — workspace listings, `task_workspaces`
+    feature detection, and per-workspace git facts via the injected seam, bound through
+    `.git` gitfiles. No verdicts and no prune.
+  - `schema/` — the ten §6.3 tool JSON Schemas plus `core/envelope.schema.json`.
+  - `collect_local()` now emits `gateway`, `profiles`, `goals`, `loops`, `cron`,
+    `dispatch_guard`, `worktrees` and `logs` sections for every configured home.
+- Tests: 251 total, adding gateway consensus/topology, log classification, profile
+  inventory, goal/loop/cron signals (including the tier-4 refusal), all four
+  dispatch-guard signals via seams, worktree git bindings, schema validity, and
+  multi-home assembly.
+
+- **M1d — start-time and optional-artifact fixes (DESIGN v0.3.3).**
+  - `core.gateway` (§5.1, F1): recorded `start_time` is normalized to epoch seconds by
+    scale (`_normalize_start_time`: seconds, macOS `create_time * 100` centiseconds,
+    milliseconds, microseconds); values outside a plausible process-start window — the
+    epoch-1975 `< 1e9` sentinel — mean "no record", so the pid check degrades to
+    alive-only. The `ps -o lstart=` comparison now allows ±3600 s (locks may fingerprint
+    a later boot event than the pid file: 111 s on the live host), and a genuine
+    mismatch is `unknown` + `E_PID_REUSED` (new §3.3 code) instead of
+    `E_SCHEMA_MISMATCH`. Per-gateway verdicts stay independent.
+  - `core.state`, `core.profiles` (§3.2, F2): absent optional artifacts are skippable
+    absences. Cron is `empty` when no profile has `jobs.json` and `ok` with
+    `value.absent` when some do (never `unreachable` + `E_NOT_FOUND`); a present but
+    unparseable `jobs.json` is `unknown` + `E_PARSE`. `profiles.status` lists
+    `state.db`-less profiles in `value.absent` instead of implying an unreadable input.
+  - Tests: 325 -> 332, adding ms/centisecond/sentinel start-time fixtures, the ±3600 s
+    boot-drift case, days-drift -> `E_PID_REUSED`, `_normalize_start_time` units, and
+    cron-absent profiles with no `unreachable` envelope anywhere.
+
+### Changed
+
+- README status now reads "M1 complete pending review (core engine + collectors)".
 
 ## [0.0.1] - 2026-12-09
 

@@ -1,13 +1,346 @@
-"""NodeSnapshot assembly: one read-only pass over a host's Hermes trees (M1)."""
+"""NodeSnapshot assembly: one read-only pass over a host's Hermes tree (DESIGN §3.1, §4).
+
+M1b reads **every** configured home locally and emits the full M1 signal set per home:
+node identity, boards (§4), gateway (§5.1), profiles (§5.2), goals/loops (§5.4), cron
+(§5.5), dispatch-guard (§5.7), worktrees (§5.8) and log anomalies (§5.1). Remote homes
+arrive with the SSH shim in M4.
+
+``collect_local`` returns a :class:`NodeSnapshot` for a single-home config and a
+:class:`LocalFleetSnapshot` when ``cfg.homes`` has more than one entry. Every emitted
+signal is a DESIGN §3.2 envelope; :func:`exit_status` turns "any ``unreachable`` signal"
+into the CLI's partial exit code (3).
+"""
 
 from __future__ import annotations
 
+import json
+import tempfile
+import time
+from collections.abc import Iterator
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Final
 
-__all__ = ["build_snapshot"]
+from . import SCHEMA_VERSION
+from .config import Config
+from .dispatch_guard import collect_dispatch_guard
+from .gateway import collect_gateway
+from .kanban import enumerate_boards, read_board, read_current_slug
+from .logs import collect_logs
+from .nodes import node_id
+from .profiles import collect_profiles
+from .sqlite_ro import TEMP_DIR_PREFIX, sweep_stale_temp_dirs
+from .state import collect_state
+from .worktrees import collect_worktrees
+
+__all__ = [
+    "EXIT_OK",
+    "EXIT_PARTIAL",
+    "FLEET_SECTIONS",
+    "LocalFleetSnapshot",
+    "NodeSnapshot",
+    "collect_local",
+    "envelope_states",
+    "exit_status",
+    "has_unreachable",
+    "iter_envelopes",
+]
+
+EXIT_OK: Final = 0
+EXIT_PARTIAL: Final = 3
+
+#: Board signal names, in stable output order.
+BOARD_SIGNALS: Final[tuple[str, ...]] = (
+    "tasks",
+    "runs",
+    "events",
+    "comments",
+    "freshness",
+)
+
+#: Whole-home collector groups added in M1b.
+FLEET_SECTIONS: Final[tuple[str, ...]] = (
+    "gateway",
+    "profiles",
+    "goals",
+    "loops",
+    "cron",
+    "dispatch_guard",
+    "worktrees",
+    "logs",
+)
 
 
-def build_snapshot(home: Path) -> dict[str, Any]:
-    """Collect a full node snapshot for the given ``HERMES_HOME`` (DESIGN §3.1, §4, §5)."""
-    raise NotImplementedError("M1")
+@dataclass
+class NodeSnapshot:
+    """One home's snapshot: identity, boards and every M1 collector section."""
+
+    node: dict[str, Any]
+    boards: dict[str, dict[str, Any]]
+    gateway: dict[str, Any]
+    profiles: dict[str, Any]
+    config_echo: dict[str, Any]
+    home: str
+    read_at: int
+    goals: dict[str, Any] = field(default_factory=dict)
+    loops: dict[str, Any] = field(default_factory=dict)
+    cron: dict[str, Any] = field(default_factory=dict)
+    dispatch_guard: dict[str, Any] = field(default_factory=dict)
+    worktrees: dict[str, Any] = field(default_factory=dict)
+    logs: dict[str, Any] = field(default_factory=dict)
+    schema_version: int = SCHEMA_VERSION
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": self.schema_version,
+            "node": self.node,
+            "home": self.home,
+            "read_at": self.read_at,
+            "boards": self.boards,
+            "gateway": self.gateway,
+            "profiles": self.profiles,
+            "goals": self.goals,
+            "loops": self.loops,
+            "cron": self.cron,
+            "dispatch_guard": self.dispatch_guard,
+            "worktrees": self.worktrees,
+            "logs": self.logs,
+            "config_echo": self.config_echo,
+        }
+
+    def to_json(self, *, indent: int | None = None) -> str:
+        return json.dumps(self.to_dict(), sort_keys=True, indent=indent)
+
+
+@dataclass
+class LocalFleetSnapshot:
+    """Every local home in one document (multi-home configs; remote nodes are M4)."""
+
+    nodes: list[NodeSnapshot]
+    config_echo: dict[str, Any]
+    read_at: int
+    schema_version: int = SCHEMA_VERSION
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": self.schema_version,
+            "read_at": self.read_at,
+            "homes": [node.to_dict() for node in self.nodes],
+            "config_echo": self.config_echo,
+        }
+
+    def to_json(self, *, indent: int | None = None) -> str:
+        return json.dumps(self.to_dict(), sort_keys=True, indent=indent)
+
+
+Snapshot = NodeSnapshot | LocalFleetSnapshot
+
+
+def collect_local(
+    cfg: Config,
+    *,
+    tmp_root: str | Path | None = None,
+    now: int | None = None,
+    home: str | Path | None = None,
+) -> Snapshot:
+    """Read every configured home (or just ``home``) and assemble the snapshot.
+
+    ``tmp_root`` is the caller-owned scratch directory for SQLite copies; when omitted
+    a private, auto-removed temp dir is used. Nothing is written outside it.
+    """
+    read_at = int(time.time()) if now is None else int(now)
+    homes = [Path(home).expanduser()] if home is not None else list(cfg.homes)
+    scratch_owner: tempfile.TemporaryDirectory[str] | None = None
+    root = Path(tmp_root).expanduser() if tmp_root is not None else None
+    if root is None:
+        scratch_owner = tempfile.TemporaryDirectory(prefix="fleetwatch-snapshot-")
+        root = Path(scratch_owner.name)
+    else:
+        try:
+            root.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            scratch_owner = tempfile.TemporaryDirectory(prefix="fleetwatch-snapshot-")
+            root = Path(scratch_owner.name)
+        else:
+            sweep_stale_temp_dirs(root)
+
+    try:
+        with tempfile.TemporaryDirectory(
+            prefix=f"{TEMP_DIR_PREFIX}snapshot-", dir=str(root)
+        ) as scratch:
+            nodes = [_collect_home(cfg, home_path, Path(scratch), read_at) for home_path in homes]
+    finally:
+        if scratch_owner is not None:
+            scratch_owner.cleanup()
+
+    if len(nodes) == 1:
+        return nodes[0]
+    return LocalFleetSnapshot(nodes=nodes, config_echo=_safe_config(cfg, homes), read_at=read_at)
+
+
+def iter_envelopes(snapshot: Snapshot) -> Iterator[dict[str, Any]]:
+    """Yield every envelope in a snapshot, including nested collector envelopes."""
+    if isinstance(snapshot, LocalFleetSnapshot):
+        for node in snapshot.nodes:
+            yield from iter_envelopes(node)
+        return
+    yield snapshot.node
+    yield from _walk_envelopes(
+        [
+            snapshot.gateway,
+            snapshot.profiles,
+            snapshot.goals,
+            snapshot.loops,
+            snapshot.cron,
+            snapshot.dispatch_guard,
+            snapshot.worktrees,
+            snapshot.logs,
+        ]
+    )
+    for board in snapshot.boards.values():
+        for signal in BOARD_SIGNALS:
+            yield board[signal]
+
+
+def envelope_states(snapshot: Snapshot) -> set[str]:
+    """Distinct envelope states present in ``snapshot`` (for contract assertions)."""
+    return {item["state"] for item in iter_envelopes(snapshot)}
+
+
+def has_unreachable(snapshot: Snapshot) -> bool:
+    """True when at least one signal is ``unreachable`` (CLI partial success)."""
+    return any(item["state"] == "unreachable" for item in iter_envelopes(snapshot))
+
+
+def exit_status(snapshot: Snapshot) -> int:
+    """CLI status: 0 when every signal was read, 3 when any is unreachable."""
+    return EXIT_PARTIAL if has_unreachable(snapshot) else EXIT_OK
+
+
+def _walk_envelopes(value: Any) -> Iterator[dict[str, Any]]:
+    """Yield envelope-shaped dicts from arbitrarily nested collector output."""
+    if isinstance(value, dict):
+        if _is_envelope(value):
+            yield value
+            return
+        for item in value.values():
+            yield from _walk_envelopes(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from _walk_envelopes(item)
+
+
+def _is_envelope(value: dict[str, Any]) -> bool:
+    return {"signal", "state", "schema_version"} <= set(value)
+
+
+def _live_gateway_version(gateway: dict[str, Any]) -> str | None:
+    """``code_sha``/``code_version`` from a *fresh* gateway_state.json, else ``None``.
+
+    The version component of ``node.identity`` is only trustworthy while the state record
+    it came from is fresh; a stale record describes a build that may no longer be running
+    (RV-M1 R-B6-2).
+    """
+    state = gateway.get("gateway.state")
+    if not isinstance(state, dict) or state.get("state") != "ok":
+        return None
+    value = state.get("value")
+    if not isinstance(value, dict) or not value.get("fresh"):
+        return None
+    for key in ("code_sha", "code_version"):
+        candidate = value.get(key)
+        if isinstance(candidate, str) and candidate:
+            return candidate
+    return None
+
+
+def _collect_home(cfg: Config, home: Path, scratch: Path, read_at: int) -> NodeSnapshot:
+    boards: dict[str, dict[str, Any]] = {}
+    if home.is_dir():
+        for location in enumerate_boards(home, scope=cfg.boards):
+            data = read_board(
+                location,
+                tmp_root=scratch,
+                copy_small_max_bytes=cfg.poll.copy_small_max_bytes,
+                now=read_at,
+            )
+            boards[location.slug] = {
+                "tasks": data.tasks,
+                "runs": data.runs,
+                "events": data.events,
+                "comments": data.comments,
+                "freshness": data.freshness,
+            }
+
+    state_sections = collect_state(
+        home,
+        cfg,
+        now=read_at,
+        tmp_root=scratch,
+        copy_small_max_bytes=cfg.poll.copy_small_max_bytes,
+    )
+    gateway = collect_gateway(
+        home,
+        cfg,
+        now=read_at,
+        tmp_root=scratch,
+        copy_small_max_bytes=cfg.poll.copy_small_max_bytes,
+    )
+    return NodeSnapshot(
+        node=node_id(home, version=_live_gateway_version(gateway)),
+        boards=boards,
+        gateway=gateway,
+        profiles=collect_profiles(
+            home,
+            cfg,
+            now=read_at,
+            tmp_root=scratch,
+            copy_small_max_bytes=cfg.poll.copy_small_max_bytes,
+        ),
+        goals=state_sections["goals"],
+        loops=state_sections["loops"],
+        cron=state_sections["cron"],
+        dispatch_guard=collect_dispatch_guard(
+            home,
+            cfg,
+            now=read_at,
+            tmp_root=scratch,
+            copy_small_max_bytes=cfg.poll.copy_small_max_bytes,
+        ),
+        worktrees=collect_worktrees(
+            home,
+            cfg,
+            now=read_at,
+            tmp_root=scratch,
+            copy_small_max_bytes=cfg.poll.copy_small_max_bytes,
+        ),
+        logs=collect_logs(home, cfg, now=read_at),
+        config_echo=_safe_config(cfg, [home]),
+        home=str(home),
+        read_at=read_at,
+    )
+
+
+def _safe_config(cfg: Config, homes: list[Path] | None = None) -> dict[str, Any]:
+    """Config echo with no credentials: no ssh_key, no redaction patterns."""
+    effective_homes = cfg.homes if homes is None else homes
+    current = read_current_slug(effective_homes[0]) if effective_homes else None
+    # An out-of-scope board must not even be named: the current pointer is echoed only
+    # when the scope would have read it (RV-M1 R-B4-1).
+    if current is not None and not cfg.boards.matches(current):
+        current = None
+    return {
+        "homes": [str(home) for home in effective_homes],
+        "nodes": [{"name": node.name, "enabled": node.enabled} for node in cfg.nodes],
+        # Effective scope, not the raw config: what this snapshot could have seen.
+        "boards": cfg.boards.to_dict(),
+        "poll": cfg.poll.to_dict(),
+        "thresholds": cfg.thresholds.to_dict(),
+        "http": cfg.http.to_dict(),
+        "redaction": {
+            "extra_patterns_count": len(cfg.redaction.extra_patterns),
+            "extra_patterns_file": cfg.redaction.extra_patterns_file,
+        },
+        "boards_dir": str(effective_homes[0] / "kanban" / "boards") if effective_homes else None,
+        "current_board": current,
+    }

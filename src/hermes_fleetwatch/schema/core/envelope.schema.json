@@ -1,0 +1,103 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://cloverec.github.io/hermes-monitor/schema/core/envelope.schema.json",
+  "title": "Fleetwatch envelope (\u00a73.2)",
+  "type": "object",
+  "required": [
+    "signal",
+    "value",
+    "source",
+    "read_at",
+    "schema_version",
+    "state",
+    "reason"
+  ],
+  "properties": {
+    "signal": {
+      "type": "string",
+      "minLength": 1
+    },
+    "value": {},
+    "source": {
+      "type": "string",
+      "minLength": 1
+    },
+    "read_at": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "staleness_s": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "minimum": 0
+    },
+    "schema_version": {
+      "type": "integer",
+      "const": 1
+    },
+    "state": {
+      "enum": [
+        "ok",
+        "stale",
+        "unreachable",
+        "empty",
+        "unknown"
+      ]
+    },
+    "reason": {
+      "type": "string"
+    },
+    "code": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "enum": [
+        null,
+        "E_TRANSPORT_TIMEOUT",
+        "E_TRANSPORT_REFUSED",
+        "E_AUTH_DENIED",
+        "E_LOCK_ABSENT_RO_FAIL",
+        "E_SCHEMA_MISMATCH",
+        "E_PARSE",
+        "E_NOT_FOUND",
+        "E_PLATFORM_UNSUPPORTED",
+        "E_PID_REUSED",
+        "E_STALE_BUDGET",
+        "E_JOURNAL_FULL",
+        "E_PARTIAL_NODE"
+      ]
+    },
+    "redactions": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "state": {
+            "enum": [
+              "stale",
+              "unreachable",
+              "unknown"
+            ]
+          }
+        },
+        "required": [
+          "state"
+        ]
+      },
+      "then": {
+        "required": [
+          "code"
+        ]
+      }
+    }
+  ]
+}

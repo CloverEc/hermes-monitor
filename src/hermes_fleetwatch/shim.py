@@ -25,8 +25,11 @@ __all__ = ["main"]
 SCHEMA_VERSION = 1
 
 
-def _envelope(signal: str, state: str, reason: str) -> dict[str, Any]:
-    """Minimal DESIGN §3.2 envelope (see module docstring for why this is not imported)."""
+def _envelope(signal: str, state: str, reason: str, code: str | None) -> dict[str, Any]:
+    """Minimal DESIGN §3.2 envelope (see module docstring for why this is not imported).
+
+    ``code`` is mandatory for every non-``ok``/``empty`` state (DESIGN §3.3).
+    """
     return {
         "signal": signal,
         "value": None,
@@ -36,13 +39,13 @@ def _envelope(signal: str, state: str, reason: str) -> dict[str, Any]:
         "schema_version": SCHEMA_VERSION,
         "state": state,
         "reason": reason,
-        "code": None,
+        "code": code,
     }
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     """Print the shim placeholder envelope; exits 0 so probe ladders can be rehearsed."""
-    payload = _envelope("shim", "unknown", "collector shim arrives in M4")
+    payload = _envelope("shim", "unknown", "collector shim arrives in M4", "E_PARTIAL_NODE")
     print(json.dumps(payload, sort_keys=True))
     return 0
 

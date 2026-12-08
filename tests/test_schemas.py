@@ -1,0 +1,129 @@
+"""§6.3 tool schemas: the published surface must match the normative tool list."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+SCHEMA_DIR = Path(__file__).resolve().parents[1] / "src" / "hermes_fleetwatch" / "schema"
+
+TOOLS = (
+    "fleet_status",
+    "fleet_nodes",
+    "fleet_boards",
+    "fleet_board_snapshot",
+    "fleet_task_detail",
+    "fleet_worker_liveness",
+    "fleet_stalls",
+    "fleet_resources",
+    "fleet_dispatch_guard",
+    "fleet_worktrees",
+)
+
+
+def _load(name: str) -> dict:
+    return json.loads((SCHEMA_DIR / f"{name}.json").read_text(encoding="utf-8"))
+
+
+def test_exactly_the_tool_list_exists() -> None:
+    assert {path.stem for path in SCHEMA_DIR.glob("*.json")} == set(TOOLS)
+
+
+def test_envelope_schema_exists() -> None:
+    assert (SCHEMA_DIR / "core" / "envelope.schema.json").is_file()
+
+
+@pytest.mark.parametrize("name", TOOLS)
+def test_tool_schema_parses(name: str) -> None:
+    doc = _load(name)
+    assert doc["name"] == name
+    assert doc["description"]
+    assert doc["inputSchema"]["type"] == "object"
+
+
+@pytest.mark.parametrize("name", TOOLS)
+def test_tool_schema_declares_common_params(name: str) -> None:
+    props = _load(name)["inputSchema"]["properties"]
+    for param in ("node", "board", "since", "limit"):
+        assert param in props
+
+
+@pytest.mark.parametrize("name", TOOLS)
+def test_tool_output_schema_refs_envelope(name: str) -> None:
+    assert _load(name)["outputSchema"] == {"$ref": "core/envelope.schema.json"}
+
+
+@pytest.mark.parametrize("name", TOOLS)
+def test_tool_payload_keys_documented(name: str) -> None:
+    doc = _load(name)
+    assert doc["x-payload-keys"]
+    assert len(set(doc["x-payload-keys"])) == len(doc["x-payload-keys"])
+
+
+def test_task_detail_requires_task_id() -> None:
+    schema = _load("fleet_task_detail")["inputSchema"]
+    assert "task_id" in schema["properties"]
+    assert set(schema["required"]) == {"board", "task_id"}
+
+
+def test_board_snapshot_requires_board() -> None:
+    assert _load("fleet_board_snapshot")["inputSchema"]["required"] == ["board"]
+
+
+def test_status_payload_covers_every_section() -> None:
+    keys = set(_load("fleet_status")["x-payload-keys"])
+    expected = {
+        "node",
+        "boards",
+        "gateway",
+        "profiles",
+        "goals",
+        "loops",
+        "cron",
+        "dispatch_guard",
+        "worktrees",
+        "logs",
+    }
+    assert expected <= keys
+
+
+def test_dispatch_payload_keys_match_collector() -> None:
+    assert set(_load("fleet_dispatch_guard")["x-payload-keys"]) == {
+        "claim_without_assign",
+        "auto_decompose",
+        "worker_processes",
+        "config_drift",
+    }
+
+
+def test_worktrees_payload_key() -> None:
+    assert _load("fleet_worktrees")["x-payload-keys"] == ["worktrees"]
+
+
+def test_envelope_schema_is_valid_json_schema() -> None:
+    doc = json.loads((SCHEMA_DIR / "core" / "envelope.schema.json").read_text(encoding="utf-8"))
+    assert doc["$schema"].endswith("2020-12/schema")
+    assert doc["type"] == "object"
+    assert set(doc["properties"]["state"]["enum"]) == {
+        "ok",
+        "stale",
+        "unreachable",
+        "empty",
+        "unknown",
+    }
+    assert doc["required"] == [
+        "signal",
+        "value",
+        "source",
+        "read_at",
+        "schema_version",
+        "state",
+        "reason",
+    ]
+
+
+def test_non_ok_states_require_code() -> None:
+    doc = json.loads((SCHEMA_DIR / "core" / "envelope.schema.json").read_text(encoding="utf-8"))
+    assert doc["allOf"][0]["then"]["required"] == ["code"]

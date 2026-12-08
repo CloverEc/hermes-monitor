@@ -12,7 +12,7 @@ for remote ones such as ChatGPT). Distributed as the Python package `hermes-flee
 repository, `hermes-monitor`.
 
 - **License:** MIT
-- **Status:** early development (v0.0.1, milestone M0 — skeleton only, no collectors yet)
+- **Status:** M1 complete pending review (core engine + collectors)
 - **Python:** 3.10+ (stdlib only; no runtime dependencies)
 
 ## What it monitors
@@ -25,6 +25,10 @@ repository, `hermes-monitor`.
 | Dispatch guard | unauthorized claims, auto-decompose churn, unintended workers, config drift |
 | Worktrees | orphaned, lost, or abnormally cleaned worktrees; stale worktree registry entries |
 | Resources | DB/WAL sizes, disk free, log sizes, gateway CPU/RSS |
+
+Board visibility is an explicit allowlist (`boards.include` / `boards.exclude`, fnmatch
+slug patterns, empty by default): a board that is not named is never opened, counted, or
+echoed — not even by name.
 
 Detection and reporting only: nothing is ever reclaimed, retried, paused, killed, or restarted.
 
@@ -47,8 +51,11 @@ state only in its plugin data dir or private temp dirs.
 - **Logs** — `logs/errors.log` and `logs/gateway.log` (read-only, tail-style, redacted),
   cron markers `cron/ticker_heartbeat`, `cron/ticker_last_success`, `cron/jobs.json`,
   `cron/executions.db`.
-- **Process scan (read-only)** — `ps`/`/proc/<pid>/environ` to map worker processes to boards,
-  and `os.kill(pid, 0)` existence probes. No signals are ever sent.
+- **Worker liveness (read-only)** — board claims (`worker_pid`, `claim_lock`) are the
+  authority, checked with `os.kill(pid, 0)` existence probes. No signals are ever sent.
+  A `ps`/`/proc/<pid>/environ` scan is enrichment only: it can attach a command name to a
+  claimed pid, and where the platform cannot read another process' environment (macOS)
+  that channel reports `unknown` + `E_PLATFORM_UNSUPPORTED` instead of looking idle.
 - **Git** — `git worktree list --porcelain` against repositories that board workspaces point
   at. Never `git worktree prune`, add, or remove.
 - **Remote hosts** — a content-hash-pinned `fleetwatch.pyz` may be uploaded to
@@ -58,9 +65,33 @@ state only in its plugin data dir or private temp dirs.
 
 **Zero writes** to any Hermes path, **zero telemetry** and no egress beyond explicit SSH/HTTP
 probes, and **credentials are never read**: `auth.json`, `.env`, `auth.lock`, OAuth tokens and
-`gateway-connection-tokens.json` are out of scope by design. Absence of data is never reported
-as health: every value is an envelope carrying `state` (`ok|stale|unreachable|empty|unknown`),
-`reason`, and an error `code`.
+`gateway-connection-tokens.json` are out of scope by design.
+
+Absence of data is never reported as health. Every value is an envelope carrying `state`
+(`ok|stale|unreachable|empty|unknown`), `reason`, and an error `code`, and the pair must be
+one the design allows: a non-`ok` state that stands for missing or unreadable input carries a
+`code` (`unreachable` + `E_NOT_FOUND` for an absent file, `unknown` + `E_PARSE` for a
+malformed one), while `empty` means a read that provably returned zero rows and carries
+`code: null`. A channel that could not be read is never summarized as `empty`.
+
+Artifacts the design marks **optional** (per-profile `cron/jobs.json` and `cron/` dirs, a
+profile's `state.db`, a profile gateway lock) are not missing inputs: they are reported as
+skippable absences — `empty` when no profile has the artifact at all, or `ok` with
+`value.absent` naming the profiles that do not — never `unreachable`/`E_NOT_FOUND`.
+
+## Configuration
+
+```yaml
+homes:
+  - ~/.hermes
+boards:
+  include: ["hermes-maint"]   # fnmatch slug patterns; empty = no board is surfaced
+  exclude: []                 # wins over include
+```
+
+`--board SLUG` adds a pattern for a single run; `config_echo` in every snapshot reports the
+effective scope. The maint deployment lists `hermes-maint` here so its own board is the only
+one read.
 
 ## Quickstart — MCP server (arrives in M3)
 
