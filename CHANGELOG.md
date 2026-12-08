@@ -113,7 +113,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `4` (config error).
   - `schema/core/finding.schema.json` publishes the Finding contract; every emitted
     finding is validated and asserted secret-free.
-  - Tests: 332 -> 384, adding per-detector firing/healthy/insufficient cases, 899/901 s
+  - Tests: 332 -> 387, adding per-detector firing/healthy/insufficient cases, 899/901 s
     and 200/201 s boundaries, stable-id/dedupe, host-unknown suppression, and CLI/schema
     coverage.
 
