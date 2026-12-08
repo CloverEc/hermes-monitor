@@ -24,12 +24,21 @@ from typing import Any, Final
 
 __all__ = [
     "ENVELOPE_STATES",
+    "FleetwatchError",
     "ERROR_CODES",
     "ERROR_STATES",
     "SCHEMA_VERSION",
     "envelope",
     "legal_states",
 ]
+
+class FleetwatchError(Exception):
+    """A guard rail fired: the requested operation is outside the read-only contract.
+
+    Raised by :func:`hermes_fleetwatch.core.proc.run_argv` for any command outside the
+    runtime argv allowlist, so an audit sees a refusal instead of a spawn.
+    """
+
 
 SCHEMA_VERSION: Final = 1
 

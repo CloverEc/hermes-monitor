@@ -21,7 +21,18 @@ import subprocess
 from collections.abc import Callable, Sequence
 from typing import Final
 
-__all__ = ["DEFAULT_TIMEOUT_S", "PID_MAX", "RunFn", "pid_alive", "run_argv"]
+from . import FleetwatchError
+
+__all__ = [
+    "ALLOWED_EXECUTABLES",
+    "ALLOWED_GIT_SUBCOMMANDS",
+    "DEFAULT_TIMEOUT_S",
+    "PID_MAX",
+    "RunFn",
+    "check_argv",
+    "pid_alive",
+    "run_argv",
+]
 
 #: Liveness probes must never hang; every command is read-only and fast.
 DEFAULT_TIMEOUT_S: Final = 5.0
@@ -31,6 +42,15 @@ DEFAULT_TIMEOUT_S: Final = 5.0
 #: ``LC_ALL=C`` but month/day names (or ``12/ 9``) under other locales.
 DETERMINISTIC_ENV: Final = {"LC_ALL": "C", "LANG": "C"}
 
+#: Runtime allowlist (DESIGN §9.2 invariant 1). The AST test proves ``subprocess`` lives
+#: only here; this tuple proves *what* may be spawned, evaluated on every call.
+ALLOWED_EXECUTABLES: Final[frozenset[str]] = frozenset({"ps", "git"})
+
+#: ``git`` may only run read-only plumbing: ``worktree list`` and ``rev-parse``.
+ALLOWED_GIT_SUBCOMMANDS: Final[frozenset[tuple[str, ...]]] = frozenset(
+    {("worktree", "list"), ("rev-parse",)}
+)
+
 #: ``pid_t`` upper bound is platform specific; reject obvious garbage early.
 PID_MAX: Final = 2**31 - 1
 
@@ -38,12 +58,53 @@ PID_MAX: Final = 2**31 - 1
 RunFn = Callable[[Sequence[str]], "tuple[int, str]"]
 
 
-def run_argv(argv: Sequence[str], *, timeout_s: float = DEFAULT_TIMEOUT_S) -> tuple[int, str]:
-    """Run a read-only command and return ``(returncode, stdout)``.
+def _git_subcommand(args: Sequence[str]) -> tuple[str, ...]:
+    """The first non-option token(s) of a ``git`` invocation, skipping ``-C <path>``."""
+    index = 0
+    while index < len(args):
+        token = args[index]
+        if token == "-C":
+            index += 2
+            continue
+        if token.startswith("-"):
+            index += 1
+            continue
+        return tuple(args[index : index + 2])
+    return ()
 
-    Never raises: a missing binary, timeout, or OS error becomes ``(127, "")`` so the
-    caller can emit an envelope instead of crashing a poll.
+
+def check_argv(argv: Sequence[str]) -> None:
+    """Refuse anything outside the read-only allowlist, *before* spawning it.
+
+    Raises :class:`FleetwatchError` so a caller bug can never turn into an arbitrary
+    subprocess; the AST sweep in ``tests/test_readonly_invariants.py`` is the static
+    half of the same invariant.
     """
+    if not argv:
+        raise FleetwatchError("refusing to run an empty argv")
+    program = str(argv[0])
+    if program not in ALLOWED_EXECUTABLES:
+        raise FleetwatchError(
+            f"refusing to run {program!r}; fleetwatch may only run {sorted(ALLOWED_EXECUTABLES)}"
+        )
+    if program == "git":
+        sub = _git_subcommand([str(token) for token in argv[1:]])
+        if not any(sub[: len(allowed)] == allowed for allowed in ALLOWED_GIT_SUBCOMMANDS):
+            raise FleetwatchError(
+                f"refusing to run git {' '.join(sub)!r}; allowed: "
+                + ", ".join(" ".join(pair) for pair in sorted(ALLOWED_GIT_SUBCOMMANDS))
+            )
+
+
+def run_argv(argv: Sequence[str], *, timeout_s: float = DEFAULT_TIMEOUT_S) -> tuple[int, str]:
+    """Run an allowlisted read-only command and return ``(returncode, stdout)``.
+
+    Raises :class:`FleetwatchError` for a command outside :func:`check_argv` (that is a
+    programming error, never a runtime condition). A missing binary, timeout or OS error
+    on an allowed command becomes ``(127, "")`` so the caller can emit an envelope
+    instead of crashing a poll.
+    """
+    check_argv(argv)
     try:
         completed = subprocess.run(
             list(argv),
