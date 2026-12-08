@@ -16,7 +16,9 @@ is synthetic (no matching DDL exists in the Hermes checkout this repo targets).
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
+import time
 from pathlib import Path
 from typing import Any, Final
 
@@ -101,8 +103,14 @@ CREATE TABLE task_workspaces (
 """
 
 
-def build_hermes_home(root: Path) -> Path:
-    """Create ``<root>/hermes`` as a synthetic HERMES_HOME and return it."""
+def build_hermes_home(root: Path, *, now: int | None = None) -> Path:
+    """Create ``<root>/hermes`` as a synthetic HERMES_HOME and return it.
+
+    Includes the M1b runtime surface: gateway pid/heartbeat/lifecycle/state, one profile
+    with a *dead* ``gateway.lock`` (pid 999999), goal/loop ``state_meta`` rows, cron
+    markers, auth-anomaly log lines and a ``config.yaml`` with a ``kanban:`` block.
+    """
+    read_at = int(time.time()) if now is None else int(now)
     home = root / "hermes"
     home.mkdir(parents=True, exist_ok=True)
     (home / "install_id").write_text(INSTALL_ID + "\n", encoding="utf-8")
@@ -117,6 +125,7 @@ def build_hermes_home(root: Path) -> Path:
 
     _write_default_board(home / "kanban.db")
     _write_alpha_board(home, boards / "alpha")
+    seed_runtime(home, now=read_at)
     return home
 
 
@@ -312,3 +321,314 @@ def _write_alpha_board(home: Path, board_dir: Path) -> None:
     conn.close()
     # ``home`` keeps the fixture signature symmetrical; the default board lives at root.
     assert home.is_dir()
+
+
+STATE_SCHEMA: Final = """
+CREATE TABLE state_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+CREATE TABLE gateway_heartbeats (
+    backend_id TEXT PRIMARY KEY,
+    pid INTEGER,
+    started_at REAL,
+    last_heartbeat REAL,
+    profile TEXT,
+    host TEXT
+);
+"""
+
+CRON_SCHEMA: Final = """
+CREATE TABLE executions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    job_id TEXT NOT NULL,
+    status TEXT NOT NULL,
+    started_at INTEGER,
+    ended_at INTEGER,
+    error TEXT
+);
+"""
+
+
+def seed_runtime(home: Path, *, now: int) -> None:
+    """Add the M1b runtime surface to an already-built synthetic home."""
+    _write_gateway_files(home, now)
+    _write_state_db(
+        home / "state.db",
+        goals=[
+            (
+                "goal:20261208_000000_ab12",
+                {
+                    "goal": "finish M1b",
+                    "status": "running",
+                    "turns_used": 2,
+                    "max_turns": 10,
+                    "created_at": now - 600,
+                    "last_turn_at": now - 120,
+                    "last_verdict": "continue",
+                    "waiting_on_pid": 111,
+                    "waiting_until": now - 60,
+                    "waiting_reason": "expired barrier",
+                    "subgoals": ["collectors"],
+                },
+            )
+        ],
+        loops=[
+            (
+                "loop:20261208_000000_cd34",
+                {
+                    "status": "running",
+                    "next_due_at": now - 30,
+                    "max_ticks": 5,
+                    "tick": 4,
+                    "last_turn_at": now - 90,
+                },
+            )
+        ],
+        heartbeats=[
+            {
+                "backend_id": f"default@testhost:{os.getpid()}:abcd1234",
+                "pid": os.getpid(),
+                "started_at": float(now - 100),
+                "last_heartbeat": float(now - 5),
+                "profile": "maint",
+                "host": "testhost",
+            }
+        ],
+    )
+    _write_cron(home / "cron", now)
+    _write_config(home / "config.yaml")
+    _write_profiles(home, now)
+
+
+def _write_gateway_files(home: Path, now: int) -> None:
+    state_dir = home / "state"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    pid = os.getpid()
+    (home / "gateway.pid").write_text(
+        json.dumps(
+            {
+                "pid": pid,
+                "kind": "gateway",
+                "argv": ["hermes", "gateway"],
+                "start_time": now - 100,
+                "hermes_home": str(home),
+                "pidns": 1,
+            }
+        ),
+        encoding="utf-8",
+    )
+    (state_dir / "gateway.heartbeat").write_text(
+        json.dumps(
+            {
+                "pid": pid,
+                "updated_at": now,
+                "monotonic": 123.4,
+                "start_time": now - 100,
+                "loop_tick_socket": True,
+                "loop_tick_tcp_port": 0,
+            }
+        ),
+        encoding="utf-8",
+    )
+    (state_dir / "gateway.lifecycle.json").write_text(
+        json.dumps(
+            {
+                "phase": "running",
+                "pid": pid,
+                "pidns": 1,
+                "start_time": now - 100,
+                "started_at": now - 100,
+                "create_time": now - 100,
+            }
+        ),
+        encoding="utf-8",
+    )
+    (home / "gateway_state.json").write_text(
+        json.dumps(
+            {
+                "pid": pid,
+                "active_agents": 1,
+                "platforms": {
+                    "chief": {
+                        "discord": {
+                            "state": "running",
+                            "error_code": None,
+                            "error_message": None,
+                            "updated_at": now,
+                            "writer_pid": pid,
+                            "writer_start_time": now - 100,
+                            "needs_attention": False,
+                            "retrying_since": None,
+                        }
+                    }
+                },
+                "session_store": {"status": "ok"},
+                "updated_at": now,
+                "code_sha": "deadbeefcafe1234",
+                "code_version": "0.23.6",
+                "served_profiles": ["chief", "maint"],
+                "active_work": [],
+                "parked_profiles": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+
+def _write_state_db(
+    path: Path,
+    *,
+    goals: list[tuple[str, dict[str, Any]]],
+    loops: list[tuple[str, dict[str, Any]]],
+    heartbeats: list[dict[str, Any]],
+) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(path)
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.executescript(STATE_SCHEMA)
+    for key, payload in [*goals, *loops]:
+        conn.execute(
+            "INSERT INTO state_meta (key, value) VALUES (?, ?)",
+            (key, json.dumps(payload)),
+        )
+    insert_rows(conn, "gateway_heartbeats", heartbeats)
+    conn.commit()
+    conn.close()
+
+
+def _write_cron(cron_dir: Path, now: int) -> None:
+    cron_dir.mkdir(parents=True, exist_ok=True)
+    (cron_dir / "jobs.json").write_text(
+        json.dumps(
+            {
+                "jobs": [{"id": "nightly", "schedule": "0 3 * * *", "enabled": True}],
+                "updated_at": now,
+            }
+        ),
+        encoding="utf-8",
+    )
+    (cron_dir / "ticker_heartbeat").write_text(f"{now}.0 {os.getpid()}", encoding="utf-8")
+    (cron_dir / "ticker_last_success").write_text(f"{now - 60}.0", encoding="utf-8")
+    (cron_dir / ".tick.lock").write_text("", encoding="utf-8")
+    conn = sqlite3.connect(cron_dir / "executions.db")
+    conn.executescript(CRON_SCHEMA)
+    insert_rows(
+        conn,
+        "executions",
+        [
+            {"job_id": "nightly", "status": "ok", "started_at": now - 120, "ended_at": now - 110},
+            {"job_id": "nightly", "status": "error", "started_at": now - 60, "ended_at": now - 50},
+            {"job_id": "nightly", "status": "ok", "started_at": now - 30, "ended_at": now - 20},
+        ],
+    )
+    conn.commit()
+    conn.close()
+
+
+def _write_config(path: Path) -> None:
+    path.write_text(
+        """# synthetic config
+kanban:
+  auto_decompose: true
+  dispatch_in_gateway: false
+  dispatch_interval_seconds: 60
+  failure_limit: 2
+gateway:
+  this_section: must not be read
+""",
+        encoding="utf-8",
+    )
+
+
+def _write_profiles(home: Path, now: int) -> None:
+    maint = home / "profiles" / "maint"
+    (maint / "logs").mkdir(parents=True, exist_ok=True)
+    (maint / "runtime").mkdir(parents=True, exist_ok=True)
+    (maint / "cron").mkdir(parents=True, exist_ok=True)
+
+    # A dead gateway lock: 999999 is above PID_MAX on macOS and never alive.
+    (maint / "gateway.lock").write_text(
+        json.dumps(
+            {
+                "pid": 999999,
+                "kind": "gateway",
+                "argv": ["hermes", "gateway"],
+                "start_time": now - 700,
+                "hermes_home": str(home),
+                "pidns": 1,
+            }
+        ),
+        encoding="utf-8",
+    )
+    (maint / "runtime" / "active_sessions.json").write_text(
+        json.dumps({"sessions": [{"id": "s1", "last_active": now - 20}]}), encoding="utf-8"
+    )
+    (maint / "logs" / "errors.log").write_text(
+        "\n".join(
+            [
+                f"{_fmt_ts(now - 300)} ERROR [sess-1] hermes.auth: login failed: 401 "
+                "Unauthorized token expired",
+                "  Traceback (most recent call last): continuation line attached",
+                f"{_fmt_ts(now - 200)} WARNING [sess-1] hermes.transport: connect "
+                "ConnectError('') host refused",
+                f"{_fmt_ts(now - 100)} ERROR [sess-1] hermes.auth: oauth refresh 403 "
+                "forbidden",
+                f"{_fmt_ts(now - 50)} INFO [sess-1] hermes.cron: tick ok",
+                f"{_fmt_ts(now - 40)} WARNING [sess-1] hermes.gateway: rate limit hit, retry",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    (maint / "logs" / "gateway.log").write_text(
+        f"{_fmt_ts(now - 30)} INFO [gw] hermes.gateway: transport recovered via tcp\n",
+        encoding="utf-8",
+    )
+    _write_state_db(
+        maint / "state.db",
+        goals=[
+            (
+                "goal:20261208_010000_ef56",
+                {
+                    "goal": "profile goal",
+                    "status": "waiting",
+                    "turns_used": 1,
+                    "max_turns": 4,
+                    "waiting_until": now - 10,
+                    "last_verdict": "wait",
+                },
+            )
+        ],
+        loops=[
+            (
+                "loop:20261208_010000_9876",
+                {"status": "running", "next_due_at": now - 5, "max_ticks": 3},
+            )
+        ],
+        heartbeats=[],
+    )
+    _write_cron(maint / "cron", now)
+
+    # A second profile with no runtime state at all.
+    chief = home / "profiles" / "chief"
+    (chief / "logs").mkdir(parents=True, exist_ok=True)
+    (chief / "logs" / "errors.log").write_text(
+        f"{_fmt_ts(now - 10)} ERROR [s] hermes.auth: 401 invalid api key\n",
+        encoding="utf-8",
+    )
+    # Tombstone that must be skipped entirely.
+    (home / "profiles" / "old.deleted").mkdir(parents=True, exist_ok=True)
+
+
+def _fmt_ts(epoch: int) -> str:
+    stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(epoch))
+    return f"{stamp},000"
+
+
+def write_log(path: Path, lines: list[str]) -> Path:
+    """Write an explicit log body (used by the log-collector tests)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return path
+

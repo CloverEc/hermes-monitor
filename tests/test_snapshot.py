@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -13,6 +14,7 @@ from hermes_fleetwatch.core.config import Config
 from hermes_fleetwatch.core.snapshot import (
     BOARD_SIGNALS,
     EXIT_OK,
+    LocalFleetSnapshot,
     NodeSnapshot,
     collect_local,
     envelope_states,
@@ -40,8 +42,8 @@ def _fake_snapshot(state: str) -> NodeSnapshot:
     return NodeSnapshot(
         node=envelope("node.identity", state="ok", value={}),
         boards={"default": board},
-        gateway=envelope("gateway.status", state="unknown"),
-        profiles=envelope("profiles.status", state="unknown"),
+        gateway={"gateway.consensus": envelope("gateway.consensus", state="unknown")},
+        profiles={"profiles.status": envelope("profiles.status", state="unknown")},
         config_echo={},
         home="/tmp/hermes",
         read_at=1,
@@ -61,12 +63,16 @@ def test_snapshot_shape(home: Path, tmp_path: Path) -> None:
     assert doc["node"]["value"]["install_id"] == "0123456789abcdef0123456789abcdef"
 
 
-def test_gateway_and_profiles_are_m1b_placeholders(home: Path, tmp_path: Path) -> None:
+def test_gateway_and_profiles_sections_are_collected(home: Path, tmp_path: Path) -> None:
     doc = collect_local(_cfg(home), tmp_root=tmp_path / "scratch").to_dict()
-    assert doc["gateway"]["state"] == "unknown"
-    assert doc["gateway"]["reason"] == "gateway collector lands in M1b"
-    assert doc["profiles"]["state"] == "unknown"
-    assert doc["profiles"]["reason"] == "profile collector lands in M1b"
+    assert doc["gateway"]["gateway.consensus"]["state"] in ENVELOPE_STATES
+    assert doc["gateway"]["gateway.pid"]["state"] == "ok"
+    assert doc["gateway"]["gateway.pid"]["value"]["pid"] == os.getpid()
+    assert doc["profiles"]["profiles"]["state"] == "ok"
+    assert set(doc["goals"]) and set(doc["loops"]) and set(doc["cron"])
+    assert "claim_without_assign" in doc["dispatch_guard"]
+    assert "worktrees" in doc["worktrees"]
+    assert set(doc["logs"]) == {"files", "anomalies"}
 
 
 def test_every_snapshot_state_is_in_the_enum(home: Path, tmp_path: Path) -> None:
@@ -74,7 +80,7 @@ def test_every_snapshot_state_is_in_the_enum(home: Path, tmp_path: Path) -> None
     states = envelope_states(snap)
     assert states
     assert states <= set(ENVELOPE_STATES)
-    assert states == {"ok", "unknown"}
+    assert "ok" in states
     for item in iter_envelopes(snap):
         assert item["state"] in ENVELOPE_STATES
         if item["state"] in ("unreachable", "stale"):
@@ -106,13 +112,18 @@ def test_any_unreachable_makes_partial_exit(home: Path, tmp_path: Path) -> None:
     assert snap.boards["default"]["tasks"]["state"] == "ok"
 
 
-def test_snapshot_is_single_home(home: Path, tmp_path: Path) -> None:
+def test_snapshot_multi_home(home: Path, tmp_path: Path) -> None:
     second = tmp_path / "other-home"
     second.mkdir()
     cfg = Config.from_mapping({"homes": [str(home), str(second)]})
     snap = collect_local(cfg, tmp_root=tmp_path / "scratch")
-    assert set(snap.boards) == {"default", "alpha"}
+    assert isinstance(snap, LocalFleetSnapshot)
+    assert len(snap.nodes) == 2
+    assert set(snap.nodes[0].boards) == {"default", "alpha"}
+    assert snap.nodes[1].boards == {"default": snap.nodes[1].boards["default"]}
     assert snap.config_echo["homes"] == [str(home), str(second)]
+    doc = snap.to_dict()
+    assert [item["home"] for item in doc["homes"]] == [str(home), str(second)]
 
 
 def test_home_missing_yields_unknown_node_without_crash(tmp_path: Path) -> None:
