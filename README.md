@@ -1,1 +1,95 @@
-# hermes-monitor
+# hermes-fleetwatch
+
+**Read-only, token-free operational monitoring for Hermes Agent across multiple hosts.**
+
+`hermes-fleetwatch` is a multi-host ops monitor for [Hermes Agent](https://github.com/NousResearch/hermes-agent):
+it federates independent per-host boards into one cross-host Kanban view, reports gateway and
+profile liveness, diagnoses stalled goals and `/loop` tickers, and flags unauthorized
+auto-dispatch and worktree damage — without ever writing to Hermes state, sending telemetry, or
+touching credentials. One stdlib-only core engine powers two surfaces: a native Hermes plugin
+(public Plugin API only) and a standalone MCP server (stdio for local clients, StreamableHTTP
+for remote ones such as ChatGPT). Distributed as the Python package `hermes-fleetwatch` in this
+repository, `hermes-monitor`.
+
+- **License:** MIT
+- **Status:** early development (v0.0.1, milestone M0 — skeleton only, no collectors yet)
+- **Python:** 3.10+ (stdlib only; no runtime dependencies)
+
+## What it monitors
+
+| Signal | What it reports |
+|---|---|
+| Cross-host Kanban | boards, task status counts, runs, events, freshness — per `(node, board)` |
+| Gateway & profiles | topology (multiplex vs multi-gateway), liveness consensus, per-profile state |
+| Goals & loops | stalled goals, expired wait barriers, resume failures, `/loop` and cron tickers |
+| Dispatch guard | unauthorized claims, auto-decompose churn, unintended workers, config drift |
+| Worktrees | orphaned, lost, or abnormally cleaned worktrees; stale worktree registry entries |
+| Resources | DB/WAL sizes, disk free, log sizes, gateway CPU/RSS |
+
+Detection and reporting only: nothing is ever reclaimed, retried, paused, killed, or restarted.
+
+## Disclosure: everything this tool reads
+
+Every read is listed here. All paths are host-local and read-only; the monitor keeps its own
+state only in its plugin data dir or private temp dirs.
+
+- **Kanban SQLite DBs** — `<HERMES_HOME>/kanban.db`, `kanban/boards/*/kanban.db`,
+  `kanban/current`, `board.json`, plus `task_workspaces` rows. Opened through size-aware
+  read-only tiers (`mode=ro`, `Connection.backup()` snapshots, or a short-lived copy of small
+  DBs); never `hermes kanban`, never migrations, never `.dispatch.lock`.
+- **State SQLite DBs** — root `state.db` and `profiles/*/state.db`, read-only, `state_meta`
+  goal/loop rows, `gateway_heartbeats`, session activity counts. Same read-only tiers.
+- **Hermes config** — the `kanban:` section of `config.yaml` only (effective dispatch
+  settings for explainability). No other section, no secret scope.
+- **Gateway files** — `gateway.pid`, per-profile `gateway.lock`, `state/gateway.heartbeat`,
+  `state/gateway.lifecycle.json`, `gateway_state.json`, `runtime/active_sessions.json`,
+  `install_id`.
+- **Logs** — `logs/errors.log` and `logs/gateway.log` (read-only, tail-style, redacted),
+  cron markers `cron/ticker_heartbeat`, `cron/ticker_last_success`, `cron/jobs.json`,
+  `cron/executions.db`.
+- **Process scan (read-only)** — `ps`/`/proc/<pid>/environ` to map worker processes to boards,
+  and `os.kill(pid, 0)` existence probes. No signals are ever sent.
+- **Git** — `git worktree list --porcelain` against repositories that board workspaces point
+  at. Never `git worktree prune`, add, or remove.
+- **Remote hosts** — a content-hash-pinned `fleetwatch.pyz` may be uploaded to
+  `~/.cache/fleetwatch/` on allowlisted hosts over SSH and executed there (`python3 <pyz>
+  --json`) with a dedicated read-only key. Optional HTTP reads are GET-only against a loopback
+  dashboard allowlist.
+
+**Zero writes** to any Hermes path, **zero telemetry** and no egress beyond explicit SSH/HTTP
+probes, and **credentials are never read**: `auth.json`, `.env`, `auth.lock`, OAuth tokens and
+`gateway-connection-tokens.json` are out of scope by design. Absence of data is never reported
+as health: every value is an envelope carrying `state` (`ok|stale|unreachable|empty|unknown`),
+`reason`, and an error `code`.
+
+## Quickstart — MCP server (arrives in M3)
+
+Not yet available. M3 ships `hermes-fleetwatch-mcp` with stdio and StreamableHTTP transports;
+the configuration keys and tool list are already fixed by the design document.
+
+## Quickstart — native plugin (arrives in M4)
+
+Not yet available. M4 ships the `hermes-fleetwatch` plugin (`plugin.yaml` + `register(ctx)`)
+usable via `/fleet` and the `fleet_*` tools. Until then, only the package skeleton exists.
+
+## Development
+
+```bash
+uv sync --extra dev          # create .venv with dev tooling (pytest, mypy, ruff)
+uv run ruff check .
+uv run mypy src/hermes_fleetwatch
+uv run pytest -q
+uv run python scripts/build_pyz.py /tmp/fleetwatch.pyz
+python3 /tmp/fleetwatch.pyz --json
+```
+
+`scripts/build_pyz.py` stages the package without `__main__.py` (the console entry) and
+builds the archive with entry point `shim:main`; `zipapp -m` cannot be combined with a
+source tree that already has `__main__.py`.
+
+The core package must stay stdlib-only; `tests/test_import_guard.py` fails the build if any
+third-party or `hermes*` import appears under `src/hermes_fleetwatch/core/`.
+
+## License
+
+MIT — see [LICENSE](LICENSE). Copyright (c) 2026 Hiroyuki Watase / CloverEc.
