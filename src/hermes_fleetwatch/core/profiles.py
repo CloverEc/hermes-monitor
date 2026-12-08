@@ -87,7 +87,15 @@ def collect_profiles(
             )
         )
 
-    value = {"profiles": rows, "count": len(rows), "profiles_dir": str(profiles_dir)}
+    # DESIGN §3.2 optional-artifact rule (M1d F2): a profile may never have used a
+    # state.db; that is a skippable absence, not an unreadable input.
+    absent = [row["name"] for row in rows if not row["state_db"]["exists"]]
+    value = {
+        "profiles": rows,
+        "count": len(rows),
+        "profiles_dir": str(profiles_dir),
+        "absent": absent,
+    }
     if not rows:
         return {
             "profiles": envelope(
@@ -99,12 +107,14 @@ def collect_profiles(
                 read_at=read_at,
             )
         }
+    skipped = ", ".join(absent)
     return {
         "profiles": envelope(
             "profiles.status",
             value=value,
             state="ok",
             source=str(profiles_dir),
+            reason=f"state.db absent (optional) for: {skipped}" if skipped else "",
             read_at=read_at,
         )
     }

@@ -309,39 +309,48 @@ def collect_cron(
         )
         for profile, cron_dir in targets
     ]
-    existing = [row for row in rows if row["exists"]]
-    value = {"cron": rows, "count": len(existing), "profiles_scanned": len(rows)}
-    if not existing:
+    with_store = [row for row in rows if row["jobs"] and row["jobs"]["exists"]]
+    # DESIGN §3.2 optional-artifact rule (M1d F2): cron is not installed on every
+    # profile, so an absent cron dir or jobs.json is a skippable, never unreachable.
+    absent = [
+        row["profile"]
+        for row in rows
+        if not row["exists"] or (row["jobs"] is not None and not row["jobs"]["exists"])
+    ]
+    value = {
+        "cron": rows,
+        "count": len(with_store),
+        "profiles_scanned": len(rows),
+        "absent": absent,
+    }
+    unreadable = [row for row in with_store if row["jobs"]["error"]]
+    if unreadable:
+        named = ", ".join(row["profile"] or "<root>" for row in unreadable)
+        return envelope(
+            "state.cron",
+            value=value,
+            state="unknown",
+            source="cron/ per profile",
+            reason=f"jobs.json exists but is unreadable for: {named}",
+            code="E_PARSE",
+            read_at=read_at,
+        )
+    if not with_store:
         return envelope(
             "state.cron",
             value=value,
             state="empty",
             source="cron/ per profile",
-            reason="no cron directory present for root or any profile",
+            reason="no cron jobs.json present for root or any profile",
             read_at=read_at,
         )
-    # A cron directory without a store is a missing *input*, not a healthy idle
-    # scheduler: DESIGN §5.5 requires absence to be provable as "empty" (sources
-    # readable, zero rows) and reports an unreadable source as unreachable
-    # (RV-M1 R-B3-3).
-    without_store = [row for row in existing if row["jobs"] and not row["jobs"]["exists"]]
-    if without_store:
-        named = ", ".join(row["profile"] or "<root>" for row in without_store)
-        value["missing_store"] = [row["profile"] for row in without_store]
-        return envelope(
-            "state.cron",
-            value=value,
-            state="unreachable",
-            source="cron/ per profile",
-            reason=f"cron directory present but jobs.json missing for: {named}",
-            code="E_NOT_FOUND",
-            read_at=read_at,
-        )
+    skipped = ", ".join(profile or "<root>" for profile in absent)
     return envelope(
         "state.cron",
         value=value,
         state="ok",
         source="cron/ per profile",
+        reason=f"cron absent (optional) for: {skipped}" if absent else "",
         read_at=read_at,
     )
 
