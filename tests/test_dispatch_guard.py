@@ -84,6 +84,18 @@ def test_worker_processes_from_ps_seam(home: Path, tmp_path: Path) -> None:
     assert value["known_boards"] == ["alpha", "default"]
 
 
+def test_worker_processes_ps_seam_beats_platform(monkeypatch) -> None:
+    import hermes_fleetwatch.core.dispatch_guard as guard_mod
+
+    monkeypatch.setattr(guard_mod.sys, "platform", "linux")
+    processes, error, source = guard_mod._scan_process_table(
+        lambda argv: (0, PS_OUTPUT)
+    )
+    assert error is None
+    assert source == "ps -axeww"
+    assert [row["board"] for row in processes] == ["alpha", "unknownboard"]
+
+
 def test_worker_processes_ps_failure_is_reported(home: Path, tmp_path: Path) -> None:
     guard = _collect(home, tmp_path, run=lambda argv: (1, ""))
     env = guard["worker_processes"]

@@ -394,8 +394,11 @@ def collect_board_worker_processes(
 def _scan_process_table(
     run: RunFn,
 ) -> tuple[list[dict[str, Any]], str | None, str]:
-    if sys.platform == "darwin":
-        rc, out = run(["ps", "-axeww", "-o", "pid=,etime=,command="])
+    # macOS has no /proc; an injected run() also forces the ps path on any host so
+    # the scan can be tested deterministically (the real Linux path stays /proc).
+    if sys.platform == "darwin" or run is not run_argv:
+        rc, out = run(
+            ["ps", "-axeww", "-o", "pid=,etime=,command="])
         if rc != 0:
             return [], f"ps exited {rc}", "ps -axeww"
         return parse_ps_env(out), None, "ps -axeww"
