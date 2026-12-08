@@ -1,0 +1,35 @@
+{
+  "name": "fleet_worktrees",
+  "description": "N4 worktree collection: workspace dirs, task_workspaces registry rows, per-workspace git facts (no verdicts).",
+  "inputSchema": {
+    "type": "object",
+    "properties": {
+      "node": {
+        "type": "string",
+        "description": "Node name from config; omitted means every enabled node."
+      },
+      "board": {
+        "type": "string",
+        "description": "Kanban board slug; omitted means all boards."
+      },
+      "since": {
+        "type": "string",
+        "description": "ISO-8601 timestamp or duration (e.g. 2h); collection window start."
+      },
+      "limit": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 1000,
+        "description": "Maximum rows returned."
+      }
+    },
+    "required": [],
+    "additionalProperties": false
+  },
+  "outputSchema": {
+    "$ref": "core/envelope.schema.json"
+  },
+  "x-payload-keys": [
+    "worktrees"
+  ]
+}
