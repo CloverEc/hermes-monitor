@@ -238,6 +238,26 @@ def _is_envelope(value: dict[str, Any]) -> bool:
     return {"signal", "state", "schema_version"} <= set(value)
 
 
+def _live_gateway_version(gateway: dict[str, Any]) -> str | None:
+    """``code_sha``/``code_version`` from a *fresh* gateway_state.json, else ``None``.
+
+    The version component of ``node.identity`` is only trustworthy while the state record
+    it came from is fresh; a stale record describes a build that may no longer be running
+    (RV-M1 R-B6-2).
+    """
+    state = gateway.get("gateway.state")
+    if not isinstance(state, dict) or state.get("state") != "ok":
+        return None
+    value = state.get("value")
+    if not isinstance(value, dict) or not value.get("fresh"):
+        return None
+    for key in ("code_sha", "code_version"):
+        candidate = value.get(key)
+        if isinstance(candidate, str) and candidate:
+            return candidate
+    return None
+
+
 def _collect_home(cfg: Config, home: Path, scratch: Path, read_at: int) -> NodeSnapshot:
     boards: dict[str, dict[str, Any]] = {}
     if home.is_dir():
@@ -263,16 +283,17 @@ def _collect_home(cfg: Config, home: Path, scratch: Path, read_at: int) -> NodeS
         tmp_root=scratch,
         copy_small_max_bytes=cfg.poll.copy_small_max_bytes,
     )
+    gateway = collect_gateway(
+        home,
+        cfg,
+        now=read_at,
+        tmp_root=scratch,
+        copy_small_max_bytes=cfg.poll.copy_small_max_bytes,
+    )
     return NodeSnapshot(
-        node=node_id(home),
+        node=node_id(home, version=_live_gateway_version(gateway)),
         boards=boards,
-        gateway=collect_gateway(
-            home,
-            cfg,
-            now=read_at,
-            tmp_root=scratch,
-            copy_small_max_bytes=cfg.poll.copy_small_max_bytes,
-        ),
+        gateway=gateway,
         profiles=collect_profiles(
             home,
             cfg,

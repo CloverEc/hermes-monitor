@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import time
 from pathlib import Path
 
 import pytest
@@ -323,3 +324,26 @@ def test_collect_local_sweeps_stale_scratch(home: Path, tmp_path: Path) -> None:
     assert not stale.exists()
     leftovers = [entry.name for entry in root.iterdir()]
     assert leftovers == [], f"collect_local left scratch behind: {leftovers}"
+
+
+def test_node_identity_carries_the_live_code_sha(home: Path, tmp_path: Path) -> None:
+    """RV-M1 R-B6-2: a fresh gateway_state.json supplies the version component."""
+    cfg = Config.from_mapping({"homes": [str(home)], "boards": {"include": ["*"]}})
+    snap = collect_local(cfg, tmp_root=tmp_path / "scratch")
+    identity = snap.node["value"]
+    assert identity["version"] == "deadbeefcafe1234"
+    assert identity["node_id"].endswith("|deadbeefcafe1234")
+    assert identity["node_id"].count("|") == 2
+
+
+def test_node_identity_drops_a_stale_code_sha(home: Path, tmp_path: Path) -> None:
+    """A stale state record describes a build that may not be running: stay noversion."""
+    state = json.loads((home / "gateway_state.json").read_text(encoding="utf-8"))
+    state["updated_at"] = int(time.time()) - 48 * 3600
+    (home / "gateway_state.json").write_text(json.dumps(state), encoding="utf-8")
+
+    cfg = Config.from_mapping({"homes": [str(home)], "boards": {"include": ["*"]}})
+    snap = collect_local(cfg, tmp_root=tmp_path / "scratch")
+    identity = snap.node["value"]
+    assert identity["version"] is None
+    assert identity["node_id"].endswith("|noversion")

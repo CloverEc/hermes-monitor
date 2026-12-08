@@ -6,9 +6,10 @@ trailing newline). A host that is fresh or only partially bootstrapped has no va
 id: we then return ``state=unknown`` with the exact DESIGN §3.1 reason and a
 **non-durable** ``hostname|noversion`` id instead of inventing one.
 
-The version component is not guessed here. Hermes does not persist a readable
-version next to the home; M1b sources it from ``gateway_state.json``/``code_sha``.
-Until then the third component is the literal ``noversion``.
+The version component is a parameter, never a guess. Hermes does not persist a readable
+version next to the home, but a *fresh* ``gateway_state.json`` records the running
+``code_sha``; the snapshot assembler passes it in (RV-M1 R-B6-2). Without it the third
+component is the literal ``noversion``.
 """
 
 from __future__ import annotations
