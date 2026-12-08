@@ -8,6 +8,8 @@ import time
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from hermes_fleetwatch.core.config import Config
 from hermes_fleetwatch.core.gateway import collect_gateway
 
@@ -98,12 +100,12 @@ def test_pid_reuse_is_unknown_not_healthy(home: Path, tmp_path: Path) -> None:
     gw = collect_gateway(home, _cfg(home), now=int(time.time()), tmp_root=tmp_path / "s")
     pid = gw["gateway.pid"]
     assert pid["state"] == "unknown"
-    assert pid["code"] == "E_SCHEMA_MISMATCH"
+    assert pid["code"] == "E_PID_REUSED"
     assert pid["value"]["start_time_match"] is False
     assert pid["value"]["verdict"] == "reused"
     locks = gw["gateway.locks"]
     assert locks["state"] == "unknown"
-    assert locks["code"] == "E_SCHEMA_MISMATCH"
+    assert locks["code"] == "E_PID_REUSED"
     assert locks["value"][0]["verdict"] == "reused"
 
 
@@ -413,3 +415,110 @@ def test_gateway_signals_are_all_envelopes(home: Path, tmp_path: Path) -> None:
         assert item["schema_version"] == 1
         if item["state"] != "ok":
             assert item["code"] and item["reason"]
+
+
+# --- M1d F1: start_time units, tolerance, sentinel -------------------------------
+
+
+def _lstart_runner(epoch: float):
+    """Hermetic ``ps -o lstart=`` stand-in for a process started at ``epoch``."""
+    from hermes_fleetwatch.core.gateway import _local_lstart, _normalize_lstart
+
+    text = _normalize_lstart(_local_lstart(epoch)) + "\n"
+
+    def fake_run(argv: list[str]) -> tuple[int, str]:
+        assert argv[0] == "ps"
+        return 0, text
+
+    return fake_run
+
+
+def _recorded_start(home: Path) -> float:
+    return float(json.loads((home / "gateway.pid").read_text(encoding="utf-8"))["start_time"])
+
+
+def test_normalize_start_time_picks_the_recorded_scale() -> None:
+    from hermes_fleetwatch.core.gateway import _normalize_start_time
+
+    seconds = 1_796_578_287.38
+    assert _normalize_start_time(seconds) == pytest.approx(seconds)
+    assert _normalize_start_time(1_796_578_287_380) == pytest.approx(seconds)  # ms
+    assert _normalize_start_time(179_657_828_738) == pytest.approx(seconds)  # live: cs
+    assert _normalize_start_time("1796578287.38") == pytest.approx(seconds)
+    assert _normalize_start_time(179_657_828) is None  # 1975 sentinel, < 1e9
+    assert _normalize_start_time(0) is None
+    assert _normalize_start_time(None) is None
+
+
+def test_millisecond_start_time_record_aligned_with_ps_is_ok(home: Path, tmp_path: Path) -> None:
+    recorded = _recorded_start(home)
+    _rewrite(home / "gateway.pid", start_time=round(recorded * 1000))
+    gw = collect_gateway(
+        home,
+        _cfg(home),
+        now=int(time.time()),
+        tmp_root=tmp_path / "s",
+        run=_lstart_runner(recorded),
+    )
+    pid = gw["gateway.pid"]
+    assert pid["state"] == "ok"
+    assert pid["code"] is None
+    assert pid["value"]["start_time_match"] is True
+
+
+def test_centisecond_start_time_record_matches_live_host_scale(home: Path, tmp_path: Path) -> None:
+    """macOS writes ``round(birth * 100)``: 179657828738 is centiseconds, not ms."""
+    recorded = _recorded_start(home)
+    _rewrite(home / "gateway.pid", start_time=round(recorded * 100))
+    gw = collect_gateway(
+        home,
+        _cfg(home),
+        now=int(time.time()),
+        tmp_root=tmp_path / "s",
+        run=_lstart_runner(recorded),
+    )
+    assert gw["gateway.pid"]["state"] == "ok"
+    assert gw["gateway.pid"]["value"]["start_time_match"] is True
+
+
+def test_boot_event_drift_within_tolerance_is_still_ok(home: Path, tmp_path: Path) -> None:
+    """A lock may fingerprint a later boot event than the pid file (live host: 111 s)."""
+    recorded = _recorded_start(home)
+    _rewrite(home / "gateway.pid", start_time=round(recorded * 1000))
+    gw = collect_gateway(
+        home,
+        _cfg(home),
+        now=int(time.time()),
+        tmp_root=tmp_path / "s",
+        run=_lstart_runner(recorded - 111),
+    )
+    assert gw["gateway.pid"]["state"] == "ok"
+    assert gw["gateway.pid"]["value"]["start_time_match"] is True
+
+
+def test_start_time_days_apart_is_pid_reused(home: Path, tmp_path: Path) -> None:
+    recorded = _recorded_start(home)
+    _rewrite(home / "gateway.pid", start_time=round(recorded * 1000))
+    gw = collect_gateway(
+        home,
+        _cfg(home),
+        now=int(time.time()),
+        tmp_root=tmp_path / "s",
+        run=_lstart_runner(recorded - 3 * 86_400),
+    )
+    pid = gw["gateway.pid"]
+    assert pid["state"] == "unknown"
+    assert pid["code"] == "E_PID_REUSED"
+    assert pid["value"]["verdict"] == "reused"
+    # Per-gateway verdicts stay independent (§5.1): the root pid is not the heartbeat.
+    assert gw["gateway.heartbeat"]["state"] == "ok"
+
+
+def test_sentinel_start_time_degrades_to_pid_alive_only(home: Path, tmp_path: Path) -> None:
+    """A < 1e9 sentinel is "no record": alive-only, never a reuse verdict."""
+    _rewrite(home / "gateway.pid", start_time=179_657_828)
+    gw = collect_gateway(home, _cfg(home), now=int(time.time()), tmp_root=tmp_path / "s")
+    pid = gw["gateway.pid"]
+    assert pid["state"] == "ok"
+    assert pid["value"]["start_time_match"] is None
+    assert "sentinel" in pid["value"]["start_time_detail"]

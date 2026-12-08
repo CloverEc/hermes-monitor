@@ -69,16 +69,26 @@ def test_cron_locks_are_age_only(home: Path, tmp_path: Path) -> None:
     assert set(root["locks"][".tick.lock"]) == {"exists", "age_s"}
 
 
-def test_cron_dir_without_jobs_json_is_unreachable(tmp_path: Path) -> None:
-    """§5.5: absence is only provable as empty when the store is readable."""
+def test_cron_dir_without_jobs_json_is_absent_not_unreachable(tmp_path: Path) -> None:
+    """§3.2 optional-artifact rule (M1d F2): an unused cron subsystem is skippable."""
     home = tmp_path / "h"
     (home / "cron").mkdir(parents=True)
     state = collect_state(home, _cfg(home), now=int(time.time()), tmp_root=tmp_path / "s")
     cron = state["cron"]
-    assert cron["state"] == "unreachable"
-    assert cron["code"] == "E_NOT_FOUND"
-    assert cron["value"]["missing_store"] == [None]
-    assert "jobs.json missing" in cron["reason"]
+    assert cron["state"] == "empty"
+    assert cron["code"] is None
+    assert cron["value"]["absent"] == [None]
+    assert cron["value"]["count"] == 0
+
+
+def test_cron_absent_on_some_profiles_is_ok_with_skipped_list(home: Path, tmp_path: Path) -> None:
+    """One profile with cron + one without is ``ok`` with an ``absent`` list, not an error."""
+    state = _collect(home, tmp_path)
+    cron = state["cron"]
+    assert cron["state"] == "ok"
+    assert cron["code"] is None
+    assert cron["value"]["absent"] == ["chief"]
+    assert cron["value"]["count"] == 2  # root + maint profile
 
 
 def test_tier4_large_db_without_shm_is_unreachable(home: Path, tmp_path: Path) -> None:

@@ -48,6 +48,15 @@ def test_state_db_tier_is_probed(home: Path, tmp_path: Path) -> None:
     assert rows["maint"]["state_db"]["tier"] in {"copy", "immutable", "ro"}
     assert rows["chief"]["state_db"]["readable"] is False
     assert rows["chief"]["state_db"]["reason"] == "state.db absent"
+    # §3.2 optional artifact: absent is listed, never an error envelope.
+    env = collect_profiles(
+        home,
+        Config.from_mapping({"homes": [str(home)], "boards": {"include": ["*"]}}),
+        now=int(time.time()),
+        tmp_root=tmp_path / "s",
+    )["profiles"]
+    assert env["value"]["absent"] == ["chief"]
+    assert env["state"] == "ok"
 
 
 def test_logs_freshness_is_reported(home: Path, tmp_path: Path) -> None:
