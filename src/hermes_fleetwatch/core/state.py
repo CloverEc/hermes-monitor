@@ -328,6 +328,23 @@ def collect_cron(
             reason="no cron directory present for root or any profile",
             read_at=read_at,
         )
+    # A cron directory without a store is a missing *input*, not a healthy idle
+    # scheduler: DESIGN §5.5 requires absence to be provable as "empty" (sources
+    # readable, zero rows) and reports an unreadable source as unreachable
+    # (RV-M1 R-B3-3).
+    without_store = [row for row in existing if row["jobs"] and not row["jobs"]["exists"]]
+    if without_store:
+        named = ", ".join(row["profile"] or "<root>" for row in without_store)
+        value["missing_store"] = [row["profile"] for row in without_store]
+        return envelope(
+            "state.cron",
+            value=value,
+            state="unreachable",
+            source="cron/ per profile",
+            reason=f"cron directory present but jobs.json missing for: {named}",
+            code="E_NOT_FOUND",
+            read_at=read_at,
+        )
     return envelope(
         "state.cron",
         value=value,
@@ -531,6 +548,20 @@ def _aggregate(
     value = {"rows": rows, "files": files, "count": len(rows)}
     source = "state.db#state_meta (root + profiles)"
     if not readable:
+        absent = [row for row in files if row.get("exists") is False]
+        if absent and len(absent) == len(files):
+            return envelope(
+                signal,
+                value=value,
+                state="unreachable",
+                source=source,
+                reason=(
+                    "no state.db present on the scanned home(s): "
+                    + ", ".join(str(row["path"]) for row in absent[:3])
+                ),
+                code="E_NOT_FOUND",
+                read_at=read_at,
+            )
         if unreachable:
             details = "; ".join(
                 f"{row['path']}: {row['reason']}" for row in unreachable[:3]

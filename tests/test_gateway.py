@@ -358,6 +358,37 @@ def test_no_live_pid_is_topology_none(tmp_path: Path) -> None:
     assert gw["gateway.consensus"]["state"] == "unknown"
 
 
+def test_missing_gateway_inputs_are_unreachable_not_found(tmp_path: Path) -> None:
+    """RV-M1 R-B3-3: absent inputs on a scanned home are unreachable, not unknown."""
+    home = tmp_path / "h"
+    home.mkdir()
+    gw = collect_gateway(
+        home,
+        _cfg(home),
+        now=int(time.time()),
+        tmp_root=tmp_path / "s",
+        pid_alive=lambda pid: False,
+    )
+    for signal_name in (
+        "gateway.pid",
+        "gateway.heartbeat",
+        "gateway.lifecycle",
+        "gateway.state",
+        "gateway.heartbeats",
+    ):
+        assert gw[signal_name]["state"] == "unreachable", signal_name
+        assert gw[signal_name]["code"] == "E_NOT_FOUND", signal_name
+
+
+def test_malformed_gateway_json_stays_unknown_parse(home: Path, tmp_path: Path) -> None:
+    """A present-but-broken record is a read-time fault: unknown + E_PARSE."""
+    (home / "state" / "gateway.lifecycle.json").write_text("{not json", encoding="utf-8")
+    gw = collect_gateway(home, _cfg(home), now=int(time.time()), tmp_root=tmp_path / "s")
+    life = gw["gateway.lifecycle"]
+    assert life["state"] == "unknown"
+    assert life["code"] == "E_PARSE"
+
+
 def test_gateway_signals_are_all_envelopes(home: Path, tmp_path: Path) -> None:
     from hermes_fleetwatch.core import ENVELOPE_STATES
 

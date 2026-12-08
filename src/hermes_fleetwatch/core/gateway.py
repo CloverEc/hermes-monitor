@@ -286,10 +286,10 @@ def _pid_envelope(
         return envelope(
             "gateway.pid",
             value=None,
-            state="unknown",
+            state="unreachable",
             source=source,
-            reason="gateway.pid not found — gateway may not be running",
-            code="E_PARSE",
+            reason="gateway.pid not found — no gateway pid to probe on this home",
+            code="E_NOT_FOUND",
             read_at=read_at,
         )
     view = _record_view(record, pid_alive, run, read_at)
@@ -358,10 +358,10 @@ def _read_heartbeat(path: Path, read_at: int, stall_s: int) -> dict[str, Any]:
         return envelope(
             "gateway.heartbeat",
             value=None,
-            state="unknown",
+            state="unreachable" if _absent_input(err) else "unknown",
             source=source,
             reason=f"gateway heartbeat unavailable: {err}",
-            code="E_PARSE",
+            code="E_NOT_FOUND" if _absent_input(err) else "E_PARSE",
             read_at=read_at,
         )
     pid = _as_pid(data.get("pid"))
@@ -409,10 +409,10 @@ def _read_lifecycle(
         return envelope(
             "gateway.lifecycle",
             value=None,
-            state="unknown",
+            state="unreachable" if _absent_input(err) else "unknown",
             source=source,
             reason=f"lifecycle record unavailable: {err}",
-            code="E_PARSE",
+            code="E_NOT_FOUND" if _absent_input(err) else "E_PARSE",
             read_at=read_at,
         )
     pid = _as_pid(data.get("pid"))
@@ -481,10 +481,10 @@ def _read_gateway_state(path: Path, read_at: int, stall_s: int) -> dict[str, Any
         return envelope(
             "gateway.state",
             value=None,
-            state="unknown",
+            state="unreachable" if _absent_input(err) else "unknown",
             source=source,
             reason=f"gateway_state.json unavailable: {err}",
-            code="E_PARSE",
+            code="E_NOT_FOUND" if _absent_input(err) else "E_PARSE",
             read_at=read_at,
         )
 
@@ -621,10 +621,10 @@ def _read_heartbeats_table(
         return envelope(
             "gateway.heartbeats",
             value=None,
-            state="unknown",
+            state="unreachable",
             source=source,
             reason="state.db not present; gateway_heartbeats not readable",
-            code="E_PARSE",
+            code="E_NOT_FOUND",
             read_at=read_at,
         )
     if tmp_root is None:
@@ -909,6 +909,17 @@ def _load_json(path: Path) -> tuple[dict[str, Any] | None, str]:
     if not isinstance(data, dict):
         return None, f"expected a JSON object, got {type(data).__name__}"
     return data, ""
+
+
+def _absent_input(err: str) -> bool:
+    """True when ``err`` means the input is simply not there (DESIGN §3.3 E_NOT_FOUND).
+
+    A missing file on a home we were asked to scan is an *input* that should exist, not
+    a read-time schema fault, so it is ``unreachable`` + ``E_NOT_FOUND`` (RV-M1 R-B3-3).
+    Everything else (unreadable, not utf-8, invalid JSON, wrong shape) stays ``unknown``
+    + ``E_PARSE``.
+    """
+    return err.startswith("file not found")
 
 
 def parse_timestamp(value: Any) -> float | None:

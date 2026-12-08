@@ -69,6 +69,18 @@ def test_cron_locks_are_age_only(home: Path, tmp_path: Path) -> None:
     assert set(root["locks"][".tick.lock"]) == {"exists", "age_s"}
 
 
+def test_cron_dir_without_jobs_json_is_unreachable(tmp_path: Path) -> None:
+    """§5.5: absence is only provable as empty when the store is readable."""
+    home = tmp_path / "h"
+    (home / "cron").mkdir(parents=True)
+    state = collect_state(home, _cfg(home), now=int(time.time()), tmp_root=tmp_path / "s")
+    cron = state["cron"]
+    assert cron["state"] == "unreachable"
+    assert cron["code"] == "E_NOT_FOUND"
+    assert cron["value"]["missing_store"] == [None]
+    assert "jobs.json missing" in cron["reason"]
+
+
 def test_tier4_large_db_without_shm_is_unreachable(home: Path, tmp_path: Path) -> None:
     big = tmp_path / "h"
     big.mkdir()
@@ -88,14 +100,16 @@ def test_tier4_large_db_without_shm_is_unreachable(home: Path, tmp_path: Path) -
     assert state["loops"]["state"] == "unreachable"
 
 
-def test_absent_state_db_is_unknown_not_unreachable(tmp_path: Path) -> None:
+def test_absent_state_db_is_unreachable_not_found(tmp_path: Path) -> None:
     home = tmp_path / "h"
     home.mkdir()
     state = collect_state(home, _cfg(home), now=int(time.time()), tmp_root=tmp_path / "s")
-    # No DB at all is not a successful zero-row read: empty is reserved for that.
-    assert state["goals"]["state"] == "unknown"
-    assert state["goals"]["code"] == "E_SCHEMA_MISMATCH"
+    # No DB at all is not a successful zero-row read: empty is reserved for that, and
+    # a missing input is unreachable + E_NOT_FOUND, never unknown + E_PARSE.
+    assert state["goals"]["state"] == "unreachable"
+    assert state["goals"]["code"] == "E_NOT_FOUND"
     assert state["goals"]["value"]["rows"] == []
+    assert state["loops"]["state"] == "unreachable"
 
 
 def test_malformed_goal_json_is_tolerated(tmp_path: Path) -> None:
