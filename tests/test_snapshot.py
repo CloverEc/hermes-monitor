@@ -276,3 +276,32 @@ def test_cli_partial_exit(
     assert main(["snapshot", "--homes", str(home), "--json", "--board", "*"]) == EXIT_PARTIAL
     payload = json.loads(capsys.readouterr().out)
     assert payload["boards"]["alpha"]["tasks"]["state"] == "unreachable"
+
+
+def test_out_inside_a_home_is_refused(
+    home: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """RV-M1 R-B1-3: the one write must not land inside a read-only home."""
+    target = home / "snapshot.json"
+    assert main(["snapshot", "--homes", str(home), "--out", str(target)]) == EXIT_CONFIG
+    assert not target.exists()
+    err = capsys.readouterr().err
+    assert "refusing to write --out inside a configured HERMES_HOME" in err
+    assert "--force" in err
+
+
+def test_out_inside_a_home_needs_force(
+    home: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    target = home / "snapshot.json"
+    assert main(["snapshot", "--homes", str(home), "--out", str(target), "--force"]) == 0
+    assert json.loads(target.read_text(encoding="utf-8"))["schema_version"] == 1
+
+
+def test_out_outside_the_homes_still_writes(
+    home: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    target = tmp_path / "elsewhere" / "snapshot.json"
+    target.parent.mkdir()
+    assert main(["snapshot", "--homes", str(home), "--out", str(target), "--board", "*"]) == 0
+    assert target.exists()
