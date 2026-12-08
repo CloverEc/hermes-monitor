@@ -310,6 +310,7 @@ def _collect_home(cfg: Config, home: Path, scratch: Path, read_at: int) -> NodeS
     node_name = (
         str(node_value.get("node_id") or home) if isinstance(node_value, dict) else str(home)
     )
+    worktrees_status = worktrees.get("worktrees")
     findings = evaluate_findings(
         node=node_name,
         boards=boards,
@@ -317,7 +318,7 @@ def _collect_home(cfg: Config, home: Path, scratch: Path, read_at: int) -> NodeS
         loops=state_sections["loops"],
         cron=state_sections["cron"],
         dispatch_guard=dispatch_guard,
-        worktrees=worktrees,
+        worktrees=worktrees_status if isinstance(worktrees_status, dict) else worktrees,
         thresholds=cfg.thresholds,
         now=read_at,
     )

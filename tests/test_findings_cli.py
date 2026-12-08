@@ -66,6 +66,14 @@ def test_snapshot_carries_findings_section(home: Path, tmp_path: Path) -> None:
     assert {item["detector"] for item in findings} == {"N1", "N2", "N3", "N4"}
 
 
+def test_snapshot_unwraps_worktrees_for_n4(home: Path, tmp_path: Path) -> None:
+    # collect_worktrees returns {"worktrees": <envelope>}; N4 must judge the envelope,
+    # not degrade to insufficient because of the wrapper (regression: live smoke).
+    n4 = [item for item in _findings(home, tmp_path) if item["detector"] == "N4"]
+    assert n4
+    assert any(item["state"] == "firing" for item in n4)
+
+
 def test_every_finding_validates_against_the_schema(home: Path, tmp_path: Path) -> None:
     schema = _schema()
     assert schema["$schema"].endswith("2020-12/schema")
@@ -75,6 +83,9 @@ def test_every_finding_validates_against_the_schema(home: Path, tmp_path: Path) 
 
 def test_findings_are_secret_free(home: Path, tmp_path: Path) -> None:
     text = json.dumps(_findings(home, tmp_path)).lower()
+    # Hermetic tmp paths embed the test name ("..._secret_free0"), which is harness
+    # noise, not payload content; strip them before scanning for real secrets.
+    text = text.replace(str(tmp_path).lower(), "<tmp>")
     for needle in FORBIDDEN:
         assert needle not in text
 
