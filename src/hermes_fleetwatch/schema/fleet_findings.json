@@ -1,6 +1,6 @@
 {
   "name": "fleet_findings",
-  "description": "M2a rule verdicts across the fleet, flattened with counts and now separated by lifecycle (M3.1c): every finding carries status = ongoing | resolved | indeterminate plus first_observed_ts / last_observed_ts. ongoing = the rule's condition evaluates true now. resolved = it is false now AND every collector signal feeding that rule reports coverage state ok (or explicitly empty), so the absence is trustworthy. indeterminate = a feeding signal is unreachable/unknown/stale, the evaluation errored (insufficient_evidence), or no coverage contract can be established — never read as clear. The observation window is taken from timestamps the cited evidence already carries (log first/last seen, kanban task event times, session activity, goal/loop/cron records) and is null when unsourced, never estimated: the monitor stores no finding history, so rows are re-derived every poll and resolved rows stay listed (nothing is deleted silently). Ordering is ongoing, then indeterminate, then resolved, so limit truncates cleared history first.",
+  "description": "M2a rule verdicts across the fleet, flattened with counts and now separated by lifecycle (M3.1c): every finding carries status = ongoing | resolved | indeterminate plus first_observed_ts / last_observed_ts. ongoing = the rule's condition evaluates true now. resolved = it is false now AND every collector signal feeding that rule reports coverage state ok (or explicitly empty), so the absence is trustworthy. indeterminate = a feeding signal is unreachable/unknown/stale, the evaluation errored (insufficient_evidence), or no coverage contract can be established — never read as clear. The observation window is taken from timestamps the cited evidence already carries (log first/last seen, kanban task event times, session activity, goal/loop/cron records) and is null when unsourced, never estimated: the monitor stores no finding history, so rows are re-derived every poll and resolved rows stay listed (nothing is deleted silently). Ordering is ongoing, then indeterminate, then resolved, so limit reaches cleared history first; if the live rows alone exceed limit the response is a prefix, with the cut still accounted for by counts and the truncated flag (the tool does not page).",
   "inputSchema": {
     "type": "object",
     "properties": {
@@ -29,7 +29,7 @@
           }
         ],
         "minimum": 1,
-        "description": "Maximum findings returned. Lifecycle order is preserved (ongoing, indeterminate, resolved), so the cap drops cleared history before live problems."
+        "description": "Maximum findings returned. Lifecycle order is preserved (ongoing, indeterminate, resolved), so the cap reaches cleared history first; rows cut by the cap are still tallied in counts and flagged by truncated, so the cap is never silent."
       }
     },
     "required": [],

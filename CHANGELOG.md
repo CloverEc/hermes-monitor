@@ -285,7 +285,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`last_heartbeat_at`, `created_at`, `last_turn_at`, the precomputed `*_age_s` fields, …)
   and stays `null` when unsourced: no estimate, and **no new state store** — the monitor
   still writes nothing under `HERMES_HOME`. Resolved rows stay listed (no-evidence-deletion
-  rule) and are ordered last so a `limit` cap drops cleared history before a live problem.
+  rule) and are ordered last so a `limit` cap reaches cleared history first; rows cut by the
+  cap stay tallied in `counts` and are flagged by `truncated`, so the cap is never silent.
   Contract table + per-family evidence mapping: `docs/findings-lifecycle.md`; additive
   schema in `schema/core/finding.schema.json`, `schema/fleet_findings.json`.
 - **M3.1c finding records are a v2 contract.** `FINDING_SCHEMA_VERSION` and

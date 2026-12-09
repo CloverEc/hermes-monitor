@@ -210,10 +210,17 @@ def findings_document(
 
     Default (``all_findings=False``) keeps ``ongoing``, ``indeterminate`` *and* ``resolved``
     rows: a resolved finding is still evidence that the anomaly happened, so it is never
-    dropped silently (no-evidence-deletion rule). It adds the ``ok`` rows that are neither
-    resolved nor indeterminate only in the audit view (``all_findings=True``). Rows are
-    ordered ``ongoing`` → ``indeterminate`` → ``resolved`` so a ``limit`` truncates cleared
-    history first, never a live problem.
+    dropped silently (no-evidence-deletion rule). An ``ok`` verdict that came back
+    ``indeterminate`` — the rule ran while a feeding signal was unreadable — is only in the
+    audit view (``all_findings=True``); ``docs/findings-lifecycle.md`` states the contract.
+
+    Rows are ordered ``ongoing`` → ``indeterminate`` → ``resolved``, so a ``limit`` cap
+    truncates cleared history first. That is an ordering guarantee, not a promise that no
+    live row is ever left out: when ongoing + indeterminate rows alone exceed ``limit`` the
+    response is a prefix. The cut is never silent — ``counts`` tallies every row (per
+    ``state`` and per ``status``) before the cap, ``truncated`` is true, and ``total`` is the
+    number of rows returned, so ``counts.ongoing + counts.indeterminate > total`` means the
+    cap bit. This tool does not page.
     """
     scoped, reason = _scope_home(cfg, node)
     if scoped is None:
@@ -226,7 +233,8 @@ def findings_document(
             if not all_findings and finding.get("state") == "ok" and status != "resolved":
                 continue
             records.append(dict(finding))
-    # Live problems first, cleared history last: a ``limit`` must never hide an ongoing one.
+    # Live problems first, cleared history last: a ``limit`` cap reaches resolved rows first,
+    # and a cap smaller than the live rows is visible as counts > total plus ``truncated``.
     order = {"ongoing": 0, "indeterminate": 1, "resolved": 2}
     records.sort(key=lambda record: order.get(str(record.get("status")), 1))
     counts = {"firing": 0, "insufficient_evidence": 0, "ok": 0}

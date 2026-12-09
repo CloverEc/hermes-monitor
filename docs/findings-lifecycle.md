@@ -73,8 +73,14 @@ a count), both timestamps stay `null` and the row is still listed.
 
 ## Response budget
 
-Rows are ordered `ongoing` → `indeterminate` → `resolved`, so a `limit` cap truncates cleared
-history first and can never hide a live problem. Resolved rows are included in the default
-view because dropping them would be silent evidence deletion; the `counts` object carries
-both the per-`state` tallies and the per-`status` tallies so a consumer can budget on the
-former without scanning every row.
+Rows are ordered `ongoing` → `indeterminate` → `resolved`, so a `limit` cap reaches into the
+cleared history first. That is an ordering guarantee, **not** a promise that a live problem can
+never fall outside the response: `fleet_findings` does not page, and a cap smaller than the
+number of ongoing + indeterminate rows returns a prefix. The cut is never silent — `counts`
+tallies every row (per `state` and per `status`) before the cap is applied, `truncated: true`
+says the list is a prefix, and `total` is the number of rows returned, so
+`counts.ongoing + counts.indeterminate > total` is the signal that live rows were cut.
+
+Resolved rows are included in the default view because dropping them would be silent evidence
+deletion; the `counts` object carries both the per-`state` tallies and the per-`status` tallies
+so a consumer can budget on the former without scanning every row.
