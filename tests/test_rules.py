@@ -1444,3 +1444,84 @@ def test_m2m3_reclaim_storm_is_insufficient_when_events_unreadable() -> None:
         node="n1", boards={"b1": broken}, dispatch_guard=dispatch([]), thresholds=TH, now=NOW
     )
     assert by_rule(found, "reclaim_storm")[0].state == "insufficient_evidence"
+
+
+# --- M2-M4: last-good comparator (DESIGN §5.8 [RV-M2]) --------------------------------
+
+
+def prev(workspaces: list[dict[str, Any]], *, board: str = "default") -> dict[str, Any]:
+    return {
+        "worktrees": worktrees(
+            [
+                tw_board(
+                    board=board,
+                    workspaces=workspaces,
+                    task_workspaces=envelope(
+                        "worktrees.task_workspaces",
+                        [
+                            {
+                                "task_id": str(row["path"]).rsplit("/", 1)[-1],
+                                "workspace_path": row["path"],
+                            }
+                            for row in workspaces
+                        ],
+                    ),
+                )
+            ]
+        )
+    }
+
+
+def test_m2m4_cleanup_fires_when_a_live_tasks_dir_vanished() -> None:
+    found = detect_n4(
+        node="n1",
+        worktrees=worktrees([tw_board(workspaces=[])]),
+        task_rows={"default": [task("t1", status="running")]},
+        thresholds=TH,
+        now=NOW,
+        previous=prev([{"name": "t1", "path": "/ws/t1", "exists": True}]),
+    )
+    cleanup = by_rule(found, "worktree_abnormal_cleanup")
+    assert [item.state for item in cleanup] == ["firing"]
+    assert cleanup[0].severity == "error"
+
+
+def test_m2m4_cleanup_is_ok_when_the_owner_is_terminal() -> None:
+    found = detect_n4(
+        node="n1",
+        worktrees=worktrees([tw_board(workspaces=[])]),
+        task_rows={"default": [task("t1", status="done")]},
+        thresholds=TH,
+        now=NOW,
+        previous=prev([{"name": "t1", "path": "/ws/t1", "exists": True}]),
+    )
+    cleanup = by_rule(found, "worktree_abnormal_cleanup")
+    assert [item.state for item in cleanup] == ["ok"]
+
+
+def test_m2m4_cleanup_is_insufficient_when_the_owner_is_unknown() -> None:
+    found = detect_n4(
+        node="n1",
+        worktrees=worktrees([tw_board(workspaces=[])]),
+        task_rows={"default": []},
+        thresholds=TH,
+        now=NOW,
+        previous=prev([{"name": "t9", "path": "/ws/t9", "exists": True}]),
+    )
+    cleanup = by_rule(found, "worktree_abnormal_cleanup")
+    assert [item.state for item in cleanup] == ["insufficient_evidence"]
+
+
+def test_m2m4_cleanup_is_ok_when_nothing_vanished() -> None:
+    found = detect_n4(
+        node="n1",
+        worktrees=worktrees(
+            [tw_board(workspaces=[{"name": "t1", "path": "/ws/t1", "exists": True}])]
+        ),
+        task_rows={"default": [task("t1", status="running")]},
+        thresholds=TH,
+        now=NOW,
+        previous=prev([{"name": "t1", "path": "/ws/t1", "exists": True}]),
+    )
+    cleanup = by_rule(found, "worktree_abnormal_cleanup")
+    assert [item.state for item in cleanup] == ["ok"]

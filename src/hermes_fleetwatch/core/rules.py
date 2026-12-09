@@ -21,6 +21,7 @@ from __future__ import annotations
 import hashlib
 import json
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Final
 
 from .config import ThresholdsCfg
@@ -43,6 +44,10 @@ FINDING_SCHEMA_VERSION: Final = 1
 CLAIMABLE_STATUSES: Final = frozenset({"triage", "todo", "scheduled", "ready"})
 ACTIVE_GOAL_STATUSES: Final = frozenset({"running", "active"})
 LIVE_TASK_STATUSES: Final = frozenset({"running", "review"})
+# ``worktree_abnormal_cleanup``: a dir vanishing under a terminal task is a healthy gc.
+TERMINAL_TASK_STATUSES: Final = frozenset(
+    {"done", "archived", "completed", "cancelled", "canceled"}
+)
 
 _SEVERITY_RANK: Final = {"info": 0, "warning": 1, "error": 2, "critical": 3}
 _STATE_RANK: Final = {"ok": 0, "insufficient_evidence": 1, "firing": 2}
@@ -882,6 +887,21 @@ def detect_n2(
     return _dedupe(findings)
 
 
+def _tw_source_rows(source: Any) -> list[Any]:
+    """Rows from a ``task_workspaces`` envelope, which may hold a list or a rows dict."""
+
+    if isinstance(source, list):
+        return source
+    if isinstance(source, dict):
+        value = source.get("value")
+        if isinstance(value, list):
+            return value
+        if isinstance(value, dict):
+            rows = value.get("rows")
+            return rows if isinstance(rows, list) else []
+    return []
+
+
 def _detect_cron_verdicts(
     findings: list[Finding],
     *,
@@ -1705,7 +1725,19 @@ def detect_n4(
                 )
             )
 
-        if previous is None and workspaces:
+        # DESIGN §5.8 [RV-M2 M2-M4]: abnormal cleanup needs the last-good store.  The
+        # store is process-lifetime and in-memory (core/lastgood.py); no history means
+        # insufficient_evidence, never a vacuous ok.
+        previous_value = _value(previous.get("worktrees")) if isinstance(previous, dict) else None
+        prev_boards = previous_value.get("boards") if isinstance(previous_value, dict) else None
+        previous_board = None
+        if isinstance(prev_boards, list):
+            previous_board = next(
+                (row for row in prev_boards if isinstance(row, dict) and row.get("board") == slug),
+                None,
+            )
+        dir_exists_raw = board_row.get("workspaces_dir_exists")
+        if dir_exists_raw is not False and (previous_value is None or previous_board is None):
             findings.append(
                 _finding(
                     detector="N4",
@@ -1718,7 +1750,7 @@ def detect_n4(
                     evidence=[
                         (
                             f"worktrees.worktrees.value.boards[{board_index}].workspaces",
-                            len(workspaces),
+                            workspaces,
                         )
                     ],
                     reason=(
@@ -1728,6 +1760,112 @@ def detect_n4(
                     now=now,
                 )
             )
+        elif dir_exists_raw is not False and isinstance(previous_board, dict):
+            prev_rows = previous_board.get("workspaces")
+            prev_present = {
+                str(row.get("path"))
+                for row in (prev_rows if isinstance(prev_rows, list) else [])
+                if isinstance(row, dict) and row.get("exists") is not False and row.get("path")
+            }
+            present_now = {
+                str(workspace.get("path"))
+                for workspace in workspaces
+                if workspace.get("exists") is not False and workspace.get("path")
+            }
+            vanished = sorted(prev_present - present_now)
+            owners: dict[str, str] = {}
+            for source in (tw_rows or [], previous_board.get("task_workspaces")):
+                rows_iter = _tw_source_rows(source)
+                for row in rows_iter:
+                    if isinstance(row, dict) and row.get("workspace_path"):
+                        owners[str(row["workspace_path"])] = str(row.get("task_id") or "")
+            unexpected: list[tuple[str, str]] = []
+            unknown: list[str] = []
+            for path in vanished:
+                task_id = owners.get(path) or Path(path).name
+                status = str(by_id.get(task_id, {}).get("status") or "")
+                if not status:
+                    unknown.append(path)
+                elif status not in TERMINAL_TASK_STATUSES:
+                    unexpected.append((path, task_id))
+                # Terminal owner: a healthy kanban gc reclaimed the dir inside the
+                # retention window; nothing to report.
+            for path, task_id in unexpected:
+                findings.append(
+                    _finding(
+                        detector="N4",
+                        rule="worktree_abnormal_cleanup",
+                        severity="error",
+                        state="firing",
+                        node=node,
+                        board=slug,
+                        subject=f"cleanup:{path}",
+                        evidence=[
+                            (
+                                f"boards.{slug}.tasks.value.rows"
+                                f"[{row_index_by_id.get(task_id, 0)}].status",
+                                str(by_id.get(task_id, {}).get("status") or ""),
+                            ),
+                            (
+                                f"worktrees.worktrees.value.boards[{board_index}]"
+                                ".workspaces_dir_exists",
+                                dir_exists_raw,
+                            ),
+                        ],
+                        reason=(
+                            "workspace dir was present in the last-good snapshot and is gone "
+                            "now while its owning task is not terminal"
+                        ),
+                        now=now,
+                    )
+                )
+            for path in unknown:
+                findings.append(
+                    _finding(
+                        detector="N4",
+                        rule="worktree_abnormal_cleanup",
+                        severity="error",
+                        state="insufficient_evidence",
+                        node=node,
+                        board=slug,
+                        subject=f"cleanup:{path}",
+                        evidence=[
+                            (
+                                f"worktrees.worktrees.value.boards[{board_index}]"
+                                ".workspaces_dir_exists",
+                                dir_exists_raw,
+                            ),
+                            (f"boards.{slug}.tasks.value.total", len(rows)),
+                        ],
+                        reason=(
+                            "workspace dir vanished but its owning task is not in the current "
+                            "task rows: terminality cannot be judged"
+                        ),
+                        now=now,
+                    )
+                )
+            if not unexpected and not unknown:
+                findings.append(
+                    _finding(
+                        detector="N4",
+                        rule="worktree_abnormal_cleanup",
+                        severity="error",
+                        state="ok",
+                        node=node,
+                        board=slug,
+                        subject=f"cleanup:{slug}",
+                        evidence=[
+                            (
+                                f"worktrees.worktrees.value.boards[{board_index}]"
+                                ".workspaces_dir_exists",
+                                dir_exists_raw,
+                            ),
+                            (f"boards.{slug}.tasks.value.total", len(rows)),
+                        ],
+                        reason="",
+                        now=now,
+                    )
+                )
 
         repos_raw = board_row.get("repos")
         raw_repos: list[Any] = repos_raw if isinstance(repos_raw, list) else []

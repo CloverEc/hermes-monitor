@@ -26,6 +26,7 @@ from .config import Config
 from .dispatch_guard import collect_dispatch_guard
 from .gateway import collect_gateway
 from .kanban import enumerate_boards, read_board, read_current_slug
+from .lastgood import LAST_GOOD, LastGoodStore
 from .logs import collect_logs
 from .nodes import node_id
 from .profiles import collect_profiles
@@ -152,6 +153,7 @@ def collect_local(
     tmp_root: str | Path | None = None,
     now: int | None = None,
     home: str | Path | None = None,
+    last_good: LastGoodStore | None = None,
 ) -> Snapshot:
     """Read every configured home (or just ``home``) and assemble the snapshot.
 
@@ -178,7 +180,10 @@ def collect_local(
         with tempfile.TemporaryDirectory(
             prefix=f"{TEMP_DIR_PREFIX}snapshot-", dir=str(root)
         ) as scratch:
-            nodes = [_collect_home(cfg, home_path, Path(scratch), read_at) for home_path in homes]
+            store = LAST_GOOD if last_good is None else last_good
+            nodes = [
+                _collect_home(cfg, home_path, Path(scratch), read_at, store) for home_path in homes
+            ]
     finally:
         if scratch_owner is not None:
             scratch_owner.cleanup()
@@ -265,7 +270,13 @@ def _live_gateway_version(gateway: dict[str, Any]) -> str | None:
     return None
 
 
-def _collect_home(cfg: Config, home: Path, scratch: Path, read_at: int) -> NodeSnapshot:
+def _collect_home(
+    cfg: Config,
+    home: Path,
+    scratch: Path,
+    read_at: int,
+    last_good: LastGoodStore,
+) -> NodeSnapshot:
     boards: dict[str, dict[str, Any]] = {}
     if home.is_dir():
         for location in enumerate_boards(home, scope=cfg.boards):
@@ -317,6 +328,7 @@ def _collect_home(cfg: Config, home: Path, scratch: Path, read_at: int) -> NodeS
         str(node_value.get("node_id") or home) if isinstance(node_value, dict) else str(home)
     )
     worktrees_status = worktrees.get("worktrees")
+    previous_worktrees = last_good.get(str(home))
     profiles = collect_profiles(
         home,
         cfg,
@@ -336,6 +348,12 @@ def _collect_home(cfg: Config, home: Path, scratch: Path, read_at: int) -> NodeS
         now=read_at,
         profiles=profiles,
         poll_interval_s=cfg.poll.interval_s,
+        previous_worktrees=previous_worktrees,
+    )
+    # Capture after judging: this poll becomes the last-good baseline for the next one.
+    last_good.remember(
+        str(home),
+        worktrees_status if isinstance(worktrees_status, dict) else worktrees,
     )
     return NodeSnapshot(
         node=node,
