@@ -295,4 +295,4 @@ third-party or `hermes*` import appears under `src/hermes_fleetwatch/core/`.
 
 ## License
 
-MIT — see [LICENSE](LICENSE). Copyright (c) 2026 Hiroyuki Watase / CloverEc.
+MIT — see [LICENSE](LICENSE).
