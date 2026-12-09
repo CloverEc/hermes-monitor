@@ -302,6 +302,74 @@ def test_status_limit_truncates_rows(home: Home, tmp_path: Path) -> None:
     assert payload["value"]["filters"]["limit"] == 1
 
 
+def test_status_rows_expose_the_real_collector_profile_names(tmp_path: Path) -> None:
+    """m31a-01 / issue #6: rows must carry the names `collect_profiles` actually publishes.
+
+    Deliberately wired through the real pipeline (``Home`` on disk -> ``collect_profiles`` ->
+    ``NodeSnapshot`` -> the ``fleet_status`` handler) rather than a hand-built envelope, so a
+    future change to the published section shape fails here instead of silently emptying the
+    field again. The old builder read ``value["items"]``, a key no collector ever writes.
+    """
+    holder = Home(tmp_path / "home")
+    holder.build(other_profiles=("beta",)).close()
+    cfg = Config.from_mapping({"homes": [str(holder.root)]})
+
+    is_error, payload, _ = _call(cfg, "fleet_status", {}, tmp_path)
+    assert is_error is False
+    row = payload["value"]["nodes"][0]
+    assert row["profiles"] == ["alpha", "beta"]
+    assert row["profiles_state"] == "ok"
+
+
+def test_status_absent_profiles_dir_reads_as_empty_not_verified(tmp_path: Path) -> None:
+    """No profiles directory: the list is empty *and* the state says so (never ``ok``)."""
+    home = tmp_path / "home"
+    home.mkdir()
+    cfg = Config.from_mapping({"homes": [str(home)]})
+
+    _, payload, _ = _call(cfg, "fleet_status", {}, tmp_path)
+    row = payload["value"]["nodes"][0]
+    assert row["profiles"] == []
+    assert row["profiles_state"] == "empty"
+
+
+@pytest.mark.skipif(
+    not hasattr(os, "geteuid") or os.geteuid() == 0,
+    reason="POSIX directory permissions are unenforceable as root / on this platform",
+)
+def test_status_unreadable_profiles_dir_does_not_claim_an_empty_inventory(tmp_path: Path) -> None:
+    """A directory we cannot read yields ``[]`` but must say ``unreachable``, not ``ok``."""
+    holder = Home(tmp_path / "home")
+    holder.build().close()
+    profiles_dir = holder.root / "profiles"
+    profiles_dir.chmod(0o000)
+    try:
+        cfg = Config.from_mapping({"homes": [str(holder.root)]})
+        _, payload, _ = _call(cfg, "fleet_status", {}, tmp_path)
+    finally:
+        profiles_dir.chmod(0o700)
+    row = payload["value"]["nodes"][0]
+    assert row["profiles"] == []
+    assert row["profiles_state"] == "unreachable"
+
+
+def test_profile_names_accept_every_published_section_shape() -> None:
+    """The section may reach the row builder wrapped, unwrapped, or bare (see m2c-01)."""
+    from hermes_fleetwatch.mcp_server import tools as tool_impl
+
+    inner = {
+        "signal": "profiles.status",
+        "state": "ok",
+        "value": {"profiles": [{"name": "beta"}, {"name": "alpha"}], "count": 2},
+    }
+    assert tool_impl._profile_names({"profiles": inner}) == ["alpha", "beta"]
+    assert tool_impl._profile_names(inner) == ["alpha", "beta"]
+    assert tool_impl._profile_names({"profiles": [{"name": "alpha"}], "count": 1}) == ["alpha"]
+    assert tool_impl._profile_names(None) == []
+    assert tool_impl._profile_names({"profiles": {"signal": "profiles.status"}}) == []
+    assert tool_impl._profile_names({"profiles": inner}) == ["alpha", "beta"]
+
+
 def test_unknown_node_is_a_coded_result_not_an_exception(cfg: Config, tmp_path: Path) -> None:
     is_error, payload, _ = _call(cfg, "fleet_status", {"node": "ghost"}, tmp_path)
     assert is_error is False
