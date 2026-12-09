@@ -23,7 +23,8 @@ jobs:
           python-version: "3.12"
           enable-cache: true
       - name: Install dependencies
-        run: uv sync --extra dev
+        # mypy checks mcp_server/ too, so the optional extra must be present here.
+        run: uv sync --extra dev --extra mcp
       - name: ruff
         run: uv run ruff check .
       # Formatting is a review artefact, not a style opinion: a diff that reflows code
@@ -48,9 +49,30 @@ jobs:
           python-version: ${{ matrix.python }}
           enable-cache: true
       - name: Install dependencies
+        # Base install only: the core, the CLI and the plugin must work without the
+        # optional mcp extra. tests/test_mcp_server.py imports the SDK and runs in the
+        # dedicated `mcp` job below.
         run: uv sync --extra dev --python ${{ matrix.python }}
       - name: pytest
+        run: uv run pytest -q --ignore=tests/test_mcp_server.py
+
+  mcp:
+    name: mcp (py3.12, optional extra)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86  # v5.4.2
+        with:
+          python-version: "3.12"
+          enable-cache: true
+      - name: Install dependencies (with the optional MCP extra)
+        run: uv sync --extra dev --extra mcp
+      - name: pytest (full suite incl. in-memory MCP transport)
         run: uv run pytest -q
+      - name: server starts and lists its tools (stdio, no side effects)
+        run: |
+          mkdir -p "$RUNNER_TEMP/fw-home"
+          uv run --extra mcp hermes-fleetwatch-mcp --check --homes "$RUNNER_TEMP/fw-home"
 
   build-pyz:
     name: build-pyz
