@@ -7,6 +7,13 @@ error. Boards are surfaced only when the config's ``boards.include`` names them,
 when ``--board`` adds a pattern for this run. ``--json`` emits compact JSON; without
 it the same document is pretty-printed. ``--out`` writes to an explicit path instead
 of stdout — the only file this CLI ever writes.
+
+M3a adds ``sessions list|messages|search|relations``: a read-only, allowlist-scoped
+view of one profile's transcript history. The handlers are thin wrappers around
+``core.sessions`` (the same facade the M4 MCP tools will call), so there is exactly one
+implementation of cursors, budgets and redaction. Exit codes match the snapshot
+command: ``0`` for an ``ok``/``empty`` envelope, ``3`` for any other state, ``4`` for a
+configuration error.
 """
 
 from __future__ import annotations
@@ -19,6 +26,7 @@ from pathlib import Path
 from typing import Final
 
 from hermes_fleetwatch.core.config import BoardScope, Config, ConfigError, load_json_file
+from hermes_fleetwatch.core.sessions import SessionsApi
 from hermes_fleetwatch.core.snapshot import (
     LocalFleetSnapshot,
     NodeSnapshot,
@@ -39,7 +47,7 @@ def build_parser() -> argparse.ArgumentParser:
         prog="hermes-fleetwatch",
         description="Read-only, token-free monitoring for Hermes Agent.",
     )
-    sub = parser.add_subparsers(dest="command", metavar="{snapshot,findings}")
+    sub = parser.add_subparsers(dest="command", metavar="{snapshot,findings,sessions}")
     snap = sub.add_parser("snapshot", help="read one local HERMES_HOME and print JSON")
     _add_source_args(snap)
     snap.add_argument("--out", metavar="FILE", help="write the snapshot to FILE")
@@ -68,7 +76,83 @@ def build_parser() -> argparse.ArgumentParser:
         help="include healthy (ok) verdicts as well",
     )
     findings.add_argument("--json", action="store_true", dest="json_output", help="compact JSON")
+
+    _add_sessions_parser(sub)
     return parser
+
+
+def _add_sessions_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    """``sessions`` group: read-only history over exactly one HERMES_HOME (DESIGN §5.9)."""
+    sessions = sub.add_parser(
+        "sessions",
+        help="read-only session history for one allow-listed profile",
+        description="Read-only session history (DESIGN §5.9); every response is an envelope.",
+    )
+    group = sessions.add_subparsers(
+        dest="sessions_command", metavar="{list,messages,search,relations}"
+    )
+
+    def leaf(name: str, help_text: str) -> argparse.ArgumentParser:
+        child = group.add_parser(name, help=help_text)
+        _add_home_args(child)
+        child.add_argument(
+            "--profile",
+            required=True,
+            metavar="NAME",
+            help="Hermes profile name; must appear in sessions.allow_profiles",
+        )
+        child.add_argument("--json", action="store_true", dest="json_output", help="compact JSON")
+        return child
+
+    listing = leaf("list", "list sessions, newest activity first")
+    _add_page_args(listing)
+    listing.add_argument("--include-archived", action="store_true", dest="include_archived")
+
+    messages = leaf("messages", "bounded message page for one session")
+    messages.add_argument("--session", required=True, metavar="SESSION_ID")
+    _add_page_args(messages)
+    _add_filter_args(messages)
+    messages.add_argument("--include-inactive", action="store_true", dest="include_inactive")
+
+    search = leaf("search", "FTS5 keyword search across (or inside) one profile")
+    search.add_argument("--query", required=True, metavar="TEXT")
+    search.add_argument("--session", metavar="SESSION_ID", help="scope the search to one session")
+    _add_page_args(search)
+    _add_filter_args(search)
+    search.add_argument("--include-inactive", action="store_true", dest="include_inactive")
+
+    relations = leaf("relations", "recorded-only parent/children/delegations/workers")
+    relations.add_argument("--session", required=True, metavar="SESSION_ID")
+
+
+def _add_home_args(parser: argparse.ArgumentParser) -> None:
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--config", metavar="PATH", help="JSON config file (DESIGN §6.4)")
+    source.add_argument(
+        "--homes",
+        metavar="HERMES_HOME",
+        action="append",
+        help="HERMES_HOME to read (exactly one for sessions)",
+    )
+    source.add_argument("--home", metavar="HERMES_HOME", help="single HERMES_HOME override")
+
+
+def _add_page_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--limit", type=int, metavar="N", help="page size (default 30, max 100)")
+    parser.add_argument("--cursor", metavar="CURSOR", help="opaque next_cursor from a prior page")
+    parser.add_argument("--order", choices=("asc", "desc"), help="page order")
+    parser.add_argument("--since", metavar="WHEN", help="ISO-8601 timestamp or e.g. 24h")
+    parser.add_argument("--until", metavar="WHEN", help="ISO-8601 timestamp or e.g. 24h")
+
+
+def _add_filter_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--role", metavar="ROLE", help="filter by message role")
+    parser.add_argument(
+        "--tools",
+        metavar="calls|results|errors",
+        help="comma-separated tool detail selectors (default: bodies withheld)",
+    )
+    parser.add_argument("--max-chars", type=int, metavar="N", help="per-message character cap")
 
 
 def _add_source_args(parser: argparse.ArgumentParser) -> None:
@@ -98,11 +182,15 @@ def _add_source_args(parser: argparse.ArgumentParser) -> None:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.command == "sessions":
+        return _run_sessions(args)
+
     if args.command not in {"snapshot", "findings"}:
         print(
             "error: a subcommand is required; try "
-            "'hermes-fleetwatch snapshot --homes <HERMES_HOME>' or "
-            "'hermes-fleetwatch findings --homes <HERMES_HOME>'",
+            "'hermes-fleetwatch snapshot --homes <HERMES_HOME>', "
+            "'hermes-fleetwatch findings --homes <HERMES_HOME>' or "
+            "'hermes-fleetwatch sessions list --home <HERMES_HOME> --profile <NAME>'",
             file=sys.stderr,
         )
         return EXIT_CONFIG
@@ -132,6 +220,72 @@ def main(argv: list[str] | None = None) -> int:
     else:
         print(text)
     return exit_status(snapshot)
+
+
+def _run_sessions(args: argparse.Namespace) -> int:
+    """Dispatch one ``sessions`` subcommand and print its envelope (read-only)."""
+    if getattr(args, "sessions_command", None) not in {"list", "messages", "search", "relations"}:
+        print(
+            "error: sessions needs one of list|messages|search|relations",
+            file=sys.stderr,
+        )
+        return EXIT_CONFIG
+    try:
+        cfg = _config_from_args(args)
+        if len(cfg.homes) != 1:
+            raise ConfigError(
+                "sessions reads exactly one HERMES_HOME; pass --home or a config with one home"
+            )
+    except ConfigError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_CONFIG
+
+    api = SessionsApi(home=cfg.homes[0], cfg=cfg.sessions, redaction=cfg.redaction)
+    command = args.sessions_command
+    # ``relations`` takes no page/window flags, so read them defensively rather than
+    # defining unused options on that leaf.
+    window = {"since": getattr(args, "since", None), "until": getattr(args, "until", None)}
+    page = {
+        "limit": getattr(args, "limit", None),
+        "cursor": getattr(args, "cursor", None),
+        "order": getattr(args, "order", None),
+    }
+    if command == "list":
+        result = api.list(
+            args.profile,
+            include_archived=getattr(args, "include_archived", False),
+            **{k: v for k, v in {**page, **window}.items() if v is not None},
+        )
+    elif command == "messages":
+        result = api.messages(
+            args.profile,
+            args.session,
+            include_inactive=getattr(args, "include_inactive", False),
+            role=getattr(args, "role", None),
+            tools=getattr(args, "tools", None),
+            max_chars=getattr(args, "max_chars", None),
+            **{k: v for k, v in {**page, **window}.items() if v is not None},
+        )
+    elif command == "search":
+        result = api.search(
+            args.profile,
+            args.query,
+            session=getattr(args, "session", None),
+            include_inactive=getattr(args, "include_inactive", False),
+            role=getattr(args, "role", None),
+            tools=getattr(args, "tools", None),
+            max_chars=getattr(args, "max_chars", None),
+            **{k: v for k, v in {**page, **window}.items() if v is not None},
+        )
+    else:
+        result = api.relations(args.profile, args.session)
+
+    print(
+        json.dumps(
+            result, sort_keys=True, indent=None if getattr(args, "json_output", False) else 2
+        )
+    )
+    return EXIT_OK if result.get("state") in {"ok", "empty"} else EXIT_PARTIAL
 
 
 def _print_findings(snapshot: Snapshot, args: argparse.Namespace) -> int:
@@ -167,7 +321,9 @@ def _config_from_args(args: argparse.Namespace) -> Config:
             "--config, --homes or --home is required; refusing to assume an implicit HERMES_HOME"
         )
 
-    if args.boards:
+    # ``sessions`` leaves do not define ``--boards``: board scope is a snapshot/findings
+    # concern and must not leak into a history read.
+    if getattr(args, "boards", None):
         cfg = replace(
             cfg,
             boards=BoardScope(
