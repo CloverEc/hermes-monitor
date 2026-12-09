@@ -216,7 +216,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `node` on `fleet_sessions`/`fleet_session_search` (a name that is not this server's home is
     refused, never silently ignored), `include_inactive`/`max_chars` on
     `fleet_session_messages`, `include_inactive`/`max_chars`/`tools` on `fleet_session_search`,
-    and `board`/`limit` on `fleet_status` (both echoed in `value.filters`). `fleet_status`
+    and `board`/`limit` on `fleet_status` (both echoed in `value.filters`; the out-of-scope
+    exception — a requested board outside `boards.include` echoes `filters.board: null` with
+    `filters_note: "board_out_of_scope"`, never the denied slug — is the m3s-M1 fix described
+    under Fixed below). `fleet_status`
     declares no `since`: it reads the present, so a window would be a lie, and DESIGN §3.2 has
     no code for "your snapshot is too old".
   - **The guide's commands run from any directory.** Every documented invocation now says
@@ -275,6 +278,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - README documents the MCP quickstart, the `http` config block and the read-only limits, and
   `docs/chatgpt-connect.md` replaces the M3c outline with the tunnel walkthrough.
 - **Tests: 726** (654 without the `mcp` extra).
+
+### Fixed
+
+- **m3s-M1 — `fleet_status` no longer echoes an out-of-scope board filter.** A requested `board`
+  outside `boards.include` now reports `value.filters.board: null` with
+  `value.filters_note: "board_out_of_scope"` instead of the denied slug, matching `BoardScope` /
+  DESIGN §6.4 R-B4-1 ("never read, counted, or echoed") and the `_safe_config` precedent that
+  withholds an out-of-scope `current_board` pointer. In-scope filters still echo unchanged, and an
+  absent filter carries no marker.
 
 ## [0.0.1] - 2026-12-09
 

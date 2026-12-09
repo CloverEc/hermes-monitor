@@ -27,6 +27,7 @@ from typing import Any
 import pytest
 from mcp.shared.memory import create_connected_server_and_client_session
 
+from hermes_fleetwatch import core as core_mod
 from hermes_fleetwatch.core.config import Config
 from hermes_fleetwatch.mcp_server import server as server_mod
 from hermes_fleetwatch.mcp_server.auth import (
@@ -231,8 +232,9 @@ def test_findings_document_shape(cfg: Config, tmp_path: Path) -> None:
     assert isinstance(value["findings"], list)
 
 
-def test_status_applies_and_echoes_board_since_and_limit(cfg: Config, tmp_path: Path) -> None:
-    """§6.3 common params: board/since/limit are answered, and the answer says so."""
+def test_status_applies_and_echoes_board_since_and_limit(home: Home, tmp_path: Path) -> None:
+    """§6.3 common params: an *in-scope* board (plus limit) is answered, and the answer says so."""
+    cfg = Config.from_mapping({"homes": [str(home.root)], "boards": {"include": ["kanban-x"]}})
     _, payload, _ = _call(cfg, "fleet_status", {"board": "kanban-x", "limit": 1}, tmp_path)
     assert payload["signal"] == "fleet.status"
     value = payload["value"]
@@ -242,7 +244,40 @@ def test_status_applies_and_echoes_board_since_and_limit(cfg: Config, tmp_path: 
         "limit": 1,
         "truncated": False,
     }
+    assert "filters_note" not in value  # in-scope: no denial marker
     assert all(row["boards"] == [] for row in value["nodes"])
+
+
+def test_status_out_of_scope_board_filter_is_not_echoed(home: Home, tmp_path: Path) -> None:
+    """m3s-M1 / RV-M1 R-B4-1: a denied board filter is never echoed, only marked.
+
+    The filter names a board outside ``boards.include``; the response must not carry that
+    slug anywhere (echo, reason, source, rows), must not surface foreign board data, and
+    must still tell a machine that a filter was requested-but-denied (not "no filter").
+    """
+    denied = "alpha-seek"
+    cfg = Config.from_mapping({"homes": [str(home.root)], "boards": {"include": ["hermes-maint"]}})
+    is_error, payload, text = _call(cfg, "fleet_status", {"board": denied}, tmp_path)
+    assert is_error is False
+    assert payload["signal"] == "fleet.status"
+    value = payload["value"]
+    # Never echoed: the name appears nowhere in the serialized envelope.
+    assert denied not in json.dumps(payload, sort_keys=True)
+    assert denied not in text
+    assert value["filters"]["board"] is None
+    # Machine-visible marker distinguishes "filter denied" from "no filter requested".
+    assert value["filters_note"] == "board_out_of_scope"
+    # And zero foreign board data was read.
+    assert [row["boards"] for row in value["nodes"]] == [[] for _ in value["nodes"]]
+
+
+def test_status_no_board_filter_has_no_denial_marker(home: Home, tmp_path: Path) -> None:
+    """The reverse of m3s-M1: omitting ``board`` is not a denial and echoes no marker."""
+    cfg = Config.from_mapping({"homes": [str(home.root)], "boards": {"include": ["hermes-maint"]}})
+    _, payload, _ = _call(cfg, "fleet_status", {}, tmp_path)
+    value = payload["value"]
+    assert value["filters"]["board"] is None
+    assert "filters_note" not in value
 
 
 def test_status_does_not_offer_a_history_window(cfg: Config) -> None:
@@ -337,10 +372,22 @@ def test_denied_profile_is_an_e_fobidden_result(cfg: Config, tmp_path: Path) -> 
     assert payload["source"] == ""
 
 
-def test_denied_and_unknown_profile_are_indistinguishable(cfg: Config, tmp_path: Path) -> None:
+def test_denied_and_unknown_profile_are_indistinguishable(
+    cfg: Config, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # ``read_at`` is the only wall-clock field in the envelope and is stamped from
+    # ``core.envelope``'s ``time.time()``. Two otherwise-identical denials read across a
+    # second boundary differ there alone — a timing artifact, not a profile leak. Freeze
+    # just that clock reference so the whole-envelope equality below stays a real
+    # assertion instead of a flaky one; no field is normalized or excluded.
+    frozen = 1_700_000_000
+    monkeypatch.setattr(core_mod, "time", types.SimpleNamespace(time=lambda: float(frozen)))
     denied = _call(cfg, "fleet_sessions", {"profile": "ghost"}, tmp_path)[1]
     absent = _call(cfg, "fleet_sessions", {"profile": "beta"}, tmp_path)[1]
     assert denied == absent
+    # The seam must not silently drop the field: both reads carry the frozen stamp.
+    assert denied["read_at"] == frozen
+    assert absent["read_at"] == frozen
 
 
 def test_redaction_survives_the_mcp_layer(cfg: Config, tmp_path: Path) -> None:
@@ -636,6 +683,61 @@ def test_documented_repo_paths_exist() -> None:
             if not any(candidate.exists() for candidate in candidates):
                 missing.append(f"{path.name}: {cited}")
     assert not missing, f"documented paths that do not exist: {missing}"
+
+
+def _documented_codex_mcp_add_lines() -> list[tuple[str, str]]:
+    """Every documented ``codex mcp add … -- uv run … hermes-fleetwatch-mcp`` recipe.
+
+    The main extractor follows only lines that begin ``uv run`` (it runs them under a scrubbed
+    PATH where ``codex`` is absent), so the Codex registration form is checked here: take the
+    command after the ``--`` separator — exactly what ``codex mcp add`` would spawn — and prove
+    that inner command parses. Placeholder forms a reader must edit (``<...>``, ``$(...)``) are
+    skipped, the same way the uv extractor skips them.
+    """
+    found: list[tuple[str, str]] = []
+    for path in DOC_PATHS:
+        for raw in path.read_text(encoding="utf-8").splitlines():
+            line = raw.strip().lstrip("$ ").strip()
+            if "codex mcp add" not in line or "hermes-fleetwatch-mcp" not in line:
+                continue
+            if "<" in line or "$(" in line or " -- " not in line:
+                continue
+            found.append((path.name, line.split(" -- ", 1)[1]))
+    return found
+
+
+def test_docs_document_the_codex_mcp_add_form() -> None:
+    """§0/§4.2 promise a Codex registration recipe; keep at least one exact one."""
+    assert _documented_codex_mcp_add_lines(), "docs should show `codex mcp add … -- uv run …`"
+
+
+@pytest.mark.parametrize(
+    ("page", "inner"),
+    _documented_codex_mcp_add_lines(),
+    ids=lambda value: str(value)[:44],
+)
+def test_documented_codex_mcp_add_inner_command_parses(
+    page: str, inner: str, home: Home, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The command Codex would spawn must be one this server accepts."""
+    tokens = shlex.split(inner)
+    argv = tokens[tokens.index("hermes-fleetwatch-mcp") + 1 :]
+    # Codex spawns the inner command directly (no shell), so a reader edits literal paths. Point
+    # the config placeholder at a real file and resolve the home the same way the uv tests do.
+    cfg_path = tmp_path / "fleetwatch.json"
+    cfg_path.write_text(json.dumps({"homes": [str(home.root)]}), encoding="utf-8")
+    resolved: list[str] = []
+    i = 0
+    while i < len(argv):
+        if argv[i] == "--config":
+            resolved.extend(["--config", str(cfg_path)])
+            i += 2
+            continue
+        resolved.append(_shell_expand(argv[i], home.root))
+        i += 1
+    assert page
+    assert server_mod.main([*resolved, "--check"], environ=_documented_env(home.root, False)) == 0
+    capsys.readouterr()
 
 
 # --- launcher -----------------------------------------------------------------------

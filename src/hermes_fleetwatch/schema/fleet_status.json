@@ -10,7 +10,7 @@
    },
    "board": {
     "type": "string",
-    "description": "Restrict the board inventory in each row to this board slug. Rows are still returned for every node; the narrowing is echoed in value.filters.board."
+    "description": "Restrict the board inventory in each row to this board slug. Rows are still returned for every node. When the slug is within boards.include the narrowing is echoed in value.filters.board; an out-of-scope slug is never echoed (value.filters.board is null) and value.filters_note is set to \"board_out_of_scope\"."
    },
    "limit": {
     "type": "integer",
