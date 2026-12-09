@@ -164,11 +164,21 @@ no longer matches its kind, scope, filters or anchor row is rejected with
 `truncated`/`has_more`; a per-response byte budget trims the tail of a page and keeps
 `next_cursor` pointing at the last delivered row.
 
+`--since`/`--until` accept ISO-8601 or a relative span (`24h`, `7d`, `2w`, `3m`). A relative
+span is resolved **once**, on the first page, and the resolved window is carried in the
+cursor: page 2 still sees page 1's window even if minutes (or hours) passed in between, so a
+long pagination never drifts and never trips the cursor fingerprint. Replaying a cursor with a
+different `--since`/`--until` spelling is a different request and is rejected with
+`E_CURSOR_INVALID` — cursors are opaque, so do not hand-edit them.
+
 Visibility is fixed by the module, not by options: `system_prompt`, `model_config`,
 `origin_json`, `cwd` and `git_*` are never selected, tool-role bodies are withheld unless
 `--tools results` asks for them, tool calls are reduced to `name`/`id`/capped `args`, message
 text is capped at `sessions.max_message_chars`, and every emitted string goes through
-`core.redact`. `relations` reports only what the database records (`parent_session_id`,
+`core.redact`. Messages and search read **active rows only** (the transcript a user would see):
+superseded/compacted rows are `active=0` and appear only with `--include-inactive`, which is
+the audit view. `messages`/`search` are bounded by a session or a query and never scan the
+whole table; only `sessions list` walks its index, keyset-first. `relations` reports only what the database records (`parent_session_id`,
 `async_delegations`, `resumable_subagents`, `worker_executions`) and never infers a link.
 Transcript text is untrusted data: it is quoted, never interpreted as instructions.
 

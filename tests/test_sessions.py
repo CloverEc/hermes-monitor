@@ -1046,21 +1046,55 @@ def test_visible_columns_exclude_sensitive_fields() -> None:
     assert forbidden.isdisjoint(MESSAGE_COLUMNS)
 
 
+FORBIDDEN_COLUMNS = (
+    "system_prompt",
+    "model_config",
+    "origin_json",
+    "git_branch",
+    "git_remote",
+    "git_status",
+    "git_head",
+    "cwd",
+)
+
+
 def test_module_never_names_sensitive_columns_or_auth_files() -> None:
+    """A substring scan, not exact-literal equality: appending one column to a SELECT
+    literal (``_SESSION_SELECT + ", system_prompt"``) must fail this test.
+    """
     source = Path(sessions.__file__).read_text(encoding="utf-8")
     tree = ast.parse(source)
     docstring = ast.get_docstring(tree, clean=False)
-    literals = {
+    literals = [
         node.value
         for node in ast.walk(tree)
         if isinstance(node, ast.Constant)
         and isinstance(node.value, str)
         and node.value is not docstring
-    }
-    for name in ("system_prompt", "model_config", "origin_json", "cwd", "git_branch"):
-        assert name not in literals, name
+    ]
+    for name in FORBIDDEN_COLUMNS:
+        offenders = [text for text in literals if name in text.lower()]
+        assert not offenders, (name, offenders[:3])
     assert not any(re.search(r"SELECT\s+\*", text, re.IGNORECASE) for text in literals)
     assert not any("auth.json" in text or ".env" in text for text in literals)
+
+
+def test_live_queries_never_reference_sensitive_columns(
+    tmp_path: Path, home: Home, cfg: SessionsCfg, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home.add_session(home.con, "s1", parent=None)
+    home.add_message(home.con, "s1", "user", "hello needle", ts=BASE)
+    log: list[str] = []
+    _spy_reads(monkeypatch, log)
+    kw = _kw(tmp_path, cfg)
+    sessions_list(home.root, "alpha", **kw)
+    session_messages(home.root, "alpha", "s1", **kw)
+    session_search(home.root, "alpha", "needle", **kw)
+    session_relations(home.root, "alpha", "s1", **kw)
+    statements = "\n".join(log).lower()
+    assert "select" in statements
+    for name in FORBIDDEN_COLUMNS:
+        assert name not in statements, name
 
 
 class RecordingConn:
@@ -1219,3 +1253,344 @@ def test_cli_sessions_requires_one_home(
     rc = main(["sessions", "list", "--config", str(config), "--profile", "alpha"])
     assert rc == 4
     assert "exactly one HERMES_HOME" in capsys.readouterr().err
+
+
+# --- relative windows must freeze at page 1 (review m3a-M1) -------------------------
+
+#: ``_kw`` resolves ``read_at`` to ``BASE + 500``; a second page is fetched with the clock
+#: deliberately moved, which is exactly what breaks a cursor whose fingerprint hashes the
+#: *resolved* epoch instead of the requested spec.
+LATER = 1_767_000_500 + 7_200
+
+
+def _anchor_of(cursor: str) -> Any:
+    import base64
+
+    padded = cursor + "=" * (-len(cursor) % 4)
+    return json.loads(base64.urlsafe_b64decode(padded))["a"]
+
+
+def test_list_relative_since_window_is_frozen_across_pages(
+    tmp_path: Path, home: Home, cfg: SessionsCfg
+) -> None:
+    for index in range(5):
+        home.add_session(home.con, f"s{index}", started=BASE + index, last=BASE + index)
+    first = sessions_list(home.root, "alpha", **_kw(tmp_path, cfg, limit=2, since="24h"))
+    assert first["state"] == "ok"
+    assert first["value"]["has_more"] is True
+    second = sessions_list(
+        home.root,
+        "alpha",
+        **_kw(
+            tmp_path,
+            cfg,
+            limit=2,
+            since="24h",
+            cursor=first["value"]["next_cursor"],
+            read_at=LATER,
+        ),
+    )
+    assert second["state"] == "ok", second.get("code")
+    # The window is page 1's window, not a re-resolved one.
+    assert second["value"]["filters"]["since"] == first["value"]["filters"]["since"]
+    assert [row["id"] for row in second["value"]["sessions"]] == ["s2", "s1"]
+
+    # A different spec is still a different request.
+    changed = sessions_list(
+        home.root,
+        "alpha",
+        **_kw(tmp_path, cfg, limit=2, since="23h", cursor=first["value"]["next_cursor"]),
+    )
+    assert changed["code"] == "E_CURSOR_INVALID"
+
+
+def test_list_relative_until_window_is_frozen_across_pages(
+    tmp_path: Path, home: Home, cfg: SessionsCfg
+) -> None:
+    for offset in range(5):
+        stamp = BASE - 9_000 + offset * 1_000
+        home.add_session(home.con, f"s{offset}", started=stamp, last=stamp)
+    first = sessions_list(home.root, "alpha", **_kw(tmp_path, cfg, limit=2, until="2h"))
+    assert first["state"] == "ok"
+    assert [row["id"] for row in first["value"]["sessions"]] == ["s2", "s1"]
+    second = sessions_list(
+        home.root,
+        "alpha",
+        **_kw(
+            tmp_path,
+            cfg,
+            limit=2,
+            until="2h",
+            cursor=first["value"]["next_cursor"],
+            read_at=LATER,
+        ),
+    )
+    assert second["state"] == "ok", second.get("code")
+    assert second["value"]["filters"]["until"] == first["value"]["filters"]["until"]
+    # Rows 3 and 4 sit outside page 1's frozen window and must not appear late.
+    assert [row["id"] for row in second["value"]["sessions"]] == ["s0"]
+    assert second["value"]["has_more"] is False
+
+
+def test_messages_relative_since_window_is_frozen_across_pages(
+    tmp_path: Path, home: Home, cfg: SessionsCfg
+) -> None:
+    home.add_session(home.con, "s1")
+    for index in range(5):
+        home.add_message(home.con, "s1", "user", f"m{index}", ts=BASE + index)
+    first = session_messages(home.root, "alpha", "s1", **_kw(tmp_path, cfg, limit=2, since="24h"))
+    assert first["state"] == "ok"
+    second = session_messages(
+        home.root,
+        "alpha",
+        "s1",
+        **_kw(
+            tmp_path,
+            cfg,
+            limit=2,
+            since="24h",
+            cursor=first["value"]["next_cursor"],
+            read_at=LATER,
+        ),
+    )
+    assert second["state"] == "ok", second.get("code")
+    assert second["value"]["filters"]["since"] == first["value"]["filters"]["since"]
+    assert [row["content"] for row in second["value"]["messages"]] == ["m2", "m3"]
+
+
+def test_messages_relative_until_window_is_frozen_across_pages(
+    tmp_path: Path, home: Home, cfg: SessionsCfg
+) -> None:
+    home.add_session(home.con, "s1")
+    for index in range(4):
+        home.add_message(home.con, "s1", "user", f"m{index}", ts=BASE - 12_000 + index * 1_000)
+    # read_at is BASE + 500, so "3h" freezes the window at BASE - 10_300: only m0 and m1.
+    until = "3h"
+    first = session_messages(home.root, "alpha", "s1", **_kw(tmp_path, cfg, limit=1, until=until))
+    assert [row["content"] for row in first["value"]["messages"]] == ["m0"]
+    second = session_messages(
+        home.root,
+        "alpha",
+        "s1",
+        **_kw(
+            tmp_path,
+            cfg,
+            limit=3,
+            until=until,
+            cursor=first["value"]["next_cursor"],
+            read_at=LATER,
+        ),
+    )
+    assert second["state"] == "ok", second.get("code")
+    assert [row["content"] for row in second["value"]["messages"]] == ["m1"]
+
+
+def test_search_relative_since_window_is_frozen_across_pages(
+    tmp_path: Path, home: Home, cfg: SessionsCfg
+) -> None:
+    home.add_session(home.con, "s1")
+    for index in range(5):
+        home.add_message(home.con, "s1", "user", f"needle {index}", ts=BASE + index)
+    first = session_search(home.root, "alpha", "needle", **_kw(tmp_path, cfg, limit=2, since="24h"))
+    assert first["state"] == "ok"
+    second = session_search(
+        home.root,
+        "alpha",
+        "needle",
+        **_kw(
+            tmp_path,
+            cfg,
+            limit=2,
+            since="24h",
+            cursor=first["value"]["next_cursor"],
+            read_at=LATER,
+        ),
+    )
+    assert second["state"] == "ok", second.get("code")
+    assert second["value"]["filters"]["since"] == first["value"]["filters"]["since"]
+    assert [row["content"] for row in second["value"]["messages"]] == ["needle 2", "needle 3"]
+
+
+def test_search_relative_until_window_is_frozen_across_pages(
+    tmp_path: Path, home: Home, cfg: SessionsCfg
+) -> None:
+    home.add_session(home.con, "s1")
+    for index in range(4):
+        home.add_message(
+            home.con, "s1", "user", f"needle {index}", ts=BASE - 12_000 + index * 1_000
+        )
+    until = "3h"
+    first = session_search(home.root, "alpha", "needle", **_kw(tmp_path, cfg, limit=1, until=until))
+    assert [row["content"] for row in first["value"]["messages"]] == ["needle 0"]
+    second = session_search(
+        home.root,
+        "alpha",
+        "needle",
+        **_kw(
+            tmp_path,
+            cfg,
+            limit=3,
+            until=until,
+            cursor=first["value"]["next_cursor"],
+            read_at=LATER,
+        ),
+    )
+    assert second["state"] == "ok", second.get("code")
+    assert [row["content"] for row in second["value"]["messages"]] == ["needle 1"]
+
+
+def test_two_page_walk_over_relative_window_loses_nothing(
+    tmp_path: Path, home: Home, cfg: SessionsCfg
+) -> None:
+    home.add_session(home.con, "walker", last=BASE + 50)
+    expected = [
+        home.add_message(home.con, "walker", "user", f"walk {index}", ts=BASE + index)
+        for index in range(5)
+    ]
+    seen: list[int] = []
+    cursor = None
+    while True:
+        env = session_messages(
+            home.root,
+            "alpha",
+            "walker",
+            **_kw(tmp_path, cfg, limit=2, since="24h", cursor=cursor, read_at=LATER),
+        )
+        assert env["state"] == "ok", env.get("code")
+        seen.extend(row["id"] for row in env["value"]["messages"])
+        if not env["value"]["has_more"]:
+            break
+        cursor = env["value"]["next_cursor"]
+    assert seen == expected
+
+
+# --- probe + budget trim must anchor on the last delivered row (review m3a-m1) ------
+
+
+def test_probe_and_budget_trim_anchor_at_the_last_delivered_row(tmp_path: Path, home: Home) -> None:
+    home.add_session(home.con, "s1")
+    ids = [home.add_message(home.con, "s1", "user", "z" * 400) for _ in range(9)]
+    tight = SessionsCfg(allow_profiles=("alpha",), response_budget_bytes=1_800)
+    first = session_messages(home.root, "alpha", "s1", **_kw(tmp_path, tight, limit=6))
+    count = first["value"]["count"]
+    # Both mechanisms fire together: the probe row exists (9 > 6) and the budget forces a trim.
+    assert 1 <= count < 6, count
+    assert first["value"]["has_more"] is True
+    assert first["value"]["truncated"] is True
+    delivered = [row["id"] for row in first["value"]["messages"]]
+    assert delivered == ids[:count]
+    assert _anchor_of(first["value"]["next_cursor"]) == delivered[-1]
+
+    seen = list(delivered)
+    cursor = first["value"]["next_cursor"]
+    for _ in range(20):
+        env = session_messages(
+            home.root, "alpha", "s1", **_kw(tmp_path, tight, limit=6, cursor=cursor)
+        )
+        assert env["state"] == "ok"
+        seen.extend(row["id"] for row in env["value"]["messages"])
+        if not env["value"]["has_more"]:
+            break
+        cursor = env["value"]["next_cursor"]
+    assert seen == ids, "a probe/trim anchor on the withheld row would skip one"
+
+
+# --- the fingerprint must bind every filter dimension (review m3a-m2) ---------------
+
+
+def test_fingerprint_binds_every_list_filter(tmp_path: Path, home: Home, cfg: SessionsCfg) -> None:
+    home.add_session(home.con, "s1", started=BASE, last=BASE)
+    home.add_session(home.con, "s2", started=BASE + 1, last=BASE + 1)
+    cursor = sessions_list(
+        home.root, "alpha", **_kw(tmp_path, cfg, limit=1, since="24h", order="desc")
+    )["value"]["next_cursor"]
+    for flipped in (
+        {"order": "asc", "since": "24h"},
+        {"order": "desc", "since": "25h"},
+        {"order": "desc", "since": "24h", "until": "1h"},
+        {"order": "desc", "since": "24h", "include_archived": True},
+    ):
+        env = sessions_list(
+            home.root, "alpha", **_kw(tmp_path, cfg, limit=1, cursor=cursor, **flipped)
+        )
+        assert env["code"] == "E_CURSOR_INVALID", flipped
+
+
+def test_fingerprint_binds_every_message_filter(
+    tmp_path: Path, home: Home, cfg: SessionsCfg
+) -> None:
+    home.add_session(home.con, "s1")
+    home.add_message(home.con, "s1", "user", "one", ts=BASE)
+    home.add_message(home.con, "s1", "user", "two", ts=BASE + 1)
+    home.add_message(home.con, "s1", "assistant", "three", ts=BASE + 2)
+    cursor = session_messages(
+        home.root, "alpha", "s1", **_kw(tmp_path, cfg, limit=1, since="24h", role="user")
+    )["value"]["next_cursor"]
+    for flipped in (
+        {"since": "24h", "role": "assistant"},
+        {"since": "25h", "role": "user"},
+        {"since": "24h", "role": "user", "until": "1h"},
+        {"since": "24h", "role": "user", "include_inactive": True},
+        {"since": "24h", "role": "user", "tools": "results"},
+    ):
+        env = session_messages(
+            home.root, "alpha", "s1", **_kw(tmp_path, cfg, limit=1, cursor=cursor, **flipped)
+        )
+        assert env["code"] == "E_CURSOR_INVALID", flipped
+
+
+def test_fingerprint_binds_every_search_filter(
+    tmp_path: Path, home: Home, cfg: SessionsCfg
+) -> None:
+    home.add_session(home.con, "s1")
+    home.add_message(home.con, "s1", "user", "needle one", ts=BASE)
+    home.add_message(home.con, "s1", "user", "needle two", ts=BASE + 1)
+    home.add_message(home.con, "s1", "assistant", "needle assistant", ts=BASE + 2)
+    cursor = session_search(
+        home.root, "alpha", "needle", **_kw(tmp_path, cfg, limit=1, since="24h", role="user")
+    )["value"]["next_cursor"]
+    for flipped in (
+        {"query": "needle two", "since": "24h", "role": "user"},
+        {"query": "needle", "since": "25h", "role": "user"},
+        {"query": "needle", "since": "24h", "role": "assistant"},
+        {"query": "needle", "since": "24h", "role": "user", "until": "1h"},
+    ):
+        env = session_search(
+            home.root,
+            "alpha",
+            flipped.pop("query"),
+            **_kw(tmp_path, cfg, limit=1, cursor=cursor, **flipped),
+        )
+        assert env["code"] == "E_CURSOR_INVALID", flipped
+
+
+# --- has_absorbed must not count empty containers (review m3a-m6) -------------------
+
+
+@pytest.mark.parametrize(
+    ("stored", "expected"),
+    [
+        (None, False),
+        ("", False),
+        ("[]", False),
+        ("{}", False),
+        ("null", False),
+        ("  [ ]  ", False),
+        ('["m-1"]', True),
+        ('{"m-1": 1}', True),
+        ("m-1", True),
+    ],
+)
+def test_has_absorbed_parses_the_stored_json(stored: Any, expected: bool) -> None:
+    assert sessions._has_absorbed(stored) is expected
+
+
+def test_has_absorbed_is_false_for_an_empty_stored_array(
+    tmp_path: Path, home: Home, cfg: SessionsCfg
+) -> None:
+    home.add_session(home.con, "s1")
+    home.add_message(home.con, "s1", "user", "plain", ts=BASE, absorbed="[]")
+    home.add_message(home.con, "s1", "user", "folded", ts=BASE + 1, absorbed='["x"]')
+    env = session_messages(home.root, "alpha", "s1", **_kw(tmp_path, cfg))
+    flags = {row["content"]: row["has_absorbed"] for row in env["value"]["messages"]}
+    assert flags == {"plain": False, "folded": True}

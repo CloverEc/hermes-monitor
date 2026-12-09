@@ -40,6 +40,7 @@ import base64
 import binascii
 import hashlib
 import json
+import math
 import os
 import re
 import sqlite3
@@ -131,7 +132,7 @@ _MESSAGE_SELECT: Final = "SELECT " + ", ".join(MESSAGE_COLUMNS) + " FROM message
 _FTS_OPERATORS: Final = frozenset({"AND", "OR", "NOT", "NEAR"})
 _TOKEN_SPLIT_RE: Final = re.compile(r"[^\s\"'()*:^\-]+")
 
-_CURSOR_KEYS: Final = frozenset({"v", "k", "p", "s", "a", "d", "f", "q"})
+_CURSOR_KEYS: Final = frozenset({"v", "k", "p", "s", "a", "d", "f", "q", "w"})
 _DURATION_RE: Final = re.compile(r"\A(\d{1,9})([hdwm])\Z")
 _UNIT_SECONDS: Final = {"h": 3600, "d": 86400, "w": 604800, "m": 2592000}
 _WS_RE: Final = re.compile(r"\s+")
@@ -244,18 +245,15 @@ def sessions_list(
         return _forbidden(signal, read_at)
     try:
         direction, eff_limit, clamped = _page_params(conf, limit, order)
-        t_from = _parse_bound(since, now=now, param="since")
-        t_to = _parse_bound(until, now=now, param="until")
-        _check_window(t_from, t_to)
         filters = {
             "kind": "sessions",
             "order": direction,
             "include_archived": bool(include_archived),
-            "since": t_from,
-            "until": t_to,
+            "since": _raw_bound(since, param="since"),
+            "until": _raw_bound(until, param="until"),
         }
         fingerprint = _fingerprint(filters)
-        anchor = (
+        anchor, window = (
             _decode_cursor(
                 cursor,
                 kind="sessions",
@@ -266,8 +264,14 @@ def sessions_list(
                 query=None,
             )
             if cursor is not None
-            else None
+            else (None, None)
         )
+        if window is None:
+            t_from = _parse_bound(since, now=now, param="since")
+            t_to = _parse_bound(until, now=now, param="until")
+            _check_window(t_from, t_to)
+        else:
+            t_from, t_to = window
     except _BadRequest as exc:
         return _request_error(signal, exc, read_at=read_at)
 
@@ -328,6 +332,7 @@ def sessions_list(
             order=direction,
             fingerprint=fingerprint,
             query=None,
+            window=(t_from, t_to),
         ),
     )
 
@@ -365,21 +370,18 @@ def session_messages(
         selectors = _tool_selectors(tools, include_tool_results)
         cap = _char_cap(conf, max_chars)
         norm_role = _optional_role(role)
-        t_from = _parse_bound(since, now=now, param="since")
-        t_to = _parse_bound(until, now=now, param="until")
-        _check_window(t_from, t_to)
         filters = {
             "kind": "messages",
             "order": direction,
             "session": session,
             "role": norm_role,
-            "since": t_from,
-            "until": t_to,
+            "since": _raw_bound(since, param="since"),
+            "until": _raw_bound(until, param="until"),
             "tools": sorted(selectors),
             "include_inactive": bool(include_inactive),
         }
         fingerprint = _fingerprint(filters)
-        anchor = (
+        anchor, window = (
             _decode_cursor(
                 cursor,
                 kind="messages",
@@ -390,8 +392,14 @@ def session_messages(
                 query=None,
             )
             if cursor is not None
-            else None
+            else (None, None)
         )
+        if window is None:
+            t_from = _parse_bound(since, now=now, param="since")
+            t_to = _parse_bound(until, now=now, param="until")
+            _check_window(t_from, t_to)
+        else:
+            t_from, t_to = window
     except _BadRequest as exc:
         return _request_error(signal, exc, read_at=read_at)
 
@@ -469,6 +477,7 @@ def session_messages(
             order=direction,
             fingerprint=fingerprint,
             query=None,
+            window=(t_from, t_to),
         ),
     )
 
@@ -510,9 +519,6 @@ def session_search(
         selectors = _tool_selectors(tools, include_tool_results)
         cap = _char_cap(conf, max_chars)
         norm_role = _optional_role(role)
-        t_from = _parse_bound(since, now=now, param="since")
-        t_to = _parse_bound(until, now=now, param="until")
-        _check_window(t_from, t_to)
         scope = session if isinstance(session, str) and session else None
         filters = {
             "kind": "search",
@@ -520,13 +526,13 @@ def session_search(
             "session": scope,
             "query": text,
             "role": norm_role,
-            "since": t_from,
-            "until": t_to,
+            "since": _raw_bound(since, param="since"),
+            "until": _raw_bound(until, param="until"),
             "tools": sorted(selectors),
             "include_inactive": bool(include_inactive),
         }
         fingerprint = _fingerprint(filters)
-        anchor = (
+        anchor, window = (
             _decode_cursor(
                 cursor,
                 kind="search",
@@ -537,8 +543,14 @@ def session_search(
                 query=text,
             )
             if cursor is not None
-            else None
+            else (None, None)
         )
+        if window is None:
+            t_from = _parse_bound(since, now=now, param="since")
+            t_to = _parse_bound(until, now=now, param="until")
+            _check_window(t_from, t_to)
+        else:
+            t_from, t_to = window
     except _BadRequest as exc:
         return _request_error(signal, exc, read_at=read_at)
 
@@ -624,6 +636,7 @@ def session_search(
             order=direction,
             fingerprint=fingerprint,
             query=text,
+            window=(t_from, t_to),
         ),
     )
 
@@ -1278,8 +1291,36 @@ def _message_row(
         #: ``_compressed_summary`` is a 0/1 *flag* ("this row was folded into a
         #: compaction summary"), not the summary text itself.
         "synthetic": _flag(data.get("_compressed_summary")),
-        "has_absorbed": bool(absorbed),
+        "has_absorbed": _has_absorbed(absorbed),
     }
+
+
+def _has_absorbed(value: Any) -> bool:
+    """True only when the absorbed-uid column carries actual entries.
+
+    The column is a JSON array/object in newer rows but the string ``"[]"``/``"{}"`` (and
+    sometimes ``""`` or ``"null"``) still means "nothing was folded in" — ``bool(text)``
+    would report True for all of those, so parse before deciding.
+    """
+    if value is None or isinstance(value, bool):
+        return False
+    if isinstance(value, (list, dict, tuple, set)):
+        return len(value) > 0
+    if isinstance(value, (bytes, bytearray)):
+        try:
+            value = value.decode("utf-8")
+        except UnicodeDecodeError:
+            return True
+    if isinstance(value, str):
+        text = value.strip()
+        if text in {"", "[]", "{}", "null", "NULL", "None"}:
+            return False
+        try:
+            parsed = json.loads(text)
+        except ValueError:
+            return True
+        return bool(parsed) if isinstance(parsed, (list, dict, str, int, float)) else True
+    return bool(value)
 
 
 def _visible_content(
@@ -1426,6 +1467,47 @@ def _check_window(t_from: float | None, t_to: float | None) -> None:
         raise _BadRequest("since must not be later than until")
 
 
+def _raw_bound(value: Any, *, param: str) -> str | float | None:
+    """The *literal* bound as it appeared in the request, for the cursor fingerprint.
+
+    Durations such as ``24h`` must hash as the text ``"24h"``, not as the epoch they happen
+    to resolve to: otherwise the same request has a different fingerprint a second later and
+    page 2 fails with ``E_CURSOR_INVALID``. The resolved epoch travels separately in the
+    cursor payload (``w``), so every page of one request shares page 1's window.
+    """
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise _BadRequest(f"{param} must be an ISO-8601 timestamp")
+    if isinstance(value, (int, float)):
+        return float(value)
+    if not isinstance(value, str) or not value.strip():
+        raise _BadRequest(f"{param} must be an ISO-8601 timestamp")
+    return value.strip().lower()
+
+
+def _parse_window(raw: Any) -> tuple[float | None, float | None]:
+    """Validate the ``w`` payload of a cursor: ``[since, until]``, each null or a number."""
+    if not isinstance(raw, list) or len(raw) != 2:
+        raise _BadRequest("cursor window has the wrong shape", code="E_CURSOR_INVALID")
+    resolved: list[float | None] = []
+    for item in raw:
+        if item is None:
+            resolved.append(None)
+        elif isinstance(item, bool) or not isinstance(item, (int, float)):
+            raise _BadRequest("cursor window is not numeric", code="E_CURSOR_INVALID")
+        elif not math.isfinite(float(item)):
+            raise _BadRequest("cursor window is not finite", code="E_CURSOR_INVALID")
+        else:
+            resolved.append(float(item))
+    t_from, t_to = resolved
+    try:
+        _check_window(t_from, t_to)
+    except _BadRequest:
+        raise _BadRequest("cursor window is inverted", code="E_CURSOR_INVALID") from None
+    return t_from, t_to
+
+
 def _parse_bound(value: Any, *, now: float, param: str) -> float | None:
     if value is None:
         return None
@@ -1514,6 +1596,7 @@ def _encode_cursor(
     order: str,
     fingerprint: str,
     query: str | None,
+    window: tuple[float | None, float | None],
 ) -> str:
     payload = {
         "v": CURSOR_VERSION,
@@ -1524,6 +1607,9 @@ def _encode_cursor(
         "d": order,
         "f": fingerprint,
         "q": query,
+        # Resolved since/until from page 1; subsequent pages reuse this window so a relative
+        # bound such as "24h" cannot slide under a running pagination.
+        "w": list(window),
     }
     raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
     return _b64e(raw.encode("ascii"))
@@ -1538,7 +1624,7 @@ def _decode_cursor(
     order: str,
     fingerprint: str,
     query: str | None,
-) -> Any:
+) -> tuple[Any, tuple[float | None, float | None]]:
     if not isinstance(cursor, str) or not cursor.strip():
         raise _BadRequest("cursor is not a string", code="E_CURSOR_INVALID")
     if len(cursor) > 4096:
@@ -1573,7 +1659,7 @@ def _decode_cursor(
         _session_anchor(anchor)
     elif isinstance(anchor, bool) or not isinstance(anchor, int):
         raise _BadRequest("cursor anchor is not a message id", code="E_CURSOR_INVALID")
-    return anchor
+    return anchor, _parse_window(payload["w"])
 
 
 # --- envelopes ----------------------------------------------------------------------

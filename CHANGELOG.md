@@ -36,11 +36,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `session_relations` over one allow-listed profile's `state.db`, using the §3.4 read-only
     tier (never a write, no full-table scan: keyset pagination on
     `(COALESCE(last_activity_at, started_at), id)` / `id`).
-  - Opaque base64url cursors `{v,k,p,s,a,d,f,q}` with a `+1` probe row; `has_more` and
+  - Opaque base64url cursors `{v,k,p,s,a,d,f,q,w}` with a `+1` probe row; `has_more` and
     `next_cursor` are anchored at the last delivered row, so concurrent appends cannot
     duplicate or drop entries. Kind, profile, session, direction, filter and query
     mismatches — and cursors whose anchor row vanished — return `E_CURSOR_INVALID` instead of
-    repositioning.
+    repositioning. A relative `--since`/`--until` (`24h`, `7d`, …) is resolved once and its
+    window is carried in `w`, so page 2 uses page 1's bounds instead of re-resolving against
+    a later wall clock; the fingerprint hashes the requested *spec*, not the resolved epoch.
   - `sessions.allow_profiles` is enforced before any database is opened; a denied or unknown
     profile returns the same `E_FORBIDDEN` envelope with an empty `source` and no existence
     leak. `limit` clamps to `max_limit` (30/100 by default) with `truncated`/`has_more`, a
