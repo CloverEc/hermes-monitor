@@ -106,6 +106,12 @@ resources:                    # §5.6 collection budgets (not detector threshold
 effective scope. The maint deployment lists `hermes-maint` here so its own board is the only
 one read.
 
+The excerpt above is the part most people touch. **Every** key — `poll`, `thresholds`,
+`journal`, `http`, `redaction`, `sessions` — with its type, default and the rule it feeds
+is documented in [docs/config.md](docs/config.md); the machine-readable form is
+`schema/fleetwatch-config.schema.json`. Validation is strict: an unknown key or a wrong
+type is a configuration error (exit 4), never a silent default.
+
 ## CLI
 
 ```bash

@@ -43,10 +43,14 @@ def _load(name: str) -> dict:
     return json.loads((SCHEMA_DIR / f"{name}.json").read_text(encoding="utf-8"))
 
 
+#: Not a tool descriptor: the config reference schema (docs/config.md, m2d-06).
+CONFIG_SCHEMA = "fleetwatch-config.schema"
+
+
 def test_exactly_the_tool_list_exists() -> None:
-    assert {path.stem for path in SCHEMA_DIR.glob("*.json")} == set(TOOLS) | set(
-        SESSION_TOOLS
-    ) | set(MCP_DOC_TOOLS)
+    assert {path.stem for path in SCHEMA_DIR.glob("*.json")} == (
+        set(TOOLS) | set(SESSION_TOOLS) | set(MCP_DOC_TOOLS) | {CONFIG_SCHEMA}
+    )
 
 
 def test_envelope_schema_exists() -> None:

@@ -1,0 +1,198 @@
+# Configuration reference
+
+`hermes-fleetwatch` reads one JSON object (YAML is accepted by the MCP server, which
+converts it to the same mapping). Validation is **strict**: an unknown key, a wrong
+type, or an out-of-range value raises `ConfigError` naming the offending field path
+(`$.sessions.max_limit`), and the run exits `4`. A typo can never silently fall back
+to a default.
+
+`homes` is required and non-empty — the tool refuses to assume an implicit
+`~/.hermes`, because guessing a home is guessing someone's data. Every other section
+is optional; the defaults below are what you get when the section is absent.
+
+Normative sources: DESIGN §6.4 for the section layout, §5.9 for the session read
+model, §6.2 for the HTTP transport. Machine-readable form:
+`src/hermes_fleetwatch/schema/fleetwatch-config.schema.json`.
+
+## Full default document
+
+Copy-paste this and edit what you need; every value shown is the built-in default.
+
+```json
+{
+  "homes": ["~/.hermes"],
+  "nodes": [],
+  "boards": { "include": [], "exclude": [] },
+  "poll": {
+    "interval_s": 60,
+    "stale_factor": 2.0,
+    "ssh_timeout_s": 8.0,
+    "copy_small_max_bytes": 33554432
+  },
+  "thresholds": {
+    "heartbeat_stall_s": 300,
+    "heartbeat_stale_s": 3600,
+    "claim_stale_s": 14400,
+    "goal_stall_s": 900,
+    "loop_ticker_s": 200,
+    "cron_heartbeat_s": 200,
+    "cron_script_timeout_s": 3600,
+    "barrier_wait_s": 1800,
+    "barrier_grace_s": 120,
+    "resume_grace_polls": 2,
+    "failure_limit": 2,
+    "blocked_stale_s": 86400,
+    "aggressive": false,
+    "orphan_retention_override_days": null,
+    "reclaim_storm_per_10min": 5,
+    "worker_pid_trust": true
+  },
+  "resources": {
+    "disk_free_min_bytes": 5368709120,
+    "min_free_percent": 5.0,
+    "du_cache_ttl_s": 300,
+    "du_max_entries": 200000
+  },
+  "journal": { "path": "", "daily_retention_days": 14, "node_timeout_s": 10 },
+  "http": {
+    "enabled": false,
+    "host": "127.0.0.1",
+    "port": 8765,
+    "auth_env": "HERMES_FLEETWATCH_TOKEN"
+  },
+  "redaction": { "extra_patterns": [], "extra_patterns_file": null },
+  "sessions": {
+    "allow_profiles": [],
+    "default_limit": 30,
+    "max_limit": 100,
+    "max_message_chars": 4000,
+    "response_budget_bytes": 65536
+  }
+}
+```
+
+## `homes` (required)
+
+| key | type | required | meaning |
+| --- | --- | --- | --- |
+| `homes` | array of paths | yes | One entry per `HERMES_HOME` to read. `~` is expanded. Must contain at least one path. |
+
+Paths are read, never written. A missing or unreadable home yields an
+`insufficient_evidence` envelope, not a crash.
+
+## `nodes`
+
+| key | type | default | meaning |
+| --- | --- | --- | --- |
+| `nodes[].name` | string | — (required) | Node label used in every envelope. |
+| `nodes[].ssh_user` | string \| null | `null` | SSH user for a remote node. |
+| `nodes[].ssh_key` | string \| null | `null` | SSH private key path for a remote node. |
+| `nodes[].enabled` | boolean | `true` | Set `false` to keep a node defined but unpolled. |
+
+## `boards`
+
+Board visibility is an allowlist: a board that is not named is never read, counted or
+echoed.
+
+| key | type | default | meaning |
+| --- | --- | --- | --- |
+| `boards.include` | array of fnmatch patterns | `[]` | Board slugs to surface. Empty means **no boards**. |
+| `boards.exclude` | array of fnmatch patterns | `[]` | Patterns to subtract; wins over an include match. |
+
+`--board SLUG` adds a pattern for a single run.
+
+## `poll`
+
+| key | type | default | meaning |
+| --- | --- | --- | --- |
+| `poll.interval_s` | integer | `60` | Loop cadence for a long-running monitor. |
+| `poll.stale_factor` | number | `2.0` | A metric older than `interval_s × stale_factor` is stale. |
+| `poll.ssh_timeout_s` | number | `8.0` | SSH connect/read timeout for remote nodes. |
+| `poll.copy_small_max_bytes` | integer | `33554432` | SQLite files up to this size are copied to scratch before reading (32 MiB); bigger files are read off a `mode=ro` handle. |
+
+## `thresholds`
+
+Every key is consumed by a detector; keys without a consumer were removed rather than
+left as decorative config.
+
+| key | type | default | meaning |
+| --- | --- | --- | --- |
+| `thresholds.heartbeat_stall_s` | integer | `300` | Gateway heartbeat freshness budget. |
+| `thresholds.heartbeat_stale_s` | integer | `3600` | Claim heartbeat older than this is a stale worker. |
+| `thresholds.claim_stale_s` | integer | `14400` | A dispatcher claim may be reclaimed after this long. |
+| `thresholds.goal_stall_s` | integer | `900` | Active goal/loop with no turn for longer than this is stalled. |
+| `thresholds.loop_ticker_s` | integer | `200` | `/loop` ticker bound. A loop **at least three ticks** overdue is stalled (`>= 3 × loop_ticker_s`). |
+| `thresholds.cron_heartbeat_s` | integer | `200` | Cron ticker silence bound (`ticker_silent`). |
+| `thresholds.cron_script_timeout_s` | integer | `3600` | Longest legitimate cron script run; bounds the missed-run reclaim window. |
+| `thresholds.barrier_wait_s` | integer | `1800` | Longest legitimate wait barrier. |
+| `thresholds.barrier_grace_s` | integer | `120` | Grace past `waiting_until` before `wait_barrier_expired`. |
+| `thresholds.resume_grace_polls` | integer | `2` | Polls of grace before `goal_resume_failed`. |
+| `thresholds.failure_limit` | integer | `2` | Consecutive failed/crashed runs before `spawn_failed`. |
+| `thresholds.blocked_stale_s` | integer | `86400` | A task blocked this long (without an explicit human/peer await) is stuck. |
+| `thresholds.aggressive` | boolean | `false` | Opt into aggressive cleanup judgments. |
+| `thresholds.orphan_retention_override_days` | integer \| null | `null` | Overrides the board's `done_sub_retention_days` for `worktree_orphan`. |
+| `thresholds.reclaim_storm_per_10min` | integer | `5` | Reclaims per 10 minutes before `reclaim_storm`. |
+| `thresholds.worker_pid_trust` | boolean | `true` | Trust a live worker pid over heartbeat age. |
+
+## `resources`
+
+| key | type | default | meaning |
+| --- | --- | --- | --- |
+| `resources.disk_free_min_bytes` | integer | `5368709120` | Warn below this many bytes free (5 GiB). |
+| `resources.min_free_percent` | number | `5.0` | Warn below this fraction of the volume. |
+| `resources.du_cache_ttl_s` | integer | `300` | Reuse an in-memory subtree size for this long. |
+| `resources.du_max_entries` | integer | `200000` | Hard cap on filesystem entries visited per `du` walk. |
+
+## `journal`
+
+| key | type | default | meaning |
+| --- | --- | --- | --- |
+| `journal.path` | string | `""` | Journal location. Empty means "journal disabled". Only fleetwatch's own state is ever written here — never a `HERMES_HOME`. |
+| `journal.daily_retention_days` | integer | `14` | Daily-file retention. |
+| `journal.node_timeout_s` | integer | `10` | Per-node journal read timeout. |
+
+## `http` (MCP StreamableHTTP listener, DESIGN §6.2/§6.4)
+
+| key | type | default | meaning |
+| --- | --- | --- | --- |
+| `http.enabled` | boolean | `false` | A listening socket is opt-in; stdio is always available. |
+| `http.host` | string | `"127.0.0.1"` | Bind address. Non-loopback requires a token **and** `--i-know-this-is-public`. |
+| `http.port` | integer | `8765` | 1–65535. |
+| `http.auth_env` | string | `"HERMES_FLEETWATCH_TOKEN"` | Environment variable holding the bearer token. |
+
+The token is never written to config, logs or a file, and `auth.json` is never read.
+
+## `redaction`
+
+Output redaction is always on; these keys only add patterns.
+
+| key | type | default | meaning |
+| --- | --- | --- | --- |
+| `redaction.extra_patterns` | array of strings | `[]` | Extra regular expressions to mask, applied in addition to the built-in set (`sk-proj-…`, `ghp_…`, `password=…`, `Authorization: Bearer …`, …). |
+| `redaction.extra_patterns_file` | string \| null | `null` | File with one pattern per line. |
+
+## `sessions` (session history, DESIGN §5.9)
+
+| key | type | default | meaning |
+| --- | --- | --- | --- |
+| `sessions.allow_profiles` | array of names | `[]` | **Allowlist.** A profile not named here is never resolved to a path and never opened. Empty means no profile is readable. |
+| `sessions.default_limit` | integer | `30` | Page size when the caller omits `limit`. Must be ≥ 1 and ≤ `max_limit`. |
+| `sessions.max_limit` | integer | `100` | Hard ceiling on page size (1–100; a config cannot raise it above the §5.9 ceiling). A larger `limit` is clamped and the effective value echoed. |
+| `sessions.max_message_chars` | integer | `4000` | Per-message body cap; longer bodies are cut and flagged. |
+| `sessions.response_budget_bytes` | integer | `65536` | Per-response payload budget (1024–262144). Items are trimmed until the page fits; the trailing keys and envelope are added on top of the budget (documented deviation, m3a-m4). |
+
+Profile names must match the directory grammar: start alphanumeric, then letters,
+digits, `.`, `_` or `-`, at most 64 characters. A name that cannot be a single
+directory component can never be allow-listed, which keeps the allowlist from becoming
+a path-traversal hole.
+
+```json
+{
+  "homes": ["/Users/me/.hermes"],
+  "sessions": { "allow_profiles": ["maint-lead", "ops"] }
+}
+```
+
+With that config `fleet_sessions` can read `maint-lead` and `ops` and nothing else; any
+other profile returns `E_FORBIDDEN` with the same envelope shape as an unknown profile,
+so the response cannot be used to probe which profiles exist.
