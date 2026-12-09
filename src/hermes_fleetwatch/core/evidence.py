@@ -144,22 +144,39 @@ def _key(part: str) -> str:
     return f'["{escaped}"]'
 
 
+#: A legal path root: a bare key, optionally followed by further bare keys.
+_ROOT: Final = re.compile(r"[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*")
+
+
 def join(prefix: str, *parts: str | int) -> str:
     """Join a resolved ``prefix`` with further keys or list subscripts.
 
     Keys that are not bare identifiers (``.jobs.lock``) are quoted:
     ``join("cron.value.cron[0].locks", ".jobs.lock")`` =>
     ``cron.value.cron[0].locks[".jobs.lock"]``.
+
+    The result is always a token :func:`resolve` can parse.  In particular a subscripts
+    or a quoted key cannot open the path: ``join("", 3)`` and ``join("", ".jobs.lock")``
+    used to emit ``[3]`` / ``.jobs.lock``, i.e. a token ``resolve`` rejects as "empty or
+    dangling path" long after the rule that produced it (m2d-04).  Passing a non-empty
+    ``prefix`` keeps the old lenient behaviour, because the caller has already rooted
+    the path.
     """
 
     path = prefix
     for part in parts:
-        if isinstance(part, int):
-            path = f"{path}[{part}]"
-        elif path:
-            path = f"{path}{_key(part)}"
-        elif _BARE_KEY.fullmatch(part):
+        if not path:
+            if isinstance(part, int):
+                raise EvidencePathError(
+                    "[…]", "evidence path must start with a key, not a subscript"
+                )
+            if not _ROOT.fullmatch(part):
+                raise EvidencePathError(part, "evidence path must start with a dotted key chain")
             path = part
+        elif isinstance(part, int):
+            path = f"{path}[{part}]"
         else:
-            path = _key(part)[1:]
+            path = f"{path}{_key(part)}"
+    # Final syntax check: never hand a rule a token the resolver cannot parse.
+    _segments(path)
     return path
