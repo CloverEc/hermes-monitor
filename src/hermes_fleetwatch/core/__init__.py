@@ -71,6 +71,14 @@ ERROR_STATES: Final[dict[str, tuple[str, ...]]] = {
     "E_STALE_BUDGET": ("stale",),
     "E_JOURNAL_FULL": ("ok",),
     "E_PARTIAL_NODE": ENVELOPE_STATES,
+    # M3a session surface (§5.9 rules 1-2): client-side refusals, added to the §3.3
+    # vocabulary because §5.9 names them normatively. ``E_FORBIDDEN`` is an
+    # authorization denial (profile not in ``sessions.allow_profiles``) and
+    # ``E_CURSOR_INVALID`` is an untrustworthy pagination anchor (undecodable,
+    # wrong kind/scope/filter fingerprint, or its anchor row is gone). Neither has a
+    # "clean read" reading, so they are coded states, not ``empty``.
+    "E_FORBIDDEN": ("unreachable",),
+    "E_CURSOR_INVALID": ("unknown",),
 }
 
 #: Closed vocabulary of codes, derived from the matrix so the two can never drift.
