@@ -23,6 +23,28 @@ your build has it). Without it, `uv run --extra mcp hermes-fleetwatch-mcp …` o
 the checkout and fails with `error: Failed to spawn: hermes-fleetwatch-mcp` anywhere else — the
 mistake this guide used to make.
 
+## 0. Plan matrix — which surface can actually run a custom MCP server
+
+**VERIFIED** — ChatGPT *web* custom MCP servers are a paid-plan feature: "Custom MCP server
+connections and full MCP support are available for ChatGPT Business and Enterprise/Edu customers
+on ChatGPT web"
+([help article 12584461](https://help.openai.com/en/articles/12584461-connecting-custom-mcp-servers-in-chatgpt)).
+A **Plus** account cannot add a custom MCP server at `chatgpt.com/plugins`. So a Plus user who is
+already running MCPs is running them on a *different* surface. The matrix, and where this server
+fits each one:
+
+| surface | plan gate | how FleetWatch attaches |
+| --- | --- | --- |
+| **Codex CLI** (local stdio) | none — Codex spawns local processes | `codex mcp add hermes-fleetwatch -- uv run --directory <repo> --extra mcp hermes-fleetwatch-mcp --stdio --config <cfg>`; §4.2 |
+| **ChatGPT directory connectors** | varies per connector | only if FleetWatch is a published directory app — it is not, so this is **not** a path to *this* server |
+| **Responses API `mcp` tool + Secure MCP Tunnel** | works on a personal Platform org | associate the tunnel with the **personal Platform organization** and call it with `tunnel_id`; §3 |
+| **ChatGPT web custom MCP server** | Business / Enterprise / Edu only | §3–§4 in full |
+
+**VERIFIED on this machine (2026-12-09):** `codex --version` → `codex-cli 0.163.0`, and
+`codex mcp list` shows two enabled stdio servers (`github`, `j-quants-doc-mcp`). Codex is a
+working stdio MCP host on a personal (Plus) account with no workspace gate — that is the shortest
+path for a Plus user; §4.2 has the exact registration command.
+
 ## 1. What the connector gets
 
 Seven read-only tools, each answering with one DESIGN §3.2 envelope:
@@ -70,61 +92,75 @@ the tunnel gives you.
 
 Secure MCP Tunnel is **OpenAI's own product**, not Cloudflare. **VERIFIED**
 ([Secure MCP Tunnel guide](https://developers.openai.com/api/docs/guides/secure-mcp-tunnels)):
-`tunnel-client` runs inside your network, long-polls OpenAI over outbound HTTPS, forwards each
-JSON-RPC request to your MCP server locally, and posts the response back. No inbound port, no
-public hostname — a Cloudflare Tunnel is an alternative way to get a public HTTPS endpoint, not
-this mechanism. (The M3c brief assumed `cloudflared ... --credentials-file`; the official
-mechanism is `tunnel-client` driven by a `tunnel_id` from Platform tunnel settings. Treat the
-Cloudflare route as a *different* topology that still needs the OAuth problem from §2 solved.)
+
+- `tunnel-client` is a **separate binary**. It is **not** bundled with the ChatGPT web app or the
+  desktop client; install it from [Platform tunnel settings](https://platform.openai.com/settings/organization/tunnels)
+  or the latest [openai/tunnel-client release](https://github.com/openai/tunnel-client/releases/latest),
+  and keep the runbook pointed at that release URL rather than hard-coding a version.
+- It runs inside your network, long-polls OpenAI over outbound HTTPS, and **forwards each JSON-RPC
+  request to a local MCP endpoint** — either a local HTTP URL (`--mcp-server-url`) or a stdio
+  command it spawns (`--mcp-command`). No inbound port, no public hostname.
+- A Cloudflare Tunnel is a *different* topology (a public HTTPS endpoint) and still needs §2's
+  OAuth problem solved; it is not this mechanism. (The M3c brief assumed
+  `cloudflared ... --credentials-file`; the official mechanism is `tunnel-client` driven by a
+  `tunnel_id` from Platform tunnel settings.)
+
+**UNVERIFIED — tunnel-client flags.** The binary is not installed on the author's machine
+(checked 2026-12-09), so this guide only names flags the official guide shows
+(`init --sample/--profile/--tunnel-id/--mcp-command/--mcp-server-url`, `doctor --profile`,
+`run --profile`). The guide documents **no** flag for attaching an `Authorization` header to the
+local endpoint; whether your build can inject the bearer token is unverified — check
+`tunnel-client run --help` and `tunnel-client init --help` before relying on §3.2 variant A. Where
+a name is uncertain, `tunnel-client help quickstart` prints what that build ships.
 
 Prerequisites (**VERIFIED**):
 
 - a `tunnel_id` from [Platform tunnel settings](https://platform.openai.com/settings/organization/tunnels);
 - a runtime API key for `tunnel-client` (its own key — not the fleetwatch token);
 - Tunnels **Read + Manage** to create the tunnel, Tunnels **Read + Use** to run it;
-- the tunnel associated with the **ChatGPT workspace** as well as the Platform organization,
-  otherwise it never appears in the ChatGPT picker;
-- a ChatGPT **Business, Enterprise or Edu** workspace: **VERIFIED** — custom MCP server
-  connections are not available on personal accounts
-  ([help article](https://help.openai.com/en/articles/12584461-connecting-custom-mcp-servers-in-chatgpt)).
+- the tunnel associated with the target OpenAI context — the **ChatGPT workspace** for the
+  ChatGPT-web connector, or the **personal Platform organization** for the Responses API on a
+  personal account (the guide: "For personal accounts, use the personal Platform organization that
+  belongs to that account"). A tunnel wired only to a personal org does not appear in an
+  Enterprise/Edu workspace picker, and vice versa;
+- for the ChatGPT-web connector specifically, a ChatGPT **Business, Enterprise or Edu** workspace:
+  **VERIFIED** — custom MCP server connections are not available on personal accounts (§0).
 
-### 3.1 Start the server on loopback, without the token
+### 3.1 Start the HTTP listener on loopback, behind its bearer token
 
-`tunnel-client` reaches the server from the same host, so nothing else can connect. Loopback
-without a bearer token requires the explicit `--insecure` acknowledgement (that is what the flag
-is for) **and an unset `HERMES_FLEETWATCH_TOKEN`**: if that variable is exported, the token is
-enforced even with `--insecure`, and the tunnel would get `401` because ChatGPT has no header to
-send. Start the tunnel-bound listener from a shell where the variable is not set:
+`tunnel-client` forwards to a **local** endpoint, so bind loopback and keep the bearer token on —
+the server's normal, authenticated shape:
 
 ```bash
-unset HERMES_FLEETWATCH_TOKEN   # a token present in the environment is enforced regardless
+export HERMES_FLEETWATCH_TOKEN="$(openssl rand -hex 24)"   # the name is http.auth_env's default
 uv run --directory "$FLEETWATCH_REPO" --extra mcp hermes-fleetwatch-mcp \
-  --transport http --host 127.0.0.1 --port 8765 --insecure \
+  --transport http --host 127.0.0.1 --port 8765 \
   --homes "$HOME/.hermes"
-# stderr: hermes-fleetwatch-mcp: listening on http://127.0.0.1:8765/mcp (no auth, loopback only)
+# stderr: hermes-fleetwatch-mcp: listening on http://127.0.0.1:8765/mcp
 ```
 
-`--check` prints the resolved plan and exits; use it first if anything looks wrong:
+A request without the header is refused with `401`. `--check` prints the resolved listener plan
+and exits without serving:
 
 ```bash
 uv run --directory "$FLEETWATCH_REPO" --extra mcp hermes-fleetwatch-mcp --transport http --host 127.0.0.1 --port 8765 \
-  --insecure --homes "$HOME/.hermes" --check
+  --homes "$HOME/.hermes" --check
 ```
 
-If your workspace policy forbids an unauthenticated listener even on loopback, run it under a
-token and point the tunnel at the stdio transport instead (§3.2, second variant) — stdio has no
-listener at all.
+`--insecure` (an unauthenticated loopback listener) is only for a throw-away local test, and only
+with `HERMES_FLEETWATCH_TOKEN` unset: if the variable is exported the token is enforced even with
+`--insecure`, and the tunnel client has no header to satisfy it. Prefer the token.
 
 ### 3.2 Point tunnel-client at it
 
 Install `tunnel-client` from Platform tunnel settings or the latest release of
 [openai/tunnel-client](https://github.com/openai/tunnel-client/releases/latest), then
-(**VERIFIED** commands, with this server substituted):
+(**VERIFIED** command shapes, with this server substituted):
 
 ```bash
 export CONTROL_PLANE_API_KEY="sk-..."   # tunnel-client's key; fleetwatch never reads it
 
-# variant A — talk to the HTTP listener from §3.1
+# variant A — HTTP listener from §3.1, forwarded to the loopback URL
 tunnel-client init \
   --sample sample_mcp_stdio_local \
   --profile fleetwatch \
@@ -134,8 +170,14 @@ tunnel-client doctor --profile fleetwatch --explain
 tunnel-client run --profile fleetwatch
 ```
 
+Variant A only works if `tunnel-client` attaches `Authorization: Bearer
+$HERMES_FLEETWATCH_TOKEN` to the forwarded request; the official guide shows no flag for that, so
+treat it as **UNVERIFIED**. If your build cannot, variant B avoids the question entirely — or put
+a small header-injecting proxy in front of the loopback listener.
+
 ```bash
-# variant B — let tunnel-client spawn the server over stdio (no listener, no token at all)
+# variant B — let tunnel-client spawn the server over stdio (no listener, no token, no header)
+unset HERMES_FLEETWATCH_TOKEN
 tunnel-client init \
   --sample sample_mcp_stdio_local \
   --profile fleetwatch \
@@ -146,11 +188,17 @@ tunnel-client doctor --profile fleetwatch --explain
 tunnel-client run --profile fleetwatch
 ```
 
-Keep `tunnel-client run` alive: **VERIFIED** — tool discovery and every call go through it, and
-its local admin UI at `/ui` shows health, readiness and channel status before you test from
-ChatGPT. **UNVERIFIED** — whether `--sample sample_mcp_stdio_local` exists on every
-`tunnel-client` release; if it does not, `tunnel-client help quickstart` prints the profiles your
-build ships.
+Variant B is the path most likely to work unmodified: `tunnel-client` owns the process, so there
+is no listener, no bearer, and no header to inject.
+
+**VERIFIED** — one tunnel per MCP server; a dedicated tunnel is recommended so a scoped server is
+not multiplexed with others sharing a tunnel.
+
+Keep `tunnel-client run` alive: **VERIFIED** — tool discovery and every call go through it, and its
+local admin UI at `/ui` (loopback-only by default) shows health, readiness and channel status
+before you test from ChatGPT. **UNVERIFIED** — whether `--sample sample_mcp_stdio_local` exists on
+every `tunnel-client` release; if it does not, `tunnel-client help quickstart` prints the profiles
+your build ships.
 
 ### 3.3 Add the connector in ChatGPT
 
@@ -164,8 +212,10 @@ build ships.
 3. Enter a name (`fleetwatch`) and a description.
 4. Under **Connection**, select **Tunnel**, then the tunnel you associated with this workspace
    (or paste its `tunnel_id`).
-5. **Configure authentication** → **No authentication** — truthful here, because the tunnel is
-   the whole transport and the listener is loopback-only (§2).
+5. **Configure authentication** → **No authentication** — truthful for variant B (stdio: the
+   tunnel owns the process, there is no listener) and, for variant A, only once you have confirmed
+   `tunnel-client` injects the loopback bearer itself (§3.2); if it does not, fix the header path
+   first or every call returns `401`.
 6. Review the risk warning, tick **I understand and want to continue**, then select
    **Create as a plugin**.
 7. Review the discovered tools and metadata (all seven, each flagged read-only). Only
@@ -249,6 +299,25 @@ together are an error. A config file named by the environment wins over `--homes
 put the source of truth in one place: either pass `--homes`, or put
 `"env": {"HERMES_FLEETWATCH_CONFIG": "/absolute/path/to/fleetwatch.json"}` in the client block
 and drop `--homes` from `args`.
+
+### 4.2 Codex CLI (the shortest path on a personal plan)
+
+Codex runs MCP servers as local stdio processes, so there is no workspace gate and no tunnel
+(§0). **VERIFIED on this machine (2026-12-09):** `codex-cli 0.163.0`, and `codex mcp list` shows
+two enabled stdio servers. Register FleetWatch once — the part after `--` is spawned directly, so
+give it an absolute `uv` path (from `command -v uv`) and absolute paths, because Codex does not
+expand your shell's `$FLEETWATCH_REPO`:
+
+```bash
+codex mcp add hermes-fleetwatch -- uv run --directory /absolute/path/to/hermes-monitor/repo --extra mcp hermes-fleetwatch-mcp --stdio --config /absolute/path/to/fleetwatch.json
+codex mcp list   # hermes-fleetwatch now appears as an enabled stdio server
+```
+
+Swap `--config /absolute/path/to/fleetwatch.json` for `--homes /Users/you/.hermes` if you keep no
+config file — the precedence rule in §4.1 still applies, so pass one or the other, never both. No
+token, listener or tunnel is involved: Codex owns the process, exactly like any other stdio client
+in §4.1. **UNVERIFIED** — the exact `codex mcp add` flags on releases other than `codex-cli
+0.163.0`; run `codex mcp add --help` if your build differs.
 
 ## 5. Troubleshooting
 

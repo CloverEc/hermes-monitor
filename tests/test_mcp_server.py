@@ -672,6 +672,61 @@ def test_documented_repo_paths_exist() -> None:
     assert not missing, f"documented paths that do not exist: {missing}"
 
 
+def _documented_codex_mcp_add_lines() -> list[tuple[str, str]]:
+    """Every documented ``codex mcp add … -- uv run … hermes-fleetwatch-mcp`` recipe.
+
+    The main extractor follows only lines that begin ``uv run`` (it runs them under a scrubbed
+    PATH where ``codex`` is absent), so the Codex registration form is checked here: take the
+    command after the ``--`` separator — exactly what ``codex mcp add`` would spawn — and prove
+    that inner command parses. Placeholder forms a reader must edit (``<...>``, ``$(...)``) are
+    skipped, the same way the uv extractor skips them.
+    """
+    found: list[tuple[str, str]] = []
+    for path in DOC_PATHS:
+        for raw in path.read_text(encoding="utf-8").splitlines():
+            line = raw.strip().lstrip("$ ").strip()
+            if "codex mcp add" not in line or "hermes-fleetwatch-mcp" not in line:
+                continue
+            if "<" in line or "$(" in line or " -- " not in line:
+                continue
+            found.append((path.name, line.split(" -- ", 1)[1]))
+    return found
+
+
+def test_docs_document_the_codex_mcp_add_form() -> None:
+    """§0/§4.2 promise a Codex registration recipe; keep at least one exact one."""
+    assert _documented_codex_mcp_add_lines(), "docs should show `codex mcp add … -- uv run …`"
+
+
+@pytest.mark.parametrize(
+    ("page", "inner"),
+    _documented_codex_mcp_add_lines(),
+    ids=lambda value: str(value)[:44],
+)
+def test_documented_codex_mcp_add_inner_command_parses(
+    page: str, inner: str, home: Home, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The command Codex would spawn must be one this server accepts."""
+    tokens = shlex.split(inner)
+    argv = tokens[tokens.index("hermes-fleetwatch-mcp") + 1 :]
+    # Codex spawns the inner command directly (no shell), so a reader edits literal paths. Point
+    # the config placeholder at a real file and resolve the home the same way the uv tests do.
+    cfg_path = tmp_path / "fleetwatch.json"
+    cfg_path.write_text(json.dumps({"homes": [str(home.root)]}), encoding="utf-8")
+    resolved: list[str] = []
+    i = 0
+    while i < len(argv):
+        if argv[i] == "--config":
+            resolved.extend(["--config", str(cfg_path)])
+            i += 2
+            continue
+        resolved.append(_shell_expand(argv[i], home.root))
+        i += 1
+    assert page
+    assert server_mod.main([*resolved, "--check"], environ=_documented_env(home.root, False)) == 0
+    capsys.readouterr()
+
+
 # --- launcher -----------------------------------------------------------------------
 
 
