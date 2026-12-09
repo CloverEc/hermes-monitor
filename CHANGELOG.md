@@ -287,6 +287,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   DESIGN §6.4 R-B4-1 ("never read, counted, or echoed") and the `_safe_config` precedent that
   withholds an out-of-scope `current_board` pointer. In-scope filters still echo unchanged, and an
   absent filter carries no marker.
+- **m31a-01 — `fleet_status` node rows now carry the real profile names (#6).** The row builder
+  read `value["items"]`, a key no collector writes, while `core.profiles.collect_profiles`
+  publishes `{"profiles": envelope}` with the rows at `envelope.value.profiles`; every row
+  therefore showed `profiles: []`. The builder now unwraps the published section (wrapped,
+  already-unwrapped, or bare `value` dict) and emits `profiles` plus `profiles_state`, so an
+  absent directory (`empty`) or an unreadable one (`unreachable`) is never mistaken for a
+  verified-empty inventory. `[]` remains the answer for a missing section — no name is invented.
 
 ## [0.0.1] - 2026-12-09
 

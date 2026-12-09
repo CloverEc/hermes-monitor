@@ -290,11 +290,17 @@ def status_document(
             "unknown": states.count("unknown"),
             "stale": states.count("stale"),
             "boards": sorted(slug for slug in item.boards if board is None or slug == board),
-            "profiles": sorted(
-                str(profile.get("name"))
-                for profile in _value_of(item.profiles, "profiles", []).get("items", [])
-                if isinstance(profile, dict)
-            ),
+            # m31a: the published section is ``{"profiles": envelope}`` and its rows live at
+            # ``envelope.value.profiles`` (core.profiles.collect_profiles) — there is no
+            # ``items`` key, so the pre-m31 builder only ever produced ``[]``. The state
+            # field is emitted alongside so an empty list is never mistaken for a
+            # verified-empty inventory: ``ok``/``empty`` mean the list is the collector's
+            # answer, anything else means the section could not be read. (``boards`` is not
+            # analogous: its slugs come from directory enumeration, so its inventory stays
+            # populated even when a board's envelopes are unreachable — the unknown there is
+            # carried by the row's ``state``/``unreachable`` counters, not by an empty list.)
+            "profiles": _profile_names(item.profiles),
+            "profiles_state": _section_state(item.profiles, "profiles"),
             "verdicts": {
                 "firing": sum(1 for f in item.findings if f.get("state") == "firing"),
                 "insufficient_evidence": sum(
@@ -340,6 +346,49 @@ def _value_of(section: Any, key: str, default: Any) -> Any:
         if isinstance(value, dict):
             return value.get(key, default)
     return default
+
+
+def _section_envelope(section: Any, key: str) -> dict[str, Any] | None:
+    """Envelope dict of a published ``{key: envelope}`` section, or ``None``.
+
+    The snapshot keeps the section wrapper (``{"profiles": envelope}``); an already-unwrapped
+    envelope — or a bare ``value`` dict, whose ``key`` is the row list — is accepted too, so
+    the adapter never depends on one wrapper depth. Non-dicts read as ``None``.
+    """
+    if not isinstance(section, dict):
+        return None
+    candidate = section.get(key)
+    return candidate if isinstance(candidate, dict) else section
+
+
+def _section_state(section: Any, key: str) -> str:
+    """Envelope state of a published ``{key: envelope}`` section (``unknown`` when absent)."""
+    env = _section_envelope(section, key)
+    if env is None:
+        return "unknown"
+    state = env.get("state")
+    return state if isinstance(state, str) else "unknown"
+
+
+def _profile_names(section: Any) -> list[str]:
+    """Sorted profile names from the profiles section, or ``[]`` when unreadable/absent.
+
+    ``core.profiles.collect_profiles`` publishes ``{"profiles": envelope}`` whose rows are
+    ``envelope.value.profiles`` (dicts with ``name``); there is no ``items`` key. ``[]`` is
+    the only honest list for a missing/unreadable section — :func:`_section_state` carries
+    the distinction and no name is ever invented.
+    """
+    rows = _value_of(_section_envelope(section, "profiles"), "profiles", [])
+    if not isinstance(rows, list):
+        return []
+    names: list[str] = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        name = row.get("name")
+        if isinstance(name, str) and name:
+            names.append(name)
+    return sorted(names)
 
 
 def _worst(states: Sequence[str]) -> str:
