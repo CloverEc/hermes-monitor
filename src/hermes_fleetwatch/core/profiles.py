@@ -151,6 +151,7 @@ def _active_sessions(path: Path, read_at: int) -> dict[str, Any]:
         "exists": path.is_file(),
         "age_s": None,
         "session_count": None,
+        "session_ids": None,
         "activity": "unknown",
         "error": None,
     }
@@ -167,8 +168,40 @@ def _active_sessions(path: Path, read_at: int) -> dict[str, Any]:
         row["error"] = f"unexpected active_sessions shape: {type(data).__name__}"
         return row
     row["session_count"] = count
+    row["session_ids"] = _session_ids(data)
     row["activity"] = "busy" if count > 0 else "idle"
     return row
+
+
+#: DESIGN §5.4: how many active session ids are echoed; enough to judge one goal.
+_MAX_SESSION_IDS: Final = 50
+
+
+def _session_ids(data: Any) -> list[str]:
+    """Return the active session ids (bounded), or ``[]`` when the shape carries none."""
+
+    raw: Any
+    if isinstance(data, list):
+        raw = data
+    elif isinstance(data, dict):
+        raw = data.get("sessions")
+        if isinstance(raw, dict):
+            raw = list(raw.values())
+        elif raw is None and "session_id" in data:
+            raw = [data]
+    else:
+        return []
+    if not isinstance(raw, list):
+        return []
+    ids: list[str] = []
+    for item in raw[:_MAX_SESSION_IDS]:
+        if isinstance(item, str):
+            ids.append(item)
+        elif isinstance(item, dict):
+            value = item.get("session_id") or item.get("id")
+            if isinstance(value, str):
+                ids.append(value)
+    return ids
 
 
 def _session_count(data: Any) -> int | None:

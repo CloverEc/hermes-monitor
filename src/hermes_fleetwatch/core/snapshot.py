@@ -26,9 +26,12 @@ from .config import Config
 from .dispatch_guard import collect_dispatch_guard
 from .gateway import collect_gateway
 from .kanban import enumerate_boards, read_board, read_current_slug
+from .lastgood import LAST_GOOD, LastGoodStore
 from .logs import collect_logs
 from .nodes import node_id
 from .profiles import collect_profiles
+from .resources import collect_resources
+from .rules import evaluate_findings
 from .sqlite_ro import TEMP_DIR_PREFIX, sweep_stale_temp_dirs
 from .state import collect_state
 from .worktrees import collect_worktrees
@@ -68,6 +71,7 @@ FLEET_SECTIONS: Final[tuple[str, ...]] = (
     "dispatch_guard",
     "worktrees",
     "logs",
+    "resources",
 )
 
 
@@ -88,9 +92,24 @@ class NodeSnapshot:
     dispatch_guard: dict[str, Any] = field(default_factory=dict)
     worktrees: dict[str, Any] = field(default_factory=dict)
     logs: dict[str, Any] = field(default_factory=dict)
+    #: §5.6 resource envelopes (M2b): resources.cpu / memory / disk / usage.
+    resources: dict[str, Any] = field(default_factory=dict)
+    #: M2a rule verdicts (DESIGN §5.4/§5.7/§5.8). Not §3.2 envelopes: each entry is a
+    #: Finding record with its own state enum (firing/ok/insufficient_evidence).
+    findings: list[dict[str, Any]] = field(default_factory=list)
     schema_version: int = SCHEMA_VERSION
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self, *, all_findings: bool = False) -> dict[str, Any]:
+        """Serialise; by default ``findings`` carries firing + insufficient only.
+
+        ``ok`` verdicts are audit noise in a live document (and dominated the wire
+        size), so they are omitted unless ``all_findings`` is set (``--all``).
+        ``findings_ok_count`` keeps the suppressed count visible instead of silent.
+        """
+        ok_count = sum(1 for item in self.findings if item.get("state") == "ok")
+        findings = (
+            self.findings if all_findings else [f for f in self.findings if f.get("state") != "ok"]
+        )
         return {
             "schema_version": self.schema_version,
             "node": self.node,
@@ -105,11 +124,14 @@ class NodeSnapshot:
             "dispatch_guard": self.dispatch_guard,
             "worktrees": self.worktrees,
             "logs": self.logs,
+            "resources": self.resources,
+            "findings": findings,
+            "findings_ok_count": ok_count,
             "config_echo": self.config_echo,
         }
 
-    def to_json(self, *, indent: int | None = None) -> str:
-        return json.dumps(self.to_dict(), sort_keys=True, indent=indent)
+    def to_json(self, *, indent: int | None = None, all_findings: bool = False) -> str:
+        return json.dumps(self.to_dict(all_findings=all_findings), sort_keys=True, indent=indent)
 
 
 @dataclass
@@ -121,16 +143,16 @@ class LocalFleetSnapshot:
     read_at: int
     schema_version: int = SCHEMA_VERSION
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self, *, all_findings: bool = False) -> dict[str, Any]:
         return {
             "schema_version": self.schema_version,
             "read_at": self.read_at,
-            "homes": [node.to_dict() for node in self.nodes],
+            "homes": [node.to_dict(all_findings=all_findings) for node in self.nodes],
             "config_echo": self.config_echo,
         }
 
-    def to_json(self, *, indent: int | None = None) -> str:
-        return json.dumps(self.to_dict(), sort_keys=True, indent=indent)
+    def to_json(self, *, indent: int | None = None, all_findings: bool = False) -> str:
+        return json.dumps(self.to_dict(all_findings=all_findings), sort_keys=True, indent=indent)
 
 
 Snapshot = NodeSnapshot | LocalFleetSnapshot
@@ -142,6 +164,7 @@ def collect_local(
     tmp_root: str | Path | None = None,
     now: int | None = None,
     home: str | Path | None = None,
+    last_good: LastGoodStore | None = None,
 ) -> Snapshot:
     """Read every configured home (or just ``home``) and assemble the snapshot.
 
@@ -168,7 +191,10 @@ def collect_local(
         with tempfile.TemporaryDirectory(
             prefix=f"{TEMP_DIR_PREFIX}snapshot-", dir=str(root)
         ) as scratch:
-            nodes = [_collect_home(cfg, home_path, Path(scratch), read_at) for home_path in homes]
+            store = LAST_GOOD if last_good is None else last_good
+            nodes = [
+                _collect_home(cfg, home_path, Path(scratch), read_at, store) for home_path in homes
+            ]
     finally:
         if scratch_owner is not None:
             scratch_owner.cleanup()
@@ -195,6 +221,7 @@ def iter_envelopes(snapshot: Snapshot) -> Iterator[dict[str, Any]]:
             snapshot.dispatch_guard,
             snapshot.worktrees,
             snapshot.logs,
+            snapshot.resources,
         ]
     )
     for board in snapshot.boards.values():
@@ -254,7 +281,13 @@ def _live_gateway_version(gateway: dict[str, Any]) -> str | None:
     return None
 
 
-def _collect_home(cfg: Config, home: Path, scratch: Path, read_at: int) -> NodeSnapshot:
+def _collect_home(
+    cfg: Config,
+    home: Path,
+    scratch: Path,
+    read_at: int,
+    last_good: LastGoodStore,
+) -> NodeSnapshot:
     boards: dict[str, dict[str, Any]] = {}
     if home.is_dir():
         for location in enumerate_boards(home, scope=cfg.boards):
@@ -286,35 +319,71 @@ def _collect_home(cfg: Config, home: Path, scratch: Path, read_at: int) -> NodeS
         tmp_root=scratch,
         copy_small_max_bytes=cfg.poll.copy_small_max_bytes,
     )
-    return NodeSnapshot(
-        node=node_id(home, version=_live_gateway_version(gateway)),
+    dispatch_guard = collect_dispatch_guard(
+        home,
+        cfg,
+        now=read_at,
+        tmp_root=scratch,
+        copy_small_max_bytes=cfg.poll.copy_small_max_bytes,
+    )
+    worktrees = collect_worktrees(
+        home,
+        cfg,
+        now=read_at,
+        tmp_root=scratch,
+        copy_small_max_bytes=cfg.poll.copy_small_max_bytes,
+    )
+    node = node_id(home, version=_live_gateway_version(gateway))
+    node_value = node.get("value")
+    node_name = (
+        str(node_value.get("node_id") or home) if isinstance(node_value, dict) else str(home)
+    )
+    worktrees_status = worktrees.get("worktrees")
+    previous_worktrees = last_good.get(str(home))
+    profiles_section = collect_profiles(
+        home,
+        cfg,
+        now=read_at,
+        tmp_root=scratch,
+        copy_small_max_bytes=cfg.poll.copy_small_max_bytes,
+    )
+    # m2c-01: the published document keeps the ``{"profiles": envelope}`` section shape,
+    # but the rules judge an *envelope*. Unwrap exactly once, here in the adapter, the
+    # same way ``worktrees`` is unwrapped above; anything else hands rules a wrapper with
+    # no ``state`` and silently degrades every profile-dependent rule to insufficient.
+    profiles = profiles_section["profiles"]
+    findings = evaluate_findings(
+        node=node_name,
         boards=boards,
-        gateway=gateway,
-        profiles=collect_profiles(
-            home,
-            cfg,
-            now=read_at,
-            tmp_root=scratch,
-            copy_small_max_bytes=cfg.poll.copy_small_max_bytes,
-        ),
         goals=state_sections["goals"],
         loops=state_sections["loops"],
         cron=state_sections["cron"],
-        dispatch_guard=collect_dispatch_guard(
-            home,
-            cfg,
-            now=read_at,
-            tmp_root=scratch,
-            copy_small_max_bytes=cfg.poll.copy_small_max_bytes,
-        ),
-        worktrees=collect_worktrees(
-            home,
-            cfg,
-            now=read_at,
-            tmp_root=scratch,
-            copy_small_max_bytes=cfg.poll.copy_small_max_bytes,
-        ),
+        dispatch_guard=dispatch_guard,
+        worktrees=worktrees_status if isinstance(worktrees_status, dict) else worktrees,
+        thresholds=cfg.thresholds,
+        now=read_at,
+        profiles=profiles,
+        poll_interval_s=cfg.poll.interval_s,
+        previous_worktrees=previous_worktrees,
+    )
+    # Capture after judging: this poll becomes the last-good baseline for the next one.
+    last_good.remember(
+        str(home),
+        worktrees_status if isinstance(worktrees_status, dict) else worktrees,
+    )
+    return NodeSnapshot(
+        node=node,
+        boards=boards,
+        gateway=gateway,
+        profiles=profiles_section,
+        goals=state_sections["goals"],
+        loops=state_sections["loops"],
+        cron=state_sections["cron"],
+        dispatch_guard=dispatch_guard,
+        worktrees=worktrees,
         logs=collect_logs(home, cfg, now=read_at),
+        resources=collect_resources(home, cfg, gateway=gateway, now=read_at),
+        findings=findings,
         config_echo=_safe_config(cfg, [home]),
         home=str(home),
         read_at=read_at,
@@ -336,6 +405,7 @@ def _safe_config(cfg: Config, homes: list[Path] | None = None) -> dict[str, Any]
         "boards": cfg.boards.to_dict(),
         "poll": cfg.poll.to_dict(),
         "thresholds": cfg.thresholds.to_dict(),
+        "resources": cfg.resources.to_dict(),
         "http": cfg.http.to_dict(),
         "redaction": {
             "extra_patterns_count": len(cfg.redaction.extra_patterns),

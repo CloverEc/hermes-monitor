@@ -29,7 +29,16 @@ from .proc import pid_alive as default_pid_alive
 from .redact import redact_text
 from .sqlite_ro import read_db, table_has
 
+# DESIGN §5.5 [RV-M2 M2-M7], source-verified upstream ``cron/jobs.py``
+# (``_acquire_flock`` + ``_JOBS_LOCK_TIMEOUT_SECONDS``): ``.jobs.lock`` is a
+# persistent flock anchor and this 30.0 s is the **acquisition wait bound**, not a
+# hold TTL — its mtime never refreshes while the lock is held. Never derive a
+# firing signal from lock-file age.
+JOBS_LOCK_ACQUIRE_TIMEOUT_S: Final = 30.0
+_MAX_JOB_ROWS: Final = 200
+
 __all__ = [
+    "JOBS_LOCK_ACQUIRE_TIMEOUT_S",
     "CRON_STATUSES",
     "GoaloopFiles",
     "GoalSignals",
@@ -59,6 +68,7 @@ class GoalSignals:
 
     key: str
     session_id: str
+    profile: str | None = None
     status: str | None = None
     turns_used: int | None = None
     max_turns: int | None = None
@@ -85,6 +95,7 @@ class LoopSignals:
 
     key: str
     session_id: str
+    profile: str | None = None
     status: str | None = None
     next_due_at: float | None = None
     max_ticks: int | None = None
@@ -238,7 +249,7 @@ def parse_goal_row(key: str, raw: Any, *, profile: str | None, read_at: int) -> 
     session_id = key.partition(":")[2]
     data, err = _decode_state_json(raw)
     if data is None:
-        return GoalSignals(key=key, session_id=session_id, parse_error=err)
+        return GoalSignals(key=key, session_id=session_id, profile=profile, parse_error=err)
     last_turn = parse_timestamp(data.get("last_turn_at"))
     waiting_until = parse_timestamp(data.get("waiting_until"))
     waiting_since = parse_timestamp(data.get("waiting_since"))
@@ -246,6 +257,7 @@ def parse_goal_row(key: str, raw: Any, *, profile: str | None, read_at: int) -> 
     return GoalSignals(
         key=key,
         session_id=session_id,
+        profile=profile,
         status=_opt_str(data.get("status")),
         turns_used=_opt_int(data.get("turns_used")),
         max_turns=_opt_int(data.get("max_turns")),
@@ -265,15 +277,15 @@ def parse_goal_row(key: str, raw: Any, *, profile: str | None, read_at: int) -> 
 
 def parse_loop_row(key: str, raw: Any, *, profile: str | None, read_at: int) -> LoopSignals:
     """Parse one ``loop:<sid>`` value, tolerating missing keys and bad JSON."""
-    _ = profile
     session_id = key.partition(":")[2]
     data, err = _decode_state_json(raw)
     if data is None:
-        return LoopSignals(key=key, session_id=session_id, parse_error=err)
+        return LoopSignals(key=key, session_id=session_id, profile=profile, parse_error=err)
     next_due = parse_timestamp(data.get("next_due_at"))
     return LoopSignals(
         key=key,
         session_id=session_id,
+        profile=profile,
         status=_opt_str(data.get("status")),
         next_due_at=next_due,
         max_ticks=_opt_int(data.get("max_ticks")),
@@ -403,6 +415,7 @@ def _read_jobs(path: Path, read_at: int) -> dict[str, Any]:
         "path": str(path),
         "exists": path.is_file(),
         "count": None,
+        "detail": [],
         "updated_at": None,
         "age_s": None,
         "error": None,
@@ -418,11 +431,46 @@ def _read_jobs(path: Path, read_at: int) -> dict[str, Any]:
     jobs = data.get("jobs") if isinstance(data, dict) else data
     if isinstance(jobs, list):
         result["count"] = len(jobs)
+        result["detail"] = [
+            _job_detail_row(job, read_at) for job in jobs[:_MAX_JOB_ROWS] if isinstance(job, dict)
+        ]
     else:
         result["error"] = "jobs.json has no jobs list"
     if isinstance(data, dict):
         result["updated_at"] = parse_timestamp(data.get("updated_at"))
     return result
+
+
+def _job_detail_row(job: dict[str, Any], read_at: int) -> dict[str, Any]:
+    """One scheduled job's timings, as collected (rules own every verdict)."""
+
+    next_ts = parse_timestamp(job.get("next_run_at"))
+    last_ts = parse_timestamp(job.get("last_run_at"))
+    next_run_at = int(next_ts) if isinstance(next_ts, (int, float)) else None
+    last_run_at = int(last_ts) if isinstance(last_ts, (int, float)) else None
+    timeout = job.get("timeout_s")
+    if not isinstance(timeout, int) or isinstance(timeout, bool):
+        timeout = job.get("timeout")
+    if not isinstance(timeout, int) or isinstance(timeout, bool):
+        timeout = None
+    return {
+        "id": str(job.get("id") or job.get("name") or ""),
+        "name": job.get("name"),
+        "enabled": job.get("enabled"),
+        "state": job.get("state"),
+        "schedule": job.get("schedule") if isinstance(job.get("schedule"), str) else None,
+        "next_run_at": next_run_at,
+        "next_run_age_s": (
+            max(0, read_at - next_run_at)
+            if isinstance(next_run_at, int) and next_run_at <= read_at
+            else None
+        ),
+        "last_run_at": last_run_at,
+        "last_run_age_s": (max(0, read_at - last_run_at) if isinstance(last_run_at, int) else None),
+        "last_status": job.get("last_status"),
+        "failure_streak": job.get("failure_streak"),
+        "timeout_s": timeout,
+    }
 
 
 def _read_ticker_heartbeat(path: Path, read_at: int, pid_alive: Any) -> dict[str, Any]:
@@ -495,6 +543,7 @@ def _read_executions(
         "tier": None,
         "counts": {},
         "total": 0,
+        "last_by_job": {},
         "code": None,
         "reason": None,
     }
@@ -521,10 +570,26 @@ def _read_executions(
             rows = db.conn.execute(
                 "SELECT status, COUNT(*) FROM executions GROUP BY status"
             ).fetchall()
+            last_rows = db.conn.execute(
+                "SELECT job_id, status, started_at FROM executions "
+                "WHERE job_id IS NOT NULL ORDER BY started_at DESC"
+            ).fetchall()
         except sqlite3.Error as exc:
             result["code"] = "E_PARSE"
             result["reason"] = f"executions query failed: {exc}"
             return result
+    last_by_job: dict[str, dict[str, Any]] = {}
+    for job_id, status, started_at in last_rows:
+        key = str(job_id)
+        if key in last_by_job:
+            continue
+        started = int(started_at) if isinstance(started_at, (int, float)) else None
+        last_by_job[key] = {
+            "status": str(status),
+            "started_at": started,
+            "age_s": max(0, read_at - started) if started is not None else None,
+        }
+    result["last_by_job"] = last_by_job
     counts = {str(status): int(count) for status, count in rows}
     result["counts"] = dict(sorted(counts.items()))
     result["total"] = sum(counts.values())

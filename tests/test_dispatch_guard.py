@@ -5,9 +5,12 @@ from __future__ import annotations
 import json
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
+from hermes_fleetwatch.core import dispatch_guard
 from hermes_fleetwatch.core.config import Config
 from hermes_fleetwatch.core.dispatch_guard import (
+    _auto_envelope,
     collect_dispatch_config,
     collect_dispatch_guard,
     parse_kanban_block,
@@ -194,6 +197,19 @@ def test_config_drift_reads_only_kanban_block(home: Path, tmp_path: Path) -> Non
     assert "this_section" not in str(value)
 
 
+def test_parse_kanban_block_collects_retention_key(tmp_path: Path) -> None:
+    # [RV-M2 M2e] the retention key rides along in collection but is never drift-judged.
+    config = tmp_path / "config.yaml"
+    config.write_text(
+        "kanban:\n  auto_decompose: true\n  done_sub_retention_days: 14\n",
+        encoding="utf-8",
+    )
+    values, error, absent = parse_kanban_block(config)
+    assert error is None
+    assert absent is False
+    assert values == {"auto_decompose": True, "done_sub_retention_days": 14}
+
+
 def test_parse_kanban_block_refuses_other_sections(tmp_path: Path) -> None:
     config = tmp_path / "config.yaml"
     config.write_text(
@@ -250,3 +266,46 @@ def test_getter_failure_is_captured(home: Path, tmp_path: Path) -> None:
 
     guard = _collect(home, tmp_path, get_config=boom)
     assert "plugin api unavailable" in guard["config_drift"]["value"]["effective_error"]
+
+
+def test_auto_decompose_rows_carry_parent_titles(home: Path, tmp_path: Path) -> None:
+    value = _collect(home, tmp_path)["auto_decompose"]["value"]
+    assert "parent_titles" in value["first_20"][0]
+    assert value["exempted"] == 0
+    assert value["effective_count"] == value["count"] == 1
+
+
+def test_auto_decompose_owner_marker_exempts_children() -> None:
+    rows = [
+        {"task_id": "c1", "board": "alpha", "parent_titles": ["Split #auto-decompose:allowed"]},
+        {"task_id": "c2", "board": "alpha", "parent_titles": ["Ordinary parent"]},
+        {"task_id": "c3", "board": "alpha", "parent_titles": []},
+    ]
+    value = _auto_envelope(rows, [], 1000)["value"]
+    assert value["count"] == 3
+    assert value["exempted"] == 1
+    assert value["effective_count"] == 2
+
+
+def test_truncated_events_make_claims_insufficient(home: Path, tmp_path: Path, monkeypatch) -> None:
+    """A partial task_events history must not report ok/empty claims (DESIGN §3.2)."""
+
+    def fake_read_board(board, **_kwargs):
+        return SimpleNamespace(
+            tasks={
+                "state": "ok",
+                "value": {"rows": [], "total": 0, "limit": 20_000, "truncated": False},
+            },
+            events={
+                "state": "ok",
+                "value": {"rows": [], "total": 40_000, "limit": 20_000, "truncated": True},
+            },
+        )
+
+    monkeypatch.setattr(dispatch_guard, "read_board", fake_read_board)
+    guard = _collect(home, tmp_path)
+    env = guard["claim_without_assign"]
+    assert env["state"] == "stale"
+    assert env["code"] == "E_STALE_BUDGET"
+    assert "truncated" in env["reason"]
+    assert env["value"]["truncated"] is True

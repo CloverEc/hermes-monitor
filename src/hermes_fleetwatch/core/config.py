@@ -27,6 +27,7 @@ __all__ = [
     "NodeConfig",
     "PollCfg",
     "RedactionCfg",
+    "ResourcesCfg",
     "ThresholdsCfg",
     "load_json_file",
 ]
@@ -74,29 +75,107 @@ class PollCfg:
 
 @dataclass(frozen=True)
 class ThresholdsCfg:
-    """Rule thresholds (DESIGN §6.4); every key is explicit, none implicit."""
+    """Rule thresholds (DESIGN §6.4); every key is explicit and every key is consumed.
 
+    [RV-M2 M2-M5] keys that had no consumer were removed rather than left as dead
+    config: ``run_stall_s``, ``goal_wait_timeout_s``, ``event_gap_s`` and
+    ``aggressive_cleanup_older_than_hours`` (no DESIGN clause names a detector for
+    them), plus ``ticker_silent_s``, which duplicated the §6.4 ``cron_heartbeat_s``
+    bound for the cron ticker rule.
+    """
+
+    #: Gateway liveness freshness budget (M1 gateway collector), not the claim heartbeat.
     heartbeat_stall_s: int = 300
-    run_stall_s: int = 900
+    #: DESIGN §4.1/§6.4: claim heartbeat older than this is a stale worker (core default).
+    heartbeat_stale_s: int = 3600
+    #: DESIGN §4.1: dispatcher claim staleness before a claim may be reclaimed.
+    claim_stale_s: int = 14_400
+    #: DESIGN §5.4: active goal/loop with no turn for longer than this is stalled.
+    goal_stall_s: int = 900
+    #: DESIGN §5.4/§6.4: loop ticker bound. A `/loop` more than three ticks overdue is
+    #: stalled ([RV-M2 M2-M5] wired; was an unconsumed key).
+    loop_ticker_s: int = 200
+    #: DESIGN §5.5/§6.4: cron ticker heartbeat silence bound (`ticker_silent`).
+    cron_heartbeat_s: int = 200
+    #: DESIGN §5.5: longest a cron script may legitimately run (upstream
+    #: `cron.script_timeout_seconds`, default 3600). Term of the missed-run reclaim
+    #: window `max(3 x job timeout, script timeout, 7200)` so a long script is not
+    #: reported missed.
+    cron_script_timeout_s: int = 3600
+    #: DESIGN §5.4: `_MAX_BARRIER_WAIT_S` — longest legitimate wait-barrier.
+    barrier_wait_s: int = 1800
+    #: DESIGN §5.4: `waiting_until` past + this grace before `wait_barrier_expired`.
+    barrier_grace_s: int = 120
     resume_grace_polls: int = 2
-    goal_wait_timeout_s: int = 3600
+    #: DESIGN §6.4 [RV-M2 M2-M5]: fire `spawn_failed` once a task's consecutive
+    #: failed/crashed runs reach this count (kanban `failure_limit`).
+    failure_limit: int = 2
+    #: DESIGN §5.7 [RV-M2 M2-M5]: a task blocked this long, where the block kind is
+    #: not an explicit await of a human/peer, is stuck. Supersedes `stuck_blocked_h`.
+    blocked_stale_s: int = 86_400
+    aggressive: bool = False
+    #: DESIGN §5.8: overrides the board's `done_sub_retention_days` (fallback
+    #: `DONE_RETENTION_DAYS`) in the `worktree_orphan` retention judgment.
     orphan_retention_override_days: int | None = None
     reclaim_storm_per_10min: int = 5
-    event_gap_s: int = 1800
     worker_pid_trust: bool = True
-    aggressive_cleanup_older_than_hours: int = 24
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "heartbeat_stall_s": self.heartbeat_stall_s,
-            "run_stall_s": self.run_stall_s,
+            "heartbeat_stale_s": self.heartbeat_stale_s,
+            "claim_stale_s": self.claim_stale_s,
+            "goal_stall_s": self.goal_stall_s,
+            "loop_ticker_s": self.loop_ticker_s,
+            "cron_heartbeat_s": self.cron_heartbeat_s,
+            "cron_script_timeout_s": self.cron_script_timeout_s,
+            "barrier_wait_s": self.barrier_wait_s,
+            "barrier_grace_s": self.barrier_grace_s,
             "resume_grace_polls": self.resume_grace_polls,
-            "goal_wait_timeout_s": self.goal_wait_timeout_s,
+            "failure_limit": self.failure_limit,
+            "blocked_stale_s": self.blocked_stale_s,
+            "aggressive": self.aggressive,
             "orphan_retention_override_days": self.orphan_retention_override_days,
             "reclaim_storm_per_10min": self.reclaim_storm_per_10min,
-            "event_gap_s": self.event_gap_s,
             "worker_pid_trust": self.worker_pid_trust,
-            "aggressive_cleanup_older_than_hours": self.aggressive_cleanup_older_than_hours,
+        }
+
+
+@dataclass(frozen=True)
+class ResourcesCfg:
+    """Resource-collection knobs (DESIGN §5.6, M2b [OW]).
+
+    Owner mandate 2026-12-09: CPU, memory and disk-free must be surfaced. These are
+    collection budgets, not detector thresholds: a disk below the minimum flips
+    ``resources.disk.value.below_minimum`` (the envelope stays ``ok``) because DESIGN
+    §5.6 names no detector id for it; resource *findings* land in M3 or per DESIGN.
+    """
+
+    #: Warn when a home's volume has less than this many bytes free (default 5 GiB).
+    disk_free_min_bytes: int = 5 * 1024**3
+    #: Warn when free space is below this fraction of the volume (default 5 %).
+    min_free_percent: float = 5.0
+    #: Reuse an in-memory subtree-size result for this long (never written to disk).
+    du_cache_ttl_s: int = 300
+    #: Hard cap on filesystem entries visited per ``du`` walk (~17 GB trees observed).
+    du_max_entries: int = 200_000
+
+    def __post_init__(self) -> None:
+        if self.disk_free_min_bytes < 0:
+            raise ConfigError("$.resources.disk_free_min_bytes must be >= 0")
+        if not 0.0 <= self.min_free_percent <= 100.0:
+            raise ConfigError("$.resources.min_free_percent must be between 0 and 100")
+        if self.du_cache_ttl_s < 0:
+            raise ConfigError("$.resources.du_cache_ttl_s must be >= 0")
+        if self.du_max_entries <= 0:
+            raise ConfigError("$.resources.du_max_entries must be > 0")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "disk_free_min_bytes": self.disk_free_min_bytes,
+            "min_free_percent": self.min_free_percent,
+            "du_cache_ttl_s": self.du_cache_ttl_s,
+            "du_max_entries": self.du_max_entries,
         }
 
 
@@ -172,6 +251,7 @@ class Config:
     boards: BoardScope = field(default_factory=BoardScope)
     poll: PollCfg = field(default_factory=PollCfg)
     thresholds: ThresholdsCfg = field(default_factory=ThresholdsCfg)
+    resources: ResourcesCfg = field(default_factory=ResourcesCfg)
     journal: JournalCfg = field(default_factory=JournalCfg)
     http: HttpCfg = field(default_factory=HttpCfg)
     redaction: RedactionCfg = field(default_factory=RedactionCfg)
@@ -183,6 +263,7 @@ class Config:
             "boards": self.boards.to_dict(),
             "poll": self.poll.to_dict(),
             "thresholds": self.thresholds.to_dict(),
+            "resources": self.resources.to_dict(),
             "journal": self.journal.to_dict(),
             "http": self.http.to_dict(),
             "redaction": self.redaction.to_dict(),
@@ -212,6 +293,7 @@ class Config:
             boards=_parse_section(BoardScope, data.get("boards", {}), "boards"),
             poll=_parse_section(PollCfg, data.get("poll", {}), "poll"),
             thresholds=_parse_section(ThresholdsCfg, data.get("thresholds", {}), "thresholds"),
+            resources=_parse_section(ResourcesCfg, data.get("resources", {}), "resources"),
             journal=_parse_section(JournalCfg, data.get("journal", {}), "journal"),
             http=_parse_section(HttpCfg, data.get("http", {}), "http"),
             redaction=_parse_section(RedactionCfg, data.get("redaction", {}), "redaction"),
@@ -244,6 +326,7 @@ _CONFIG_KEYS: Final = (
     "boards",
     "poll",
     "thresholds",
+    "resources",
     "journal",
     "http",
     "redaction",
@@ -252,16 +335,29 @@ _NODE_KEYS: Final = ("name", "ssh_user", "ssh_key", "enabled")
 _POLL_KEYS: Final = ("interval_s", "stale_factor", "ssh_timeout_s", "copy_small_max_bytes")
 _THRESHOLD_KEYS: Final = (
     "heartbeat_stall_s",
-    "run_stall_s",
+    "heartbeat_stale_s",
+    "claim_stale_s",
+    "goal_stall_s",
+    "loop_ticker_s",
+    "cron_heartbeat_s",
+    "cron_script_timeout_s",
+    "barrier_wait_s",
+    "barrier_grace_s",
     "resume_grace_polls",
-    "goal_wait_timeout_s",
+    "failure_limit",
+    "blocked_stale_s",
+    "aggressive",
     "orphan_retention_override_days",
     "reclaim_storm_per_10min",
-    "event_gap_s",
     "worker_pid_trust",
-    "aggressive_cleanup_older_than_hours",
 )
 _JOURNAL_KEYS: Final = ("path", "daily_retention_days", "node_timeout_s")
+_RESOURCES_KEYS: Final = (
+    "disk_free_min_bytes",
+    "min_free_percent",
+    "du_cache_ttl_s",
+    "du_max_entries",
+)
 _HTTP_KEYS: Final = ("host", "port")
 _REDACTION_KEYS: Final = ("extra_patterns", "extra_patterns_file")
 _BOARD_KEYS: Final = ("include", "exclude")
@@ -269,6 +365,7 @@ _SECTION_KEYS: Final = {
     "boards": _BOARD_KEYS,
     "poll": _POLL_KEYS,
     "thresholds": _THRESHOLD_KEYS,
+    "resources": _RESOURCES_KEYS,
     "journal": _JOURNAL_KEYS,
     "http": _HTTP_KEYS,
     "redaction": _REDACTION_KEYS,

@@ -157,3 +157,62 @@ def test_missing_keys_feature_detect(tmp_path: Path) -> None:
     assert row["status"] is None
     assert row["max_ticks"] is None
     assert row["next_due_at"] == 1.0
+
+
+def test_cron_job_schedule_detail_is_collected(home: Path, tmp_path: Path) -> None:
+    """M2-M2: rules judge scheduler_firing/job_outcomes from collected schedule data."""
+
+    state = _collect(home, tmp_path)
+    root = next(row for row in state["cron"]["value"]["cron"] if row["profile"] is None)
+    detail = root["jobs"]["detail"]
+    assert isinstance(detail, list) and detail, "jobs.json rows must be summarised"
+    job = detail[0]
+    for key in (
+        "id",
+        "enabled",
+        "state",
+        "next_run_at",
+        "next_run_age_s",
+        "last_status",
+        "failure_streak",
+        "timeout_s",
+    ):
+        assert key in job
+    assert set(root["executions"]["last_by_job"]) == {"nightly"}
+
+
+def test_cron_iso_next_run_is_parsed_to_an_age(tmp_path: Path) -> None:
+    """Live jobs.json stores ``next_run_at`` as ISO-8601, not epoch seconds."""
+
+    import json
+
+    home = tmp_path / "h"
+    cron = home / "cron"
+    cron.mkdir(parents=True)
+    (cron / "jobs.json").write_text(
+        json.dumps(
+            {
+                "jobs": [
+                    {
+                        "id": "iso-job",
+                        "enabled": True,
+                        "state": "scheduled",
+                        "schedule": "0 3 * * *",
+                        "next_run_at": "2020-01-01T00:00:00+00:00",
+                        "last_run_at": "2019-12-31T00:00:00+00:00",
+                        "last_status": "ok",
+                        "failure_streak": 0,
+                    }
+                ],
+                "updated_at": 1_800_000_000,
+            }
+        ),
+        encoding="utf-8",
+    )
+    state = collect_state(home, _cfg(home), now=1_800_000_000, tmp_root=tmp_path / "s")
+    row = state["cron"]["value"]["cron"][0]
+    job = row["jobs"]["detail"][0]
+    assert isinstance(job["next_run_at"], int)
+    assert job["next_run_age_s"] == 1_800_000_000 - job["next_run_at"]
+    assert job["next_run_age_s"] > 7200
+    assert job["timeout_s"] is None

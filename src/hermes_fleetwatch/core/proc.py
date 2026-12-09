@@ -3,9 +3,10 @@
 Core is read-only: the only external commands fleetwatch ever runs are
 
 * ``ps`` for the pid/environment scan (§5.7 signal 3),
-* ``git worktree list --porcelain`` and ``git -C <repo> rev-parse HEAD`` (§5.8).
+* ``git worktree list --porcelain`` and ``git -C <repo> rev-parse HEAD`` (§5.8),
+* ``sysctl -n hw.memsize`` for the host memory total on macOS (§5.6, M2b [OW]).
 
-Both go through :data:`RunFn`, a plain ``argv -> (returncode, stdout)`` callable that
+All go through :data:`RunFn`, a plain ``argv -> (returncode, stdout)`` callable that
 tests replace with a synthetic-output stub. Process liveness is a probe-only
 ``os.kill(pid, 0)`` — the *only* signal call in the package; nothing here can send a
 real signal, and no command mutates state.
@@ -26,11 +27,13 @@ from . import FleetwatchError
 __all__ = [
     "ALLOWED_EXECUTABLES",
     "ALLOWED_GIT_SUBCOMMANDS",
+    "ALLOWED_SYSCTL_KEYS",
     "DEFAULT_TIMEOUT_S",
     "PID_MAX",
     "RunFn",
     "check_argv",
     "pid_alive",
+    "read_hw_memsize",
     "run_argv",
 ]
 
@@ -44,12 +47,16 @@ DETERMINISTIC_ENV: Final = {"LC_ALL": "C", "LANG": "C"}
 
 #: Runtime allowlist (DESIGN §9.2 invariant 1). The AST test proves ``subprocess`` lives
 #: only here; this tuple proves *what* may be spawned, evaluated on every call.
-ALLOWED_EXECUTABLES: Final[frozenset[str]] = frozenset({"ps", "git"})
+ALLOWED_EXECUTABLES: Final[frozenset[str]] = frozenset({"ps", "git", "sysctl"})
 
 #: ``git`` may only run read-only plumbing: ``worktree list`` and ``rev-parse``.
 ALLOWED_GIT_SUBCOMMANDS: Final[frozenset[tuple[str, ...]]] = frozenset(
     {("worktree", "list"), ("rev-parse",)}
 )
+
+#: ``sysctl`` is read-only: only ``-n`` plus one of these host-memory keys (§5.6 M2b).
+#: The AST sweep confines the literal ``sysctl`` to this module.
+ALLOWED_SYSCTL_KEYS: Final[frozenset[str]] = frozenset({"hw.memsize"})
 
 #: ``pid_t`` upper bound is platform specific; reject obvious garbage early.
 PID_MAX: Final = 2**31 - 1
@@ -94,6 +101,13 @@ def check_argv(argv: Sequence[str]) -> None:
                 f"refusing to run git {' '.join(sub)!r}; allowed: "
                 + ", ".join(" ".join(pair) for pair in sorted(ALLOWED_GIT_SUBCOMMANDS))
             )
+    if program == "sysctl":
+        tokens = [str(token) for token in argv[1:]]
+        if len(tokens) != 2 or tokens[0] != "-n" or tokens[1] not in ALLOWED_SYSCTL_KEYS:
+            raise FleetwatchError(
+                f"refusing to run sysctl {tokens!r}; only '-n' with one read-only key "
+                f"from {sorted(ALLOWED_SYSCTL_KEYS)} is allowed"
+            )
 
 
 def run_argv(argv: Sequence[str], *, timeout_s: float = DEFAULT_TIMEOUT_S) -> tuple[int, str]:
@@ -117,6 +131,24 @@ def run_argv(argv: Sequence[str], *, timeout_s: float = DEFAULT_TIMEOUT_S) -> tu
     except (OSError, subprocess.SubprocessError, ValueError):
         return 127, ""
     return completed.returncode, completed.stdout or ""
+
+
+def read_hw_memsize(run: RunFn = run_argv) -> int | None:
+    """Host RAM in bytes via the read-only ``sysctl -n hw.memsize`` probe (macOS).
+
+    Returns ``None`` when the binary is absent (``run_argv`` maps ``OSError`` to
+    ``(127, "")``), the key is unavailable, or the output is not a positive integer.
+    Callers degrade the *host-total* channel to ``unknown`` rather than failing the
+    memory envelope (DESIGN §7 invariant 1: absent ⇒ skip, never fail).
+    """
+    returncode, output = run(["sysctl", "-n", "hw.memsize"])
+    if returncode != 0:
+        return None
+    try:
+        total = int(output.strip())
+    except (TypeError, ValueError):
+        return None
+    return total if total > 0 else None
 
 
 def pid_alive(pid: int) -> bool:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
 import time
 from pathlib import Path
 
@@ -12,6 +13,7 @@ import pytest
 from hermes_fleetwatch.__main__ import EXIT_CONFIG, EXIT_PARTIAL, main
 from hermes_fleetwatch.core import ENVELOPE_STATES, envelope, legal_states
 from hermes_fleetwatch.core.config import Config
+from hermes_fleetwatch.core.evidence import resolve
 from hermes_fleetwatch.core.snapshot import (
     BOARD_SIGNALS,
     EXIT_OK,
@@ -85,6 +87,68 @@ def test_gateway_and_profiles_sections_are_collected(home: Path, tmp_path: Path)
     assert "claim_without_assign" in doc["dispatch_guard"]
     assert "worktrees" in doc["worktrees"]
     assert set(doc["logs"]) == {"files", "anomalies"}
+
+
+def test_m2c01_profile_rules_fire_through_the_production_adapter(tmp_path: Path) -> None:
+    """m2c-01 regression: the adapter must hand rules the envelope, not the section wrapper.
+
+    A bare-envelope unit test masked this: in production ``collect_profiles`` returns
+    ``{"profiles": envelope}``, ``_value`` saw no ``state`` and both profile-dependent
+    rules degraded to ``insufficient_evidence`` forever. This drives ``collect_local``
+    end to end against a fixture home and demands a real ``firing`` verdict.
+    """
+
+    now = int(time.time())
+    home = build_hermes_home(tmp_path, now=now)
+    maint = home / "profiles" / "maint"
+    sessions_file = maint / "runtime" / "active_sessions.json"
+    sessions_file.write_text(
+        json.dumps({"sessions": [{"id": "s_other", "last_active": now - 5000}]}),
+        encoding="utf-8",
+    )
+    # ``age_s`` is the marker file's mtime age (profiles._file_age), not the payload's
+    # last_active: a quiet profile means a stale file.
+    os.utime(sessions_file, (now - 5000, now - 5000))
+    conn = sqlite3.connect(maint / "state.db")
+    conn.execute("DELETE FROM state_meta WHERE key LIKE 'goal:%'")
+    goals: dict[str, dict[str, object]] = {
+        "goal:20261208_010000_ef56": {
+            "goal": "running goal",
+            "status": "running",
+            "turns_used": 1,
+            "max_turns": 4,
+            "last_turn_at": now - 5000,
+            "session_id": "20261208_010000_ef56",
+        },
+        "goal:20261208_020000_aa99": {
+            "goal": "waiting goal",
+            "status": "waiting",
+            "turns_used": 1,
+            "max_turns": 4,
+            "waiting_until": now - 600,
+            "last_verdict": "wait",
+            "last_turn_at": now - 5000,
+            "session_id": "20261208_020000_aa99",
+        },
+    }
+    for key, payload in goals.items():
+        conn.execute(
+            "INSERT INTO state_meta (key, value) VALUES (?, ?)", (key, json.dumps(payload))
+        )
+    conn.commit()
+    conn.close()
+
+    doc = collect_local(_cfg(home), tmp_root=tmp_path / "scratch", now=now).to_dict(
+        all_findings=True
+    )
+    # The published document still ships the section shape; only the rules get unwrapped.
+    assert doc["profiles"]["profiles"]["state"] == "ok"
+    by_rule = {f["rule"]: f for f in doc["findings"]}
+    assert by_rule["continuation_stalled"]["state"] == "firing", by_rule["continuation_stalled"]
+    assert by_rule["goal_resume_failed"]["state"] == "firing", by_rule["goal_resume_failed"]
+    for rule in ("continuation_stalled", "goal_resume_failed"):
+        for item in by_rule[rule]["evidence"]:
+            resolve(doc, item["path"])
 
 
 def test_every_snapshot_state_is_in_the_enum(home: Path, tmp_path: Path) -> None:
@@ -343,3 +407,21 @@ def test_node_identity_drops_a_stale_code_sha(home: Path, tmp_path: Path) -> Non
     identity = snap.node["value"]
     assert identity["version"] is None
     assert identity["node_id"].endswith("|noversion")
+
+
+def test_snapshot_findings_default_to_firing_and_insufficient(home: Path, tmp_path: Path) -> None:
+    """§6: the published document must not flood ``findings`` with ok verdicts."""
+
+    from hermes_fleetwatch.core.config import Config
+    from hermes_fleetwatch.core.snapshot import collect_local
+
+    cfg = Config.from_mapping({"homes": [str(home)]})
+    snapshot = collect_local(cfg, tmp_root=tmp_path / "scratch", now=1_800_000_000)
+    node = snapshot if not hasattr(snapshot, "nodes") else snapshot.nodes[0]
+    doc = node.to_dict()
+    assert all(item["state"] != "ok" for item in doc["findings"])
+    assert doc["findings_ok_count"] >= 1
+
+    audit = node.to_dict(all_findings=True)
+    assert len(audit["findings"]) == len(node.findings)
+    assert any(item["state"] == "ok" for item in audit["findings"])
