@@ -121,6 +121,7 @@ def collect_dispatch_guard(
     worker_claims: list[dict[str, Any]] = []
     board_read_failures: list[dict[str, Any]] = []
     board_slugs: list[str] = []
+    truncated_events: list[dict[str, Any]] = []
     for board in boards:
         board_slugs.append(board.slug)
         data = read_board(
@@ -145,13 +146,26 @@ def collect_dispatch_guard(
             continue
         tasks = rows_of(data.tasks)
         events = rows_of(data.events)
+        events_state = data.events.get("state")
+        events_value = data.events.get("value")
+        if events_state in ("ok", "empty") and isinstance(events_value, dict):
+            if bool(events_value.get("truncated")):
+                truncated_events.append(
+                    {
+                        "board": board.slug,
+                        "limit": events_value.get("limit"),
+                        "total": events_value.get("total"),
+                    }
+                )
         evidence.extend(_claims_without_assign(board, tasks, events, node=node))
         auto_rows.extend(_auto_decomposed(board, tasks, since=read_at - max(0, int(since_s))))
         worker_claims.extend(_worker_claims(board, tasks, pid_alive=pid_alive, node=node))
-        _attach_parents(board, auto_rows, tmp_root=tmp_root)
+        _attach_parents(board, auto_rows, tasks, tmp_root=tmp_root)
 
     return {
-        "claim_without_assign": _claim_envelope(evidence, board_read_failures, read_at),
+        "claim_without_assign": _claim_envelope(
+            evidence, board_read_failures, read_at, truncated=truncated_events
+        ),
         "auto_decompose": _auto_envelope(auto_rows, board_read_failures, read_at),
         "worker_processes": _worker_envelope(
             worker_claims, board_slugs, board_read_failures, read_at=read_at
@@ -225,6 +239,7 @@ def _auto_decomposed(
                 "created_at": created,
                 "status": task.get("status"),
                 "parent_refs": [],
+                "parent_titles": [],
             }
         )
     rows.sort(key=lambda row: (row["created_at"] or 0, row["task_id"]))
@@ -234,6 +249,7 @@ def _auto_decomposed(
 def _attach_parents(
     board: BoardLocation,
     rows: list[dict[str, Any]],
+    tasks: list[dict[str, Any]],
     *,
     tmp_root: str | Path,
 ) -> None:
@@ -251,13 +267,26 @@ def _attach_parents(
     for parent, child in parents:
         if str(child) in wanted:
             links.setdefault(str(child), []).append(str(parent))
+    titles = {
+        str(task.get("id")): task.get("title")
+        for task in tasks
+        if isinstance(task.get("title"), str) and task.get("title")
+    }
     for row in rows:
         if row["board"] == board.slug:
-            row["parent_refs"] = sorted(links.get(row["task_id"], []))
+            parents = sorted(links.get(row["task_id"], []))
+            row["parent_refs"] = parents
+            # Parent titles come from the board task rows already in memory: the
+            # #auto-decompose:allowed exemption costs no extra read (DESIGN 5.7.2).
+            row["parent_titles"] = [titles[parent] for parent in parents if parent in titles]
 
 
 def _claim_envelope(
-    evidence: list[ClaimEvidence], failures: list[dict[str, Any]], read_at: int
+    evidence: list[ClaimEvidence],
+    failures: list[dict[str, Any]],
+    read_at: int,
+    *,
+    truncated: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     value = {
         "evidence": [
@@ -274,6 +303,25 @@ def _claim_envelope(
         "count": len(evidence),
         "board_failures": failures,
     }
+    if truncated:
+        # A truncated task_events read can hide the older half of a claim/assign
+        # sequence.  Reporting ok/empty from a partial history is the classic
+        # false-negative, so the channel degrades instead (DESIGN §3.2).
+        value["truncated"] = True
+        value["truncated_boards"] = truncated
+        return envelope(
+            "dispatch_guard.claim_without_assign",
+            value=value,
+            state="stale",
+            source="kanban task_events + task_runs",
+            reason=(
+                "task_events truncated at the row cap on "
+                + ", ".join(str(item.get("board")) for item in truncated)
+                + ": older claim/assign sequences may be missing, claims are not judged"
+            ),
+            code="E_STALE_BUDGET",
+            read_at=read_at,
+        )
     if failures and not evidence:
         return envelope(
             "dispatch_guard.claim_without_assign",
@@ -303,14 +351,32 @@ def _claim_envelope(
     )
 
 
+AUTO_DECOMPOSE_ALLOW_MARKER: Final = "#auto-decompose:allowed"
+
+
+def _auto_exempt(row: dict[str, Any]) -> bool:
+    titles = row.get("parent_titles")
+    if not isinstance(titles, list):
+        return False
+    return any(
+        AUTO_DECOMPOSE_ALLOW_MARKER in str(title).lower() for title in titles if title is not None
+    )
+
+
 def _auto_envelope(
     rows: list[dict[str, Any]], failures: list[dict[str, Any]], read_at: int
 ) -> dict[str, Any]:
+    exempted = [row for row in rows if _auto_exempt(row)]
     value = {
         "count": len(rows),
+        "exempted": len(exempted),
+        "effective_count": len(rows) - len(exempted),
         "first_20": rows[:20],
         "board_failures": failures,
-        "note": "tasks created_by=auto-decomposer in the window; expected zero (DESIGN §5.7)",
+        "note": (
+            "tasks created_by=auto-decomposer in the window, excluding children of a "
+            "parent whose title carries #auto-decompose:allowed (DESIGN §5.7)"
+        ),
     }
     if failures and not rows:
         return envelope(

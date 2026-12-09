@@ -1286,18 +1286,24 @@ def detect_n3(
             )
         )
     else:
-        count = churn_value.get("count")
-        count = count if isinstance(count, int) else 0
+        raw_count = churn_value.get("count")
+        count = raw_count if isinstance(raw_count, int) else 0
+        exempted = churn_value.get("exempted")
+        exempted = exempted if isinstance(exempted, int) else 0
+        effective = churn_value.get("effective_count")
+        if not isinstance(effective, int):
+            effective = count - exempted
         findings.append(
             _finding(
                 detector="N3",
                 rule="auto_decompose_churn",
                 severity="warning",
-                state="firing" if count > 0 else "ok",
+                state="firing" if effective > 0 else "ok",
                 node=node,
                 subject="auto_decompose",
                 evidence=[
                     ("dispatch_guard.auto_decompose.value.count", count),
+                    ("dispatch_guard.auto_decompose.value.exempted", exempted),
                     (
                         "dispatch_guard.auto_decompose.value.first_20",
                         churn_value.get("first_20", []),

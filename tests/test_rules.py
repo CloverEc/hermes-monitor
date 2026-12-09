@@ -1525,3 +1525,35 @@ def test_m2m4_cleanup_is_ok_when_nothing_vanished() -> None:
     )
     cleanup = by_rule(found, "worktree_abnormal_cleanup")
     assert [item.state for item in cleanup] == ["ok"]
+
+
+def test_m2m7_auto_decompose_churn_is_ok_when_every_child_is_exempt() -> None:
+    dispatch = {
+        "auto_decompose": envelope(
+            "dispatch.auto_decompose",
+            {
+                "count": 2,
+                "exempted": 2,
+                "effective_count": 0,
+                "first_20": [
+                    {
+                        "task_id": "c1",
+                        "board": "default",
+                        "parent_titles": ["#auto-decompose:allowed"],
+                    }
+                ],
+                "board_failures": [],
+            },
+        )
+    }
+    found = detect_n3(
+        node="n1",
+        boards={"default": board([task("t1")])},
+        dispatch_guard=dispatch,
+        thresholds=TH,
+        now=NOW,
+    )
+    churn = by_rule(found, "auto_decompose_churn")
+    assert [item.state for item in churn] == ["ok"]
+    paths = [item["path"] for item in churn[0].evidence]
+    assert "dispatch_guard.auto_decompose.value.exempted" in paths

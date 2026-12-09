@@ -282,7 +282,10 @@ def test_ps_failure_is_partial_not_fatal(tmp_path: Path, monkeypatch) -> None:
         statvfs=lambda _path: _vfs(),
         meminfo_path=_meminfo(tmp_path),
     )
-    assert out["resources.cpu"]["state"] == "ok"
+    # Known gateway pids but unreadable counters: unknown, never a vacuous ok or 0.0.
+    assert out["resources.cpu"]["state"] == "unknown"
+    assert out["resources.cpu"]["code"] == "E_PLATFORM_UNSUPPORTED"
+    assert out["resources.cpu"]["value"]["cpu_percent_total"] is None
     assert out["resources.cpu"]["value"]["partial"] is True
     assert "ps exited 1" in out["resources.cpu"]["value"]["proc_error"]
     assert out["resources.memory"]["value"]["gateway_rss_bytes"] is None

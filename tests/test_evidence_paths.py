@@ -233,7 +233,12 @@ def rich_document() -> dict[str, Any]:
         ),
         "auto_decompose": env(
             "dispatch.auto_decompose",
-            {"count": 1, "first_20": [{"task_id": "t1", "title": "x"}]},
+            {
+                "count": 1,
+                "exempted": 0,
+                "effective_count": 1,
+                "first_20": [{"task_id": "t1", "title": "x"}],
+            },
         ),
         "config_drift": env(
             "dispatch.config_drift",

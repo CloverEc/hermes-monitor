@@ -146,13 +146,28 @@ def _collect_cpu(
         "gateway_pids": list(pids),
         "gateway_pid_count": len(pids),
         "per_pid": per_pid,
-        "cpu_percent_total": round(sum(row["cpu_percent"] for row in stats), 2),
+        # Never publish 0.0 for "not measured": a numeric empty-as-health value is
+        # exactly what DESIGN §3.2 forbids.
+        "cpu_percent_total": (
+            None if proc_error is not None else round(sum(row["cpu_percent"] for row in stats), 2)
+        ),
         "partial": proc_error is not None,
     }
     reason = f"load {load[0]:.2f}/{load[1]:.2f}/{load[2]:.2f}; {len(pids)} live gateway pid(s)"
     if proc_error is not None:
         value["proc_error"] = proc_error
         reason += f"; per-pid cpu unreadable ({proc_error})"
+        if pids and not per_pid:
+            # Gateway pids are known but their counters are not: report unknown, never ok.
+            return envelope(
+                "resources.cpu",
+                value=value,
+                state="unknown",
+                source="os.getloadavg + " + " ".join(_PS_STATS_ARGV),
+                reason=reason + "; per-pid cpu is unknown, not zero",
+                code="E_PLATFORM_UNSUPPORTED",
+                read_at=read_at,
+            )
     return envelope(
         "resources.cpu",
         value=value,
