@@ -306,6 +306,11 @@ class BoardScope:
     a board that is not explicitly named here is never read, counted, or echoed, so a
     co-tenant's boards cannot leak into a snapshot by accident. ``exclude`` subtracts
     from the allowlist and wins over an include match.
+
+    "Echoed" covers request filters as well as data (m3s-M1): a tool that takes a ``board``
+    parameter suppresses the echoed slug when it is out of scope, so the response never
+    confirms that an out-of-scope board name was recognised — mirroring how
+    :func:`core.snapshot._safe_config` withholds an out-of-scope current-board pointer.
     """
 
     include: tuple[str, ...] = ()

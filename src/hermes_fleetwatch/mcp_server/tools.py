@@ -261,10 +261,20 @@ def status_document(
     echoed in ``value.filters``. There is deliberately no ``since`` here: status reads the
     present, so a time window is meaningless — history belongs to ``fleet_findings`` and the
     session tools, and a freshness floor would need an error code DESIGN §3.2 never defines.
+
+    A ``board`` filter that does not match ``boards.include`` is never echoed (RV-M1 R-B4-1,
+    m3s-M1): reflecting an out-of-scope slug back would confirm the caller's guess about a
+    board this scope may not read, so ``value.filters.board`` is null in that case — exactly
+    how :func:`core.snapshot._safe_config` suppresses an out-of-scope current-board pointer.
+    ``value.filters_note == "board_out_of_scope"`` keeps the two "no board filter" states
+    distinguishable: a requested filter that was denied is not the same as no filter at all.
     """
     scoped, reason = _scope_home(cfg, node)
     if scoped is None:
         return _refused("fleet.status", reason or "no home selected")
+    # Whether the caller asked for a board the scope cannot surface. Decided here (before the
+    # rows are built) so both the row inventory and the echo use the same answer.
+    board_denied = board is not None and not cfg.boards.matches(board)
     snapshot = _collect(scoped, tmp_root=tmp_root, now=now)
     rows: list[dict[str, Any]] = []
     for item in _nodes(snapshot):
@@ -299,20 +309,23 @@ def status_document(
     if effective_limit is not None:
         rows = rows[:effective_limit]
     state, code, why = _aggregate(snapshot)
+    value: dict[str, Any] = {
+        "nodes": rows,
+        "count": len(rows),
+        "filters": {
+            "node": node,
+            # An out-of-scope board is not echoed back (see the docstring); the marker below
+            # lets a caller tell "no filter" apart from "filter denied".
+            "board": None if board_denied else board,
+            "limit": effective_limit,
+            "truncated": truncated,
+        },
+    }
+    if board_denied:
+        value["filters_note"] = "board_out_of_scope"
     return envelope(
         "fleet.status",
-        value=_redactor(cfg)(
-            {
-                "nodes": rows,
-                "count": len(rows),
-                "filters": {
-                    "node": node,
-                    "board": board,
-                    "limit": effective_limit,
-                    "truncated": truncated,
-                },
-            }
-        ),
+        value=_redactor(cfg)(value),
         state=state,
         code=code,
         reason=why or "",

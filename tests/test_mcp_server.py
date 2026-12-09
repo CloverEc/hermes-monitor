@@ -231,8 +231,9 @@ def test_findings_document_shape(cfg: Config, tmp_path: Path) -> None:
     assert isinstance(value["findings"], list)
 
 
-def test_status_applies_and_echoes_board_since_and_limit(cfg: Config, tmp_path: Path) -> None:
-    """§6.3 common params: board/since/limit are answered, and the answer says so."""
+def test_status_applies_and_echoes_board_since_and_limit(home: Home, tmp_path: Path) -> None:
+    """§6.3 common params: an *in-scope* board (plus limit) is answered, and the answer says so."""
+    cfg = Config.from_mapping({"homes": [str(home.root)], "boards": {"include": ["kanban-x"]}})
     _, payload, _ = _call(cfg, "fleet_status", {"board": "kanban-x", "limit": 1}, tmp_path)
     assert payload["signal"] == "fleet.status"
     value = payload["value"]
@@ -242,7 +243,40 @@ def test_status_applies_and_echoes_board_since_and_limit(cfg: Config, tmp_path: 
         "limit": 1,
         "truncated": False,
     }
+    assert "filters_note" not in value  # in-scope: no denial marker
     assert all(row["boards"] == [] for row in value["nodes"])
+
+
+def test_status_out_of_scope_board_filter_is_not_echoed(home: Home, tmp_path: Path) -> None:
+    """m3s-M1 / RV-M1 R-B4-1: a denied board filter is never echoed, only marked.
+
+    The filter names a board outside ``boards.include``; the response must not carry that
+    slug anywhere (echo, reason, source, rows), must not surface foreign board data, and
+    must still tell a machine that a filter was requested-but-denied (not "no filter").
+    """
+    denied = "alpha-seek"
+    cfg = Config.from_mapping({"homes": [str(home.root)], "boards": {"include": ["hermes-maint"]}})
+    is_error, payload, text = _call(cfg, "fleet_status", {"board": denied}, tmp_path)
+    assert is_error is False
+    assert payload["signal"] == "fleet.status"
+    value = payload["value"]
+    # Never echoed: the name appears nowhere in the serialized envelope.
+    assert denied not in json.dumps(payload, sort_keys=True)
+    assert denied not in text
+    assert value["filters"]["board"] is None
+    # Machine-visible marker distinguishes "filter denied" from "no filter requested".
+    assert value["filters_note"] == "board_out_of_scope"
+    # And zero foreign board data was read.
+    assert [row["boards"] for row in value["nodes"]] == [[] for _ in value["nodes"]]
+
+
+def test_status_no_board_filter_has_no_denial_marker(home: Home, tmp_path: Path) -> None:
+    """The reverse of m3s-M1: omitting ``board`` is not a denial and echoes no marker."""
+    cfg = Config.from_mapping({"homes": [str(home.root)], "boards": {"include": ["hermes-maint"]}})
+    _, payload, _ = _call(cfg, "fleet_status", {}, tmp_path)
+    value = payload["value"]
+    assert value["filters"]["board"] is None
+    assert "filters_note" not in value
 
 
 def test_status_does_not_offer_a_history_window(cfg: Config) -> None:
