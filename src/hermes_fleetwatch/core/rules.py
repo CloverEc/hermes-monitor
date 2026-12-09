@@ -207,6 +207,28 @@ def _age(value: Any, now: int) -> int | None:
     return None
 
 
+#: DESIGN §4.1 aggressive matrix [RV-M2 M2-M5]: under ``thresholds.aggressive`` the
+#: heartbeat/claim windows shrink to the dispatcher's own aggressive stale-heartbeat
+#: gap (``kanban_db_dispatch._STALE_HEARTBEAT_GAP_SECONDS`` is 3600 s normally and
+#: 180 s only when the dispatcher runs aggressive).
+AGGRESSIVE_STALE_HEARTBEAT_S: Final = 180
+#: DESIGN §5.7: block kinds that legitimately park a task until a human/peer acts, so
+#: their age must never read as "stuck".
+AWAITING_BLOCK_KINDS: Final = frozenset({"needs_input", "dependency", "waiting", "peer"})
+#: DESIGN §5.5 [RV-M2]: kanban `done` retention before a workspace is collectable.
+DONE_RETENTION_DAYS: Final = 7
+
+
+def _heartbeat_stale_s(thresholds: ThresholdsCfg) -> int:
+    """Effective claim-heartbeat staleness window (§4.1 aggressive override)."""
+    return AGGRESSIVE_STALE_HEARTBEAT_S if thresholds.aggressive else thresholds.heartbeat_stale_s
+
+
+def _claim_stale_s(thresholds: ThresholdsCfg) -> int:
+    """Effective dispatcher claim-staleness window (§4.1 aggressive override)."""
+    return AGGRESSIVE_STALE_HEARTBEAT_S if thresholds.aggressive else thresholds.claim_stale_s
+
+
 # --- N1: unresponsive workers -------------------------------------------------------
 
 
@@ -280,8 +302,15 @@ def detect_n1(
             )
             continue
         alive = worker.get("alive") is True
-        stale = heartbeat_age > thresholds.heartbeat_stale_s
-        if alive and not stale:
+        stale = heartbeat_age > _heartbeat_stale_s(thresholds)
+        if not thresholds.worker_pid_trust:
+            # §6.4: pid probe is untrusted (e.g. containers share a pid NS) so only the
+            # heartbeat decides; an alive=False probe is not evidence of death.
+            if stale:
+                state, reason = "firing", "claim heartbeat older than heartbeat_stale_s"
+            else:
+                state, reason = "ok", ""
+        elif alive and not stale:
             state, reason = "ok", ""
         elif stale and not alive:
             state, reason = "firing", "worker pid not alive and claim heartbeat stale"
@@ -346,6 +375,45 @@ def detect_n1(
                 )
             )
 
+    claim_window = _claim_stale_s(thresholds)
+    for slug, rows in by_board.items():
+        for index, row in enumerate(rows):
+            if str(row.get("status") or "") not in LIVE_TASK_STATUSES:
+                continue
+            if not row.get("claim_lock"):
+                continue
+            heartbeat_age = _age(row.get("last_heartbeat_at"), now)
+            if heartbeat_age is None:
+                continue  # missing heartbeat: worker_stalled already reports insufficient
+            findings.append(
+                _finding(
+                    detector="N1",
+                    rule="claim_overdue",
+                    severity="warning",
+                    state="firing" if heartbeat_age > claim_window else "ok",
+                    node=node,
+                    board=slug,
+                    subject=f"task:{row.get('id')}",
+                    evidence=[
+                        (
+                            f"boards.{slug}.tasks.value.rows[{index}].last_heartbeat_at",
+                            row.get("last_heartbeat_at"),
+                        ),
+                        (
+                            f"boards.{slug}.tasks.value.rows[{index}].claim_lock",
+                            row.get("claim_lock"),
+                        ),
+                    ],
+                    reason=(
+                        "claim heartbeat older than the claim-staleness window; the dispatcher "
+                        "may reclaim this claim (DESIGN §4.1)"
+                        if heartbeat_age > claim_window
+                        else ""
+                    ),
+                    now=now,
+                )
+            )
+
     goal_rows = _rows(goals)
     if _unreadable(goals):
         findings.append(
@@ -368,7 +436,7 @@ def detect_n1(
                 isinstance(worker, dict)
                 and worker.get("alive") is True
                 and (_age(worker.get("last_heartbeat_at"), now) or 10**9)
-                <= thresholds.heartbeat_stale_s
+                <= _heartbeat_stale_s(thresholds)
                 for worker in workers
             )
         for row in goal_rows:
@@ -427,8 +495,10 @@ def detect_n2(
     cron: dict[str, Any],
     thresholds: ThresholdsCfg,
     now: int,
+    boards: dict[str, dict[str, Any]] | None = None,
+    task_rows: dict[str, list[dict[str, Any]]] | None = None,
 ) -> list[Finding]:
-    """Goal/loop stall, wait-barrier expiry and silent cron ticker."""
+    """Goal/loop stall, wait-barrier expiry, blocked staleness and silent cron ticker."""
     findings: list[Finding] = []
 
     goal_rows = _rows(goals)
@@ -534,7 +604,7 @@ def detect_n2(
             )
         )
     elif loop_rows is not None:
-        for row in loop_rows:
+        for loop_index, row in enumerate(loop_rows):
             if str(row.get("status") or "") != "running":
                 continue
             age = row.get("next_due_age_s")
@@ -563,6 +633,71 @@ def detect_n2(
                 )
             )
 
+            max_ticks = row.get("max_ticks")
+            ticks_used = row.get("ticks_used")
+            if isinstance(max_ticks, int) and isinstance(ticks_used, int) and max_ticks > 0:
+                findings.append(
+                    _finding(
+                        detector="N2",
+                        rule="loop_exhausted",
+                        severity="warning",
+                        state="firing" if ticks_used >= max_ticks else "ok",
+                        node=node,
+                        profile=row.get("profile"),
+                        subject=str(row.get("key") or "loop:?"),
+                        evidence=[
+                            (f"loops.value.rows[{loop_index}].ticks_used", ticks_used),
+                            (f"loops.value.rows[{loop_index}].max_ticks", max_ticks),
+                        ],
+                        reason=(
+                            "loop has consumed its whole tick budget (max_ticks) and will stop "
+                            "ticking (DESIGN §5.4 loop bounds)"
+                            if ticks_used >= max_ticks
+                            else ""
+                        ),
+                        now=now,
+                    )
+                )
+
+    blocked_rows = _task_rows(boards or {}, task_rows)
+    for slug, rows in blocked_rows.items():
+        for index, row in enumerate(rows):
+            if str(row.get("status") or "") != "blocked":
+                continue
+            if str(row.get("block_kind") or "") in AWAITING_BLOCK_KINDS:
+                continue
+            age = _age(row.get("created_at"), now)
+            if age is None:
+                continue
+            findings.append(
+                _finding(
+                    detector="N2",
+                    rule="stuck_in_blocked",
+                    severity="warning",
+                    state="firing" if age > thresholds.blocked_stale_s else "ok",
+                    node=node,
+                    board=slug,
+                    subject=f"task:{row.get('id')}",
+                    evidence=[
+                        (
+                            f"boards.{slug}.tasks.value.rows[{index}].created_at",
+                            row.get("created_at"),
+                        ),
+                        (
+                            f"boards.{slug}.tasks.value.rows[{index}].block_kind",
+                            row.get("block_kind"),
+                        ),
+                    ],
+                    reason=(
+                        "task has been blocked beyond blocked_stale_s without waiting on a "
+                        "human/peer block kind (DESIGN §5.7)"
+                        if age > thresholds.blocked_stale_s
+                        else ""
+                    ),
+                    now=now,
+                )
+            )
+
     cron_value = _value(cron)
     if _unreadable(cron):
         findings.append(
@@ -579,7 +714,9 @@ def detect_n2(
             )
         )
     elif cron_value is not None:
-        for row in cron_value.get("cron", []) if isinstance(cron_value.get("cron"), list) else []:
+        for cron_index, row in enumerate(
+            cron_value.get("cron", []) if isinstance(cron_value.get("cron"), list) else []
+        ):
             if not isinstance(row, dict) or row.get("exists") is False:
                 continue
             profile = row.get("profile")
@@ -589,8 +726,8 @@ def detect_n2(
             age = ticker.get("content_age_s")
             if not isinstance(age, int):
                 state, reason = "insufficient_evidence", "ticker heartbeat age unreadable"
-            elif age > thresholds.loop_ticker_s:
-                state, reason = "firing", "cron ticker heartbeat silent beyond loop_ticker_s"
+            elif age > thresholds.ticker_silent_s:
+                state, reason = "firing", "cron ticker heartbeat silent beyond ticker_silent_s"
             else:
                 state, reason = "ok", ""
             findings.append(
@@ -603,8 +740,14 @@ def detect_n2(
                     profile=profile,
                     subject=f"profile:{profile or '<root>'}",
                     evidence=[
-                        ("state.cron.value.cron.ticker_heartbeat.content_age_s", age),
-                        ("thresholds.loop_ticker_s", thresholds.loop_ticker_s),
+                        (
+                            f"cron.value.cron[{cron_index}].ticker_heartbeat.content_age_s",
+                            age,
+                        ),
+                        (
+                            f"cron.value.cron[{cron_index}].ticker_heartbeat.exists",
+                            ticker.get("exists"),
+                        ),
                     ],
                     reason=reason,
                     now=now,

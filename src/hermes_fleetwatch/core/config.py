@@ -89,13 +89,20 @@ class ThresholdsCfg:
     #: DESIGN §5.4/§6.4: loop ticker heartbeat silence bound (Hermes' own staleness).
     loop_ticker_s: int = 200
     cron_heartbeat_s: int = 200
+    #: DESIGN §5.5 [RV-M2 M2-M5]: cron ticker heartbeat silence bound (its own key).
+    ticker_silent_s: int = 200
     #: DESIGN §5.4: `_MAX_BARRIER_WAIT_S` — longest legitimate wait-barrier.
     barrier_wait_s: int = 1800
     #: DESIGN §5.4: `waiting_until` past + this grace before `wait_barrier_expired`.
     barrier_grace_s: int = 120
     resume_grace_polls: int = 2
     goal_wait_timeout_s: int = 3600
-    stuck_blocked_h: int = 24
+    #: DESIGN §6.4 [RV-M2 M2-M5]: fire `spawn_failed` once a task's consecutive
+    #: failed/crashed runs reach this count (kanban `failure_limit`).
+    failure_limit: int = 2
+    #: DESIGN §5.7 [RV-M2 M2-M5]: a task blocked this long, where the block kind is
+    #: not an explicit await of a human/peer, is stuck. Supersedes `stuck_blocked_h`.
+    blocked_stale_s: int = 86_400
     aggressive: bool = False
     orphan_retention_override_days: int | None = None
     reclaim_storm_per_10min: int = 5
@@ -112,11 +119,13 @@ class ThresholdsCfg:
             "goal_stall_s": self.goal_stall_s,
             "loop_ticker_s": self.loop_ticker_s,
             "cron_heartbeat_s": self.cron_heartbeat_s,
+            "ticker_silent_s": self.ticker_silent_s,
             "barrier_wait_s": self.barrier_wait_s,
             "barrier_grace_s": self.barrier_grace_s,
             "resume_grace_polls": self.resume_grace_polls,
             "goal_wait_timeout_s": self.goal_wait_timeout_s,
-            "stuck_blocked_h": self.stuck_blocked_h,
+            "failure_limit": self.failure_limit,
+            "blocked_stale_s": self.blocked_stale_s,
             "aggressive": self.aggressive,
             "orphan_retention_override_days": self.orphan_retention_override_days,
             "reclaim_storm_per_10min": self.reclaim_storm_per_10min,
@@ -326,11 +335,13 @@ _THRESHOLD_KEYS: Final = (
     "goal_stall_s",
     "loop_ticker_s",
     "cron_heartbeat_s",
+    "ticker_silent_s",
     "barrier_wait_s",
     "barrier_grace_s",
     "resume_grace_polls",
     "goal_wait_timeout_s",
-    "stuck_blocked_h",
+    "failure_limit",
+    "blocked_stale_s",
     "aggressive",
     "orphan_retention_override_days",
     "reclaim_storm_per_10min",

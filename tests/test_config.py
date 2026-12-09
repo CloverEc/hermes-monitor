@@ -71,7 +71,9 @@ def test_rule_thresholds_match_design_section_6_4() -> None:
     assert cfg.thresholds.cron_heartbeat_s == 200
     assert cfg.thresholds.barrier_wait_s == 1800
     assert cfg.thresholds.barrier_grace_s == 120
-    assert cfg.thresholds.stuck_blocked_h == 24
+    assert cfg.thresholds.ticker_silent_s == 200
+    assert cfg.thresholds.blocked_stale_s == 86_400
+    assert cfg.thresholds.failure_limit == 2
     assert cfg.thresholds.aggressive is False
 
 

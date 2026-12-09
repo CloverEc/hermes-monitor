@@ -7,6 +7,7 @@ synthetic Hermes home. ``tests/test_findings_cli.py`` covers the end-to-end path
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Any
 
 from hermes_fleetwatch.core.config import ThresholdsCfg
@@ -865,3 +866,134 @@ def test_every_finding_carries_evidence_paths() -> None:
     for item in found:
         assert item.evidence
         assert all(entry["path"] and "value" in entry for entry in item.evidence)
+
+
+# --- M2-M5: every threshold changes detection behaviour -----------------------------
+
+
+def test_m2m5_aggressive_shrinks_worker_heartbeat_window() -> None:
+    stale_worker = dispatch([worker(last_heartbeat_at=NOW - 1000)])
+    calm = detect_n1(
+        node="n1",
+        boards={"default": board([task("t1")])},
+        dispatch_guard=stale_worker,
+        goals=goals([]),
+        thresholds=TH,
+        now=NOW,
+    )
+    aggressive = detect_n1(
+        node="n1",
+        boards={"default": board([task("t1")])},
+        dispatch_guard=stale_worker,
+        goals=goals([]),
+        thresholds=replace(TH, aggressive=True),
+        now=NOW,
+    )
+    assert by_rule(calm, "worker_stalled")[0].state == "ok"
+    assert by_rule(aggressive, "worker_stalled")[0].state == "firing"
+
+
+def test_m2m5_claim_overdue_uses_claim_stale_s_and_aggressive_override() -> None:
+    rows = [
+        task(
+            "t1",
+            claim_lock="host:1",
+            last_heartbeat_at=NOW - 1000,
+        )
+    ]
+    calm = detect_n1(
+        node="n1",
+        boards={"default": board(rows)},
+        dispatch_guard=dispatch([]),
+        goals=goals([]),
+        thresholds=TH,
+        now=NOW,
+    )
+    aggressive = detect_n1(
+        node="n1",
+        boards={"default": board(rows)},
+        dispatch_guard=dispatch([]),
+        goals=goals([]),
+        thresholds=replace(TH, aggressive=True),
+        now=NOW,
+    )
+    assert by_rule(calm, "claim_overdue")[0].state == "ok"
+    assert by_rule(aggressive, "claim_overdue")[0].state == "firing"
+
+
+def test_m2m5_claim_overdue_fires_past_default_window() -> None:
+    found = detect_n1(
+        node="n1",
+        boards={
+            "default": board([task("t1", claim_lock="host:1", last_heartbeat_at=NOW - 20_000)])
+        },
+        dispatch_guard=dispatch([]),
+        goals=goals([]),
+        thresholds=TH,
+        now=NOW,
+    )
+    assert by_rule(found, "claim_overdue")[0].state == "firing"
+
+
+def test_m2m5_loop_exhausted_fires_at_tick_budget() -> None:
+    found = detect_n2(
+        node="n1",
+        goals=goals([]),
+        loops=loops([loop(ticks_used=5, max_ticks=5)]),
+        cron=cron([]),
+        thresholds=TH,
+        now=NOW,
+    )
+    assert by_rule(found, "loop_exhausted")[0].state == "firing"
+
+
+def test_m2m5_loop_exhausted_ok_below_budget() -> None:
+    found = detect_n2(
+        node="n1",
+        goals=goals([]),
+        loops=loops([loop(ticks_used=1, max_ticks=5)]),
+        cron=cron([]),
+        thresholds=TH,
+        now=NOW,
+    )
+    assert by_rule(found, "loop_exhausted")[0].state == "ok"
+
+
+def test_m2m5_stuck_in_blocked_skips_awaiting_block_kinds() -> None:
+    rows = [
+        task("t1", status="blocked", block_kind=None, created_at=NOW - 90_000),
+        task("t2", status="blocked", block_kind="needs_input", created_at=NOW - 90_000),
+    ]
+    found = detect_n2(
+        node="n1",
+        goals=goals([]),
+        loops=loops([]),
+        cron=cron([]),
+        thresholds=TH,
+        now=NOW,
+        boards={"default": board(rows)},
+    )
+    stuck = by_rule(found, "stuck_in_blocked")
+    assert [(item.subject, item.state) for item in stuck] == [("task:t1", "firing")]
+
+
+def test_m2m5_ticker_silent_honours_ticker_silent_s() -> None:
+    row = cron_row(ticker_heartbeat={"exists": True, "content_age_s": 300})
+    default = detect_n2(
+        node="n1",
+        goals=goals([]),
+        loops=loops([]),
+        cron=cron([row]),
+        thresholds=TH,
+        now=NOW,
+    )
+    relaxed = detect_n2(
+        node="n1",
+        goals=goals([]),
+        loops=loops([]),
+        cron=cron([row]),
+        thresholds=replace(TH, ticker_silent_s=600),
+        now=NOW,
+    )
+    assert by_rule(default, "ticker_silent")[0].state == "firing"
+    assert by_rule(relaxed, "ticker_silent")[0].state == "ok"
