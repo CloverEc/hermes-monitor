@@ -745,7 +745,7 @@ def test_n4_referenced_workspace_is_ok() -> None:
 
 
 def test_m2m5_workspace_of_a_task_done_beyond_retention_is_an_orphan() -> None:
-    # DESIGN §5.8: done/archived beyond `done_sub_retention_days` (default 7) is an
+    # DESIGN §5.8: done/archived beyond `done_sub_retention_days` (default 30) is an
     # orphan even though the task row still references the path.
     boards = worktrees(
         [
@@ -760,19 +760,19 @@ def test_m2m5_workspace_of_a_task_done_beyond_retention_is_an_orphan() -> None:
     )
     rows = {
         "default": [
-            task("t1", status="done", workspace_path="/ws/t1", completed_at=NOW - 8 * 86_400)
+            task("t1", status="done", workspace_path="/ws/t1", completed_at=NOW - 31 * 86_400)
         ]
     }
     found = detect_n4(node="n1", worktrees=boards, task_rows=rows, thresholds=TH, now=NOW)
     orphan = by_rule(found, "worktree_orphan")[0]
     assert orphan.state == "firing"
-    assert "finished more than 7d ago" in orphan.reason
+    assert "finished more than 30d ago" in orphan.reason
 
     kept = detect_n4(
         node="n1",
         worktrees=boards,
         task_rows=rows,
-        thresholds=replace(TH, orphan_retention_override_days=30),
+        thresholds=replace(TH, orphan_retention_override_days=90),
         now=NOW,
     )
     assert by_rule(kept, "worktree_orphan")[0].state == "ok"

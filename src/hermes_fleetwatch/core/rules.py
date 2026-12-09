@@ -229,8 +229,11 @@ AGGRESSIVE_STALE_HEARTBEAT_S: Final = 180
 #: DESIGN §5.7: block kinds that legitimately park a task until a human/peer acts, so
 #: their age must never read as "stuck".
 AWAITING_BLOCK_KINDS: Final = frozenset({"needs_input", "dependency", "waiting", "peer"})
-#: DESIGN §5.5 [RV-M2]: kanban `done` retention before a workspace is collectable.
-DONE_RETENTION_DAYS: Final = 7
+#: DESIGN §5.8 [RV-M2]: kanban `done` retention before a workspace reads as orphan.
+#: Default matches upstream `kanban.done_sub_retention_days` (30; verified 2026-12-09 in
+#: `hermes_cli/config_defaults.py` and `gateway/kanban_watchers_common.py`, which fails
+#: safe to 30). A board may override it per board.json.
+DONE_RETENTION_DAYS: Final = 30
 
 
 def _heartbeat_stale_s(thresholds: ThresholdsCfg) -> int:
