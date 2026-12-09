@@ -74,11 +74,11 @@ without moving finding severity.
 
 ## Where it lives
 
-- Verdict machine and row assembly: `core/ops_view.py` — R0 at :454/:478, R1 at :505,
-  R2 at :574, R3 at :605, R4 at :659/:679, R5 at :695, `_backed_wait` at :416,
-  `_last_activity` at :967, `_agent_row` at :986, gateway projection at :159.
+- Verdict machine and row assembly: `core/ops_view.py` — R0 at :449/:473, R1 at :500,
+  R2 at :569, R3 at :600, R4 at :654/:674, R5 at :690, `_backed_wait` at :411,
+  `_last_activity` at :963, `_agent_row` at :982, gateway projection at :159.
 - Row wiring: `mcp_server/tools.py` — `build_ops_view` call at :316, new keys at :317-325.
 - Threshold defaults: `core/config.py` :143-147, `to_dict` at :170-172, allow-list at
-  :462-464.
+  :459-464.
 - Envelope-legal reason codes: `core/__init__.py` `ERROR_STATES`; row-only codes (including
   the `stalled` outcomes) live in `core.ops_view.AGENT_REASON_CODES`.
