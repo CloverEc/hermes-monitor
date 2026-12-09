@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Any, Final
 
 from .config import ThresholdsCfg
-from .dispatch_guard import DRIFT_KEYS
+from .dispatch_guard import DRIFT_KEYS, RETENTION_KEY
 from .evidence import join
 
 __all__ = [
@@ -1550,6 +1550,26 @@ def _detect_dispatch_events(
 # --- N4: worktree integrity ---------------------------------------------------------
 
 
+def _kanban_retention_days(dispatch_guard: dict[str, Any]) -> int | None:
+    """Home-level ``kanban.done_sub_retention_days`` from the collected config section.
+
+    Upstream keeps retention in the per-home kanban config
+    (``gateway/kanban_watchers_common.py:_gc_retention_days``: default 30, 0 disables,
+    fails safe to 30), not on board rows. Effective config wins over file values.
+    """
+    env = dispatch_guard.get("config_drift") if isinstance(dispatch_guard, dict) else None
+    value = _value(env)
+    if not isinstance(value, dict):
+        return None
+    for source in ("effective_values", "file_values"):
+        section = value.get(source)
+        if isinstance(section, dict):
+            days = section.get(RETENTION_KEY)
+            if isinstance(days, int) and not isinstance(days, bool):
+                return days
+    return None
+
+
 def detect_n4(
     *,
     node: str,
@@ -1558,6 +1578,7 @@ def detect_n4(
     thresholds: ThresholdsCfg,
     now: int,
     previous: dict[str, Any] | None = None,
+    config_retention_days: int | None = None,
 ) -> list[Finding]:
     """Lost/orphan/abnormal worktrees and stale git registry entries."""
     findings: list[Finding] = []
@@ -1642,15 +1663,18 @@ def detect_n4(
 
         # DESIGN §5.8: a dir whose owning task finished longer ago than the retention
         # window is an orphan too — `kanban gc` should already have reclaimed it.
-        # Board value wins, then the operator override, then the built-in default.
+        # Upstream keeps retention in the home `kanban:` config (default 30; 0 disables;
+        # gateway/kanban_watchers_common.py:_gc_retention_days), never on board rows.
+        # Operator override wins, then the collected home config, then the built-in default.
         retention_days = thresholds.orphan_retention_override_days
         if retention_days is None:
-            board_retention = board_row.get("done_sub_retention_days")
             retention_days = (
-                board_retention
-                if isinstance(board_retention, int) and not isinstance(board_retention, bool)
+                config_retention_days
+                if isinstance(config_retention_days, int)
+                and not isinstance(config_retention_days, bool)
                 else DONE_RETENTION_DAYS
             )
+        retention_disabled = retention_days <= 0  # 0 (or negative) disables, upstream parity
         retention_s = max(retention_days, 0) * 86_400
         owner_rows: dict[str, list[tuple[int, dict[str, Any]]]] = {}
         for owner_index, owner in enumerate(rows):
@@ -1675,7 +1699,10 @@ def detect_n4(
                 if age is not None:
                     owner_ages.append(age)
             expired_retention = (
-                not retained_by_live_task and bool(owner_ages) and min(owner_ages) > retention_s
+                not retention_disabled
+                and not retained_by_live_task
+                and bool(owner_ages)
+                and min(owner_ages) > retention_s
             )
             if path in referenced and not expired_retention:
                 findings.append(
@@ -2028,6 +2055,7 @@ def evaluate_findings(
             thresholds=thresholds,
             now=now,
             previous=previous_worktrees,
+            config_retention_days=_kanban_retention_days(dispatch_guard),
         ),
     ]
     return [finding.to_dict() for finding in _dedupe(findings)]

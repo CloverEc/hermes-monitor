@@ -785,7 +785,6 @@ def test_m2m5_workspace_of_a_recent_done_task_is_ok() -> None:
             [
                 tw_board(
                     workspaces=[{"name": "t1", "path": "/ws/t1", "exists": True}],
-                    done_sub_retention_days=7,
                 )
             ]
         ),
@@ -794,8 +793,98 @@ def test_m2m5_workspace_of_a_recent_done_task_is_ok() -> None:
         },
         thresholds=TH,
         now=NOW,
+        config_retention_days=7,
     )
     assert by_rule(found, "worktree_orphan")[0].state == "ok"
+
+
+def _retention_home() -> dict[str, Any]:
+    return worktrees(
+        [
+            tw_board(
+                workspaces=[{"name": "t1", "path": "/ws/t1", "exists": True}],
+            )
+        ]
+    )
+
+
+def _retention_rows(age_days: int) -> dict[str, list[dict[str, Any]]]:
+    return {
+        "default": [
+            task("t1", status="done", workspace_path="/ws/t1", completed_at=NOW - age_days * 86_400)
+        ]
+    }
+
+
+def test_m2e_retention_reads_home_config_days_and_discriminates_default() -> None:
+    # [RV-M2 M2e] home kanban config (not board rows) drives the window: 7d config
+    # fires on a 10-day-old dir that the 30d built-in default keeps.
+    boards = _retention_home()
+    fired = detect_n4(
+        node="n1",
+        worktrees=boards,
+        task_rows=_retention_rows(10),
+        thresholds=TH,
+        now=NOW,
+        config_retention_days=7,
+    )
+    assert by_rule(fired, "worktree_orphan")[0].state == "firing"
+    kept = detect_n4(
+        node="n1",
+        worktrees=boards,
+        task_rows=_retention_rows(10),
+        thresholds=TH,
+        now=NOW,
+    )
+    assert by_rule(kept, "worktree_orphan")[0].state == "ok"
+
+
+def test_m2e_retention_zero_disables_the_judgment() -> None:
+    # upstream `_gc_retention_days`: 0 disables the sweep ⇒ no retention firing ever.
+    found = detect_n4(
+        node="n1",
+        worktrees=_retention_home(),
+        task_rows=_retention_rows(400),
+        thresholds=TH,
+        now=NOW,
+        config_retention_days=0,
+    )
+    assert by_rule(found, "worktree_orphan")[0].state == "ok"
+
+
+def test_m2e_operator_override_wins_over_home_config() -> None:
+    found = detect_n4(
+        node="n1",
+        worktrees=_retention_home(),
+        task_rows=_retention_rows(2),
+        thresholds=replace(TH, orphan_retention_override_days=1),
+        now=NOW,
+        config_retention_days=30,
+    )
+    assert by_rule(found, "worktree_orphan")[0].state == "firing"
+
+
+def test_m2e_retention_helper_reads_collected_dispatch_guard() -> None:
+    from hermes_fleetwatch.core.rules import _kanban_retention_days
+
+    dg = {
+        "config_drift": envelope(
+            "dispatch_guard.config_drift",
+            {
+                "file_values": {"done_sub_retention_days": 21},
+                "effective_values": {"done_sub_retention_days": 7},
+            },
+        )
+    }
+    assert _kanban_retention_days(dg) == 7
+    file_only = {
+        "config_drift": envelope(
+            "dispatch_guard.config_drift", {"file_values": {"done_sub_retention_days": 21}}
+        )
+    }
+    assert _kanban_retention_days(file_only) == 21
+    assert _kanban_retention_days({}) is None
+    assert _kanban_retention_days(dg | {"config_drift": None}) is None
 
 
 def test_n4_lost_workspace_for_running_task_fires_error() -> None:

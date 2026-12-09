@@ -197,6 +197,19 @@ def test_config_drift_reads_only_kanban_block(home: Path, tmp_path: Path) -> Non
     assert "this_section" not in str(value)
 
 
+def test_parse_kanban_block_collects_retention_key(tmp_path: Path) -> None:
+    # [RV-M2 M2e] the retention key rides along in collection but is never drift-judged.
+    config = tmp_path / "config.yaml"
+    config.write_text(
+        "kanban:\n  auto_decompose: true\n  done_sub_retention_days: 14\n",
+        encoding="utf-8",
+    )
+    values, error, absent = parse_kanban_block(config)
+    assert error is None
+    assert absent is False
+    assert values == {"auto_decompose": True, "done_sub_retention_days": 14}
+
+
 def test_parse_kanban_block_refuses_other_sections(tmp_path: Path) -> None:
     config = tmp_path / "config.yaml"
     config.write_text(

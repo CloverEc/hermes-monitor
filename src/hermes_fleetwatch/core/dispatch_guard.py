@@ -61,9 +61,12 @@ DRIFT_KEYS: Final[tuple[str, ...]] = (
 )
 
 _BOARD_ENV: Final = "HERMES_KANBAN_BOARD"
+RETENTION_KEY: Final = "done_sub_retention_days"  # collected for §5.8; never drift-judged
 _KANBAN_HEADER_RE: Final = re.compile(r"^kanban:\s*(?:#.*)?$")
 _KEY_RE: Final = re.compile(
-    r"^(?P<indent>\s+)(?P<key>" + "|".join(DRIFT_KEYS) + r")\s*:\s*(?P<value>.*?)\s*$"
+    r"^(?P<indent>\s+)(?P<key>"
+    + "|".join((*DRIFT_KEYS, RETENTION_KEY))
+    + r")\s*:\s*(?P<value>.*?)\s*$"
 )
 
 
@@ -674,7 +677,9 @@ def collect_dispatch_config(
             raw = get_config()
             section = raw.get("kanban") if isinstance(raw, Mapping) else None
             if isinstance(section, Mapping):
-                effective = {key: section[key] for key in DRIFT_KEYS if key in section}
+                effective = {
+                    key: section[key] for key in (*DRIFT_KEYS, RETENTION_KEY) if key in section
+                }
         except Exception as exc:  # plugin getter is outside our trust boundary
             effective_error = f"get_config failed: {exc}"
 
@@ -718,9 +723,10 @@ def collect_dispatch_config(
 def parse_kanban_block(path: Path) -> tuple[dict[str, Any], str | None, bool]:
     """Return ``(values, error, absent)`` for the ``kanban:`` block of ``path``.
 
-    Only the four DRIFT_KEYS are recognized; once the block ends the parser stops and
-    never touches another section. Values are parsed as bool/int when they look like
-    one, otherwise kept as raw strings for M2 to judge.
+    Only DRIFT_KEYS plus RETENTION_KEY are recognized; once the block ends the parser
+    stops and never touches another section. Values are parsed as bool/int when they
+    look like one, otherwise kept as raw strings for M2 to judge. RETENTION_KEY is
+    collection-only context for §5.8 retention; it is never drift-judged.
     """
     try:
         text = path.read_text(encoding="utf-8")
