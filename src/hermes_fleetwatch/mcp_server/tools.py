@@ -295,10 +295,10 @@ def status_document(
             # ``items`` key, so the pre-m31 builder only ever produced ``[]``. The state
             # field is emitted alongside so an empty list is never mistaken for a
             # verified-empty inventory: ``ok``/``empty`` mean the list is the collector's
-            # answer, anything else means the section could not be read (the row's
-            # ``state``/``unreachable`` counters carry the same fact, as they do for
-            # ``boards``, whose inventory is likewise empty when its envelopes are
-            # unreachable).
+            # answer, anything else means the section could not be read. (``boards`` is not
+            # analogous: its slugs come from directory enumeration, so its inventory stays
+            # populated even when a board's envelopes are unreachable — the unknown there is
+            # carried by the row's ``state``/``unreachable`` counters, not by an empty list.)
             "profiles": _profile_names(item.profiles),
             "profiles_state": _section_state(item.profiles, "profiles"),
             "verdicts": {
