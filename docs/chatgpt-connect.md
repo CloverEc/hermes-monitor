@@ -29,9 +29,10 @@ mistake this guide used to make.
 connections and full MCP support are available for ChatGPT Business and Enterprise/Edu customers
 on ChatGPT web"
 ([help article 12584461](https://help.openai.com/en/articles/12584461-connecting-custom-mcp-servers-in-chatgpt)).
-A **Plus** account cannot add a custom MCP server at `chatgpt.com/plugins`. So a Plus user who is
-already running MCPs is running them on a *different* surface. The matrix, and where this server
-fits each one:
+Plans outside that list — e.g. Plus — therefore cannot add a custom MCP server at
+`chatgpt.com/plugins` (inferred from the exclusive availability list, not a verbatim sentence).
+So a Plus user who is already running MCPs is running them on a *different* surface. The matrix,
+and where this server fits each one:
 
 | surface | plan gate | how FleetWatch attaches |
 | --- | --- | --- |
@@ -41,9 +42,11 @@ fits each one:
 | **ChatGPT web custom MCP server** | Business / Enterprise / Edu only | §3–§4 in full |
 
 **VERIFIED on this machine (2026-12-09):** `codex --version` → `codex-cli 0.163.0`, and
-`codex mcp list` shows two enabled stdio servers (`github`, `j-quants-doc-mcp`). Codex is a
-working stdio MCP host on a personal (Plus) account with no workspace gate — that is the shortest
-path for a Plus user; §4.2 has the exact registration command.
+`codex mcp list` shows two enabled stdio servers (`github`, `j-quants-doc-mcp`) — so Codex is a
+working stdio MCP host **here**, with no workspace gate. (Owner-reported context, not a verified
+account fact: this account's ChatGPT plan does not expose ChatGPT-web custom MCP servers, and
+`codex login status` reports only "Logged in using ChatGPT", so the plan tier itself is not
+asserted here. Codex stdio is the shortest path regardless; §4.2 has the exact command.)
 
 ## 1. What the connector gets
 
@@ -136,7 +139,8 @@ export HERMES_FLEETWATCH_TOKEN="$(openssl rand -hex 24)"   # the name is http.au
 uv run --directory "$FLEETWATCH_REPO" --extra mcp hermes-fleetwatch-mcp \
   --transport http --host 127.0.0.1 --port 8765 \
   --homes "$HOME/.hermes"
-# stderr: hermes-fleetwatch-mcp: listening on http://127.0.0.1:8765/mcp
+# stderr: hermes-fleetwatch-mcp: listening on http://127.0.0.1:8765/mcp (token)
+#   with HERMES_FLEETWATCH_TOKEN unset the parenthetical is instead: (no auth, loopback only)
 ```
 
 A request without the header is refused with `401`. `--check` prints the resolved listener plan
@@ -191,8 +195,10 @@ tunnel-client run --profile fleetwatch
 Variant B is the path most likely to work unmodified: `tunnel-client` owns the process, so there
 is no listener, no bearer, and no header to inject.
 
-**VERIFIED** — one tunnel per MCP server; a dedicated tunnel is recommended so a scoped server is
-not multiplexed with others sharing a tunnel.
+**RECOMMENDED (operational guidance, not sourced from official docs)** — prefer one tunnel per MCP
+server; a dedicated tunnel keeps a scoped server from being multiplexed with others sharing a
+tunnel. (The tunnel guide describes a tunnel as exposing one private MCP endpoint but does not
+state this preference.)
 
 Keep `tunnel-client run` alive: **VERIFIED** — tool discovery and every call go through it, and its
 local admin UI at `/ui` (loopback-only by default) shows health, readiness and channel status
@@ -300,7 +306,7 @@ put the source of truth in one place: either pass `--homes`, or put
 `"env": {"HERMES_FLEETWATCH_CONFIG": "/absolute/path/to/fleetwatch.json"}` in the client block
 and drop `--homes` from `args`.
 
-### 4.2 Codex CLI (the shortest path on a personal plan)
+### 4.2 Codex CLI (the shortest path without a workspace gate)
 
 Codex runs MCP servers as local stdio processes, so there is no workspace gate and no tunnel
 (§0). **VERIFIED on this machine (2026-12-09):** `codex-cli 0.163.0`, and `codex mcp list` shows
@@ -309,7 +315,7 @@ give it an absolute `uv` path (from `command -v uv`) and absolute paths, because
 expand your shell's `$FLEETWATCH_REPO`:
 
 ```bash
-codex mcp add hermes-fleetwatch -- uv run --directory /absolute/path/to/hermes-monitor/repo --extra mcp hermes-fleetwatch-mcp --stdio --config /absolute/path/to/fleetwatch.json
+codex mcp add hermes-fleetwatch -- /Users/you/.local/bin/uv run --directory /absolute/path/to/hermes-monitor/repo --extra mcp hermes-fleetwatch-mcp --stdio --config /absolute/path/to/fleetwatch.json
 codex mcp list   # hermes-fleetwatch now appears as an enabled stdio server
 ```
 
