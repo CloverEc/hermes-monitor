@@ -207,6 +207,13 @@ def _age(value: Any, now: int) -> int | None:
     return None
 
 
+def _int(value: Any) -> int:
+    """Coerce a possibly-missing numeric field to a non-negative int (0 when unusable)."""
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return max(0, int(value))
+    return 0
+
+
 #: DESIGN §4.1 aggressive matrix [RV-M2 M2-M5]: under ``thresholds.aggressive`` the
 #: heartbeat/claim windows shrink to the dispatcher's own aggressive stale-heartbeat
 #: gap (``kanban_db_dispatch._STALE_HEARTBEAT_GAP_SECONDS`` is 3600 s normally and
@@ -229,6 +236,33 @@ def _claim_stale_s(thresholds: ThresholdsCfg) -> int:
     return AGGRESSIVE_STALE_HEARTBEAT_S if thresholds.aggressive else thresholds.claim_stale_s
 
 
+def _profile_active(profiles: dict[str, Any] | None, profile: str | None) -> dict[str, Any] | None:
+    """Return one profile's active-session set (ids/age/row index) or ``None`` if unknown."""
+
+    if not profiles or profile is None:
+        return None
+    value = _value(profiles)
+    rows = value.get("profiles") if isinstance(value, dict) else None
+    if not isinstance(rows, list):
+        return None
+    for index, row in enumerate(rows):
+        if not isinstance(row, dict) or row.get("name") != profile:
+            continue
+        sessions = row.get("active_sessions")
+        if not isinstance(sessions, dict) or sessions.get("error"):
+            return None
+        ids = sessions.get("session_ids")
+        if not isinstance(ids, list):
+            return None
+        return {
+            "ids": {str(item) for item in ids},
+            "age_s": sessions.get("age_s"),
+            "activity": sessions.get("activity"),
+            "index": index,
+        }
+    return None
+
+
 # --- N1: unresponsive workers -------------------------------------------------------
 
 
@@ -241,14 +275,14 @@ def detect_n1(
     thresholds: ThresholdsCfg,
     now: int,
     task_rows: dict[str, list[dict[str, Any]]] | None = None,
+    profiles: dict[str, Any] | None = None,
 ) -> list[Finding]:
-    """Stalled/dead workers, expired claims and continuation-hung goals."""
+    """Stalled/dead workers, expired claims and stalled goal continuations."""
     findings: list[Finding] = []
     by_board = _task_rows(boards, task_rows)
     worker_env = dispatch_guard.get("worker_processes")
     worker_value = _value(worker_env)
     workers = worker_value.get("workers", []) if worker_value else []
-    workers_ok = worker_value is not None
 
     for worker in workers if isinstance(workers, list) else []:
         if not isinstance(worker, dict):
@@ -419,64 +453,70 @@ def detect_n1(
         findings.append(
             _finding(
                 detector="N1",
-                rule="continuation_hung",
+                rule="continuation_stalled",
                 severity="error",
                 state="insufficient_evidence",
                 node=node,
                 subject="goals",
-                evidence=[("state.goals.state", goals.get("state"))],
+                evidence=[("goals.state", goals.get("state"))],
                 reason="goal state is unreachable/unknown: continuation progress is not judged",
                 now=now,
             )
         )
     elif goal_rows is not None:
-        fresh_worker = False
-        if workers_ok:
-            fresh_worker = any(
-                isinstance(worker, dict)
-                and worker.get("alive") is True
-                and (_age(worker.get("last_heartbeat_at"), now) or 10**9)
-                <= _heartbeat_stale_s(thresholds)
-                for worker in workers
-            )
-        for row in goal_rows:
+        for goal_index, row in enumerate(goal_rows):
             if str(row.get("status") or "") not in ACTIVE_GOAL_STATUSES:
                 continue
             age = row.get("last_turn_age_s")
-            if row.get("last_verdict") != "continue":
-                continue
+            profile = row.get("profile")
+            evidence = [
+                (f"goals.value.rows[{goal_index}].last_turn_age_s", age),
+                (f"goals.value.rows[{goal_index}].session_id", row.get("session_id")),
+                (f"goals.value.rows[{goal_index}].last_verdict", row.get("last_verdict")),
+            ]
             if not isinstance(age, int):
+                active = None
                 state = "insufficient_evidence"
                 reason = "last_turn_age_s missing: continuation stall cannot be judged"
             elif age <= thresholds.goal_stall_s:
-                state, reason = "ok", ""
-            elif not workers_ok:
-                state, reason = (
-                    "insufficient_evidence",
-                    "worker signal unreadable: cannot tell continuation from an active worker",
-                )
-            elif fresh_worker:
+                active = None
                 state, reason = "ok", ""
             else:
-                state, reason = (
-                    "firing",
-                    "goal wants continuation but no worker heartbeat is fresh",
+                active = _profile_active(profiles, profile)
+                if active is None:
+                    state, reason = (
+                        "insufficient_evidence",
+                        "profile active-session set unreadable: cannot tell whether the stalled "
+                        "session was resumed (DESIGN §5.4)",
+                    )
+                elif str(row.get("session_id") or "") in active["ids"]:
+                    state, reason = "ok", ""
+                elif active["age_s"] is None or active["age_s"] > thresholds.goal_stall_s:
+                    state, reason = (
+                        "firing",
+                        "goal stalled, its session is absent from the profile's active set and "
+                        "profile activity is equally old (DESIGN §5.4 continuation_stalled)",
+                    )
+                else:
+                    state, reason = "ok", ""
+            if profile is not None:
+                index = active["index"] if active is not None else 0
+                evidence.append(
+                    (
+                        f"profiles.profiles.value.profiles[{index}].active_sessions.session_ids",
+                        sorted(active["ids"]) if active is not None else None,
+                    )
                 )
             findings.append(
                 _finding(
                     detector="N1",
-                    rule="continuation_hung",
+                    rule="continuation_stalled",
                     severity="error",
                     state=state,
                     node=node,
-                    profile=row.get("profile"),
+                    profile=profile,
                     subject=str(row.get("key") or "goal:?"),
-                    evidence=[
-                        ("state.goals.rows.last_turn_age_s", age),
-                        ("state.goals.rows.last_verdict", row.get("last_verdict")),
-                        ("computed.fresh_worker", fresh_worker),
-                        ("thresholds.goal_stall_s", thresholds.goal_stall_s),
-                    ],
+                    evidence=evidence,
                     reason=reason,
                     now=now,
                 )
@@ -497,8 +537,10 @@ def detect_n2(
     now: int,
     boards: dict[str, dict[str, Any]] | None = None,
     task_rows: dict[str, list[dict[str, Any]]] | None = None,
+    profiles: dict[str, Any] | None = None,
+    poll_interval_s: int = 60,
 ) -> list[Finding]:
-    """Goal/loop stall, wait-barrier expiry, blocked staleness and silent cron ticker."""
+    """Goal/loop stall, barrier expiry, resume failures, blocked staleness and cron."""
     findings: list[Finding] = []
 
     goal_rows = _rows(goals)
@@ -517,7 +559,7 @@ def detect_n2(
             )
         )
     elif goal_rows is not None:
-        for row in goal_rows:
+        for goal_index, row in enumerate(goal_rows):
             status = str(row.get("status") or "")
             subject = str(row.get("key") or "goal:?")
             if status in ACTIVE_GOAL_STATUSES:
@@ -587,6 +629,76 @@ def detect_n2(
                         now=now,
                     )
                 )
+
+                # N2b (DESIGN §5.4): the barrier expired but the goal never resumed.
+                grace = max(1, thresholds.resume_grace_polls) * max(1, poll_interval_s)
+                parse_failures = _int(row.get("consecutive_parse_failures")) + _int(
+                    row.get("consecutive_transport_failures")
+                )
+                last_turn_age = row.get("last_turn_age_s")
+                judge_broken = parse_failures >= max(1, thresholds.failure_limit)
+                no_meta_change = isinstance(last_turn_age, int) and last_turn_age > grace
+                if isinstance(overdue, int) and overdue > 0 and (judge_broken or no_meta_change):
+                    active = _profile_active(profiles, row.get("profile"))
+                    if judge_broken:
+                        state = "firing"
+                        reason = (
+                            "wait barrier expired and the goal judge has consecutive failures "
+                            ">= failure_limit, so resumption is broken"
+                        )
+                    elif active is None:
+                        state = "insufficient_evidence"
+                        reason = (
+                            "barrier expired but profile activity is unreadable, so resume "
+                            "failure cannot be corroborated (DESIGN §5.4 goal_resume_failed)"
+                        )
+                    elif active["age_s"] is None or active["age_s"] > grace:
+                        state = "firing"
+                        reason = (
+                            "wait barrier expired and the goal took no turn within "
+                            "resume_grace_polls polls; profile activity is equally quiet"
+                        )
+                    else:
+                        state, reason = "ok", ""
+                    if state != "ok":
+                        findings.append(
+                            _finding(
+                                detector="N2b",
+                                rule="goal_resume_failed",
+                                severity="error",
+                                state=state,
+                                node=node,
+                                profile=row.get("profile"),
+                                subject=subject,
+                                evidence=[
+                                    (
+                                        f"goals.value.rows[{goal_index}].waiting_until_age_s",
+                                        overdue,
+                                    ),
+                                    (
+                                        f"goals.value.rows[{goal_index}].last_turn_age_s",
+                                        last_turn_age,
+                                    ),
+                                    (
+                                        f"goals.value.rows[{goal_index}].consecutive_parse_failures",
+                                        row.get("consecutive_parse_failures"),
+                                    ),
+                                    (
+                                        "goals.value.rows"
+                                        f"[{goal_index}].consecutive_transport_failures",
+                                        row.get("consecutive_transport_failures"),
+                                    ),
+                                    (
+                                        "profiles.profiles.value.profiles"
+                                        f"[{active['index'] if active else 0}]"
+                                        ".active_sessions.age_s",
+                                        active["age_s"] if active else None,
+                                    ),
+                                ],
+                                reason=reason,
+                                now=now,
+                            )
+                        )
 
     loop_rows = _rows(loops)
     if _unreadable(loops):
@@ -1196,6 +1308,8 @@ def evaluate_findings(
     thresholds: ThresholdsCfg,
     now: int,
     previous_worktrees: dict[str, Any] | None = None,
+    profiles: dict[str, Any] | None = None,
+    poll_interval_s: int = 60,
 ) -> list[dict[str, Any]]:
     """Run every detector and return deduped finding envelopes (as plain dicts)."""
     task_rows: dict[str, list[dict[str, Any]]] = {}
@@ -1210,8 +1324,20 @@ def evaluate_findings(
             thresholds=thresholds,
             now=now,
             task_rows=task_rows,
+            profiles=profiles,
         ),
-        *detect_n2(node=node, goals=goals, loops=loops, cron=cron, thresholds=thresholds, now=now),
+        *detect_n2(
+            node=node,
+            goals=goals,
+            loops=loops,
+            cron=cron,
+            thresholds=thresholds,
+            now=now,
+            boards=boards,
+            task_rows=task_rows,
+            profiles=profiles,
+            poll_interval_s=poll_interval_s,
+        ),
         *detect_n3(
             node=node, boards=boards, dispatch_guard=dispatch_guard, thresholds=thresholds, now=now
         ),

@@ -284,7 +284,23 @@ def test_n1_host_unreachable_suppresses_worker_to_insufficient() -> None:
     assert all(item.state != "ok" for item in found)
 
 
-def test_n1_continuation_hung_without_fresh_worker_fires() -> None:
+def profile(name: str, *, ids: list[str] | None = None, age_s: int | None = 5000) -> dict[str, Any]:
+    return {
+        "name": name,
+        "active_sessions": {
+            "session_ids": list(ids or []),
+            "age_s": age_s,
+            "activity": "idle" if not ids else "busy",
+            "error": None,
+        },
+    }
+
+
+def profiles(rows: list[dict[str, Any]], *, state: str = "ok") -> dict[str, Any]:
+    return envelope("profiles.profiles", {"profiles": rows, "count": len(rows)}, state=state)
+
+
+def test_n1_continuation_stalled_fires_when_session_inactive() -> None:
     found = detect_n1(
         node="n1",
         boards={"default": board([])},
@@ -292,22 +308,37 @@ def test_n1_continuation_hung_without_fresh_worker_fires() -> None:
         goals=goals([goal(last_turn_age_s=1000)]),
         thresholds=TH,
         now=NOW,
+        profiles=profiles([profile("maint", ids=[])]),
     )
-    hung = by_rule(found, "continuation_hung")[0]
-    assert hung.state == "firing"
-    assert hung.severity == "error"
+    stalled = by_rule(found, "continuation_stalled")[0]
+    assert stalled.state == "firing"
+    assert stalled.severity == "error"
 
 
-def test_n1_continuation_hung_is_suppressed_by_fresh_worker() -> None:
+def test_n1_continuation_stalled_is_ok_when_session_active() -> None:
     found = detect_n1(
         node="n1",
-        boards={"default": board([task("t1")])},
-        dispatch_guard=dispatch([worker()]),
+        boards={"default": board([])},
+        dispatch_guard=dispatch([]),
         goals=goals([goal(last_turn_age_s=1000)]),
         thresholds=TH,
         now=NOW,
+        profiles=profiles([profile("maint", ids=["s1"])]),
     )
-    assert by_rule(found, "continuation_hung")[0].state == "ok"
+    assert by_rule(found, "continuation_stalled")[0].state == "ok"
+
+
+def test_n1_continuation_stalled_is_insufficient_without_active_set() -> None:
+    found = detect_n1(
+        node="n1",
+        boards={"default": board([])},
+        dispatch_guard=dispatch([]),
+        goals=goals([goal(last_turn_age_s=1000)]),
+        thresholds=TH,
+        now=NOW,
+        profiles=profiles([]),
+    )
+    assert by_rule(found, "continuation_stalled")[0].state == "insufficient_evidence"
 
 
 # --- N2: goal / loop / barrier / ticker deadlines -----------------------------------
@@ -868,7 +899,87 @@ def test_every_finding_carries_evidence_paths() -> None:
         assert all(entry["path"] and "value" in entry for entry in item.evidence)
 
 
-# --- M2-M5: every threshold changes detection behaviour -----------------------------
+# --- M2-M1: N2b goal_resume_failed (DESIGN §5.4) -----------------------------------
+
+
+def test_n2b_goal_resume_failed_fires_after_grace_with_quiet_profile() -> None:
+    row = goal(
+        status="waiting",
+        waiting_until=NOW - 2000,
+        waiting_until_age_s=2000,
+        last_turn_age_s=1000,
+        consecutive_parse_failures=0,
+        consecutive_transport_failures=0,
+    )
+    found = detect_n2(
+        node="n1",
+        goals=goals([row]),
+        loops=loops([]),
+        cron=cron([]),
+        thresholds=TH,
+        now=NOW,
+        profiles=profiles([profile("maint", age_s=5000)]),
+    )
+    assert by_rule(found, "goal_resume_failed")[0].state == "firing"
+
+
+def test_n2b_goal_resume_failed_fires_on_judge_failure_streak() -> None:
+    row = goal(
+        status="waiting",
+        waiting_until=NOW - 2000,
+        waiting_until_age_s=2000,
+        last_turn_age_s=10,
+        consecutive_parse_failures=2,
+        consecutive_transport_failures=0,
+    )
+    found = detect_n2(
+        node="n1",
+        goals=goals([row]),
+        loops=loops([]),
+        cron=cron([]),
+        thresholds=TH,
+        now=NOW,
+        profiles=profiles([profile("maint", age_s=5000)]),
+    )
+    assert by_rule(found, "goal_resume_failed")[0].state == "firing"
+
+
+def test_n2b_goal_resume_failed_is_insufficient_without_profile_activity() -> None:
+    row = goal(
+        status="waiting",
+        waiting_until=NOW - 2000,
+        waiting_until_age_s=2000,
+        last_turn_age_s=1000,
+    )
+    found = detect_n2(
+        node="n1",
+        goals=goals([row]),
+        loops=loops([]),
+        cron=cron([]),
+        thresholds=TH,
+        now=NOW,
+        profiles=profiles([]),
+    )
+    assert by_rule(found, "goal_resume_failed")[0].state == "insufficient_evidence"
+
+
+def test_n2b_goal_resume_failed_silent_while_profile_is_active() -> None:
+    row = goal(
+        status="waiting",
+        waiting_until=NOW - 2000,
+        waiting_until_age_s=2000,
+        last_turn_age_s=1000,
+    )
+    found = detect_n2(
+        node="n1",
+        goals=goals([row]),
+        loops=loops([]),
+        cron=cron([]),
+        thresholds=TH,
+        now=NOW,
+        profiles=profiles([profile("maint", age_s=5)]),
+    )
+    assert not by_rule(found, "goal_resume_failed")
 
 
 def test_m2m5_aggressive_shrinks_worker_heartbeat_window() -> None:

@@ -21,7 +21,7 @@ repository, `hermes-monitor`.
 |---|---|
 | Cross-host Kanban | boards, task status counts, runs, events, freshness — per `(node, board)` |
 | Gateway & profiles | topology (multiplex vs multi-gateway), liveness consensus, per-profile state |
-| Goals & loops | stalled goals, expired wait barriers, resume failures, `/loop` and cron tickers |
+| Goals & loops | stalled goals (`goal_stalled`), expired wait barriers (`wait_barrier_expired`), un-resumed goals (`goal_resume_failed`), continuations whose session left the active set (`continuation_stalled`), `/loop` and cron tickers |
 | Dispatch guard | unauthorized claims, auto-decompose churn, unintended workers, config drift |
 | Worktrees | orphaned, lost, or abnormally cleaned worktrees; stale worktree registry entries |
 | Resources | host load + gateway CPU/RSS (per pid), host memory totals, per-home disk free (bytes + percent), DB/WAL sizes, `profiles/`·`logs/`·`cache/` subtree sizes, per-profile log sizes |

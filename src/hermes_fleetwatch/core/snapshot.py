@@ -317,6 +317,13 @@ def _collect_home(cfg: Config, home: Path, scratch: Path, read_at: int) -> NodeS
         str(node_value.get("node_id") or home) if isinstance(node_value, dict) else str(home)
     )
     worktrees_status = worktrees.get("worktrees")
+    profiles = collect_profiles(
+        home,
+        cfg,
+        now=read_at,
+        tmp_root=scratch,
+        copy_small_max_bytes=cfg.poll.copy_small_max_bytes,
+    )
     findings = evaluate_findings(
         node=node_name,
         boards=boards,
@@ -327,18 +334,14 @@ def _collect_home(cfg: Config, home: Path, scratch: Path, read_at: int) -> NodeS
         worktrees=worktrees_status if isinstance(worktrees_status, dict) else worktrees,
         thresholds=cfg.thresholds,
         now=read_at,
+        profiles=profiles,
+        poll_interval_s=cfg.poll.interval_s,
     )
     return NodeSnapshot(
         node=node,
         boards=boards,
         gateway=gateway,
-        profiles=collect_profiles(
-            home,
-            cfg,
-            now=read_at,
-            tmp_root=scratch,
-            copy_small_max_bytes=cfg.poll.copy_small_max_bytes,
-        ),
+        profiles=profiles,
         goals=state_sections["goals"],
         loops=state_sections["loops"],
         cron=state_sections["cron"],

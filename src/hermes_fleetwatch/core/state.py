@@ -59,6 +59,7 @@ class GoalSignals:
 
     key: str
     session_id: str
+    profile: str | None = None
     status: str | None = None
     turns_used: int | None = None
     max_turns: int | None = None
@@ -85,6 +86,7 @@ class LoopSignals:
 
     key: str
     session_id: str
+    profile: str | None = None
     status: str | None = None
     next_due_at: float | None = None
     max_ticks: int | None = None
@@ -238,7 +240,7 @@ def parse_goal_row(key: str, raw: Any, *, profile: str | None, read_at: int) -> 
     session_id = key.partition(":")[2]
     data, err = _decode_state_json(raw)
     if data is None:
-        return GoalSignals(key=key, session_id=session_id, parse_error=err)
+        return GoalSignals(key=key, session_id=session_id, profile=profile, parse_error=err)
     last_turn = parse_timestamp(data.get("last_turn_at"))
     waiting_until = parse_timestamp(data.get("waiting_until"))
     waiting_since = parse_timestamp(data.get("waiting_since"))
@@ -246,6 +248,7 @@ def parse_goal_row(key: str, raw: Any, *, profile: str | None, read_at: int) -> 
     return GoalSignals(
         key=key,
         session_id=session_id,
+        profile=profile,
         status=_opt_str(data.get("status")),
         turns_used=_opt_int(data.get("turns_used")),
         max_turns=_opt_int(data.get("max_turns")),
@@ -265,15 +268,15 @@ def parse_goal_row(key: str, raw: Any, *, profile: str | None, read_at: int) -> 
 
 def parse_loop_row(key: str, raw: Any, *, profile: str | None, read_at: int) -> LoopSignals:
     """Parse one ``loop:<sid>`` value, tolerating missing keys and bad JSON."""
-    _ = profile
     session_id = key.partition(":")[2]
     data, err = _decode_state_json(raw)
     if data is None:
-        return LoopSignals(key=key, session_id=session_id, parse_error=err)
+        return LoopSignals(key=key, session_id=session_id, profile=profile, parse_error=err)
     next_due = parse_timestamp(data.get("next_due_at"))
     return LoopSignals(
         key=key,
         session_id=session_id,
+        profile=profile,
         status=_opt_str(data.get("status")),
         next_due_at=next_due,
         max_ticks=_opt_int(data.get("max_ticks")),
