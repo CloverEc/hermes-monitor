@@ -416,36 +416,88 @@ def test_internal_errors_arrive_redacted(
     assert payload == {}
 
 
-README = Path(__file__).resolve().parents[1] / "README.md"
+DOC_PATHS = [
+    Path(__file__).resolve().parents[1] / "README.md",
+    *sorted((Path(__file__).resolve().parents[1] / "docs").glob("*.md")),
+]
+
+#: A shell line that exports the token arms the HTTP examples in the block below it.
+_TOKEN_EXPORT = "HERMES_FLEETWATCH_TOKEN"
 
 
-def _documented_launch_lines() -> list[str]:
-    """Every ``uv run ... hermes-fleetwatch-mcp`` line the README asks a reader to type."""
-    return [
-        line.strip()
-        for line in README.read_text(encoding="utf-8").splitlines()
-        if line.strip().startswith("uv run") and "hermes-fleetwatch-mcp" in line
-    ]
+def _documented_launch_lines() -> list[tuple[str, str, bool]]:
+    """Every documented ``uv run ... hermes-fleetwatch-mcp`` invocation, per doc page.
 
-
-def test_readme_documents_at_least_one_launch() -> None:
-    assert len(_documented_launch_lines()) >= 3
-
-
-@pytest.mark.parametrize("line", _documented_launch_lines())
-def test_every_documented_launch_command_parses(
-    line: str, home: Home, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """M3b-M1: a documented command may not be rejected by the parser.
-
-    ``--check`` is appended so the documented lifetime (a foreground server) is never
-    actually entered; everything else — every flag, in the documented order — is exactly
-    what a reader copies.
+    Each entry is ``(page, command, token_exported)``. ``token_exported`` tracks the ``export``
+    line that precedes the command *inside the same fenced block*, because a README example is
+    copied as a block: a command that only works after its neighbouring ``export`` is fine, a
+    command that fails on its own is the thing this test is looking for. Backslash continuations
+    are joined; ``$(...)`` substitutions and ``<placeholder>`` tokens are skipped because only a
+    reader can fill them in.
     """
-    monkeypatch.setenv("HERMES_FLEETWATCH_TOKEN", "s3cret")
-    argv = shlex.split(line)[shlex.split(line).index("hermes-fleetwatch-mcp") + 1 :]
+    found: list[tuple[str, str, bool]] = []
+    for path in DOC_PATHS:
+        exported = False
+        lines = path.read_text(encoding="utf-8").splitlines()
+        index = 0
+        while index < len(lines):
+            raw = lines[index]
+            index += 1
+            line = raw.strip()
+            while line.endswith("\\") and index < len(lines):
+                line = line[:-1].rstrip() + " " + lines[index].strip()
+                index += 1
+            if line.startswith("```"):
+                exported = False
+                continue
+            if line.startswith("export ") and _TOKEN_EXPORT in line:
+                exported = True
+                continue
+            if not line.startswith("uv run") or "hermes-fleetwatch-mcp" not in line:
+                continue
+            if "<" in line or "$(" in line:
+                continue
+            found.append((path.name, line, exported))
+    return found
+
+
+def test_docs_document_at_least_a_few_launch_commands() -> None:
+    assert len(_documented_launch_lines()) >= 5
+
+
+@pytest.mark.parametrize(
+    ("page", "line", "token_exported"),
+    _documented_launch_lines(),
+    ids=lambda value: str(value)[:44],
+)
+def test_every_documented_launch_command_parses(
+    page: str,
+    line: str,
+    token_exported: bool,
+    home: Home,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """M3b-M1: no documented command may be rejected.
+
+    ``--check`` is appended so the documented lifetime (a foreground server) is never entered;
+    every flag, in the documented order, on whichever page the reader is looking at, is what a
+    copy-paste would run. The environment mirrors the block: the token is present when the
+    block exports one, absent otherwise — which is also what makes the loopback/``--insecure``
+    examples behave as docs/chatgpt-connect.md describes.
+    """
+    if token_exported:
+        monkeypatch.setenv(_TOKEN_EXPORT, "documented-token")
+    else:
+        monkeypatch.delenv(_TOKEN_EXPORT, raising=False)
+    tokens = shlex.split(line)
+    argv = tokens[tokens.index("hermes-fleetwatch-mcp") + 1 :]
     default_home = str(Path("~/.hermes").expanduser())
-    argv = [str(home.root) if item == default_home else item for item in argv]
+    argv = [
+        str(home.root) if item in {default_home, "$HOME/.hermes", "/Users/you/.hermes"} else item
+        for item in argv
+    ]
+    assert page
     assert server_mod.main([*argv, "--check"]) == 0
     capsys.readouterr()
 
@@ -694,6 +746,17 @@ def test_loopback_without_a_token_needs_the_insecure_flag() -> None:
         resolve_http_auth("127.0.0.1", "TOK", environ={})
     auth = resolve_http_auth("127.0.0.1", "TOK", insecure=True, environ={})
     assert auth.token is None
+
+
+def test_a_present_token_still_guards_an_insecure_loopback_listener() -> None:
+    """``--insecure`` means "no token needed", not "ignore the token you have".
+
+    A tunnel client cannot send a header, so exporting the token and then expecting an open
+    listener would fail every call with 401; this pins the precedence and names the trap in
+    docs/chatgpt-connect.md.
+    """
+    auth = resolve_http_auth("127.0.0.1", "TOK", insecure=True, environ={"TOK": "s3cret"})
+    assert auth.token == "s3cret"
 
 
 def test_public_bind_without_a_token_is_refused_even_with_insecure() -> None:

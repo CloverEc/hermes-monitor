@@ -206,11 +206,54 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     deny-as-result, redaction through the layer, limit-clamp echo, transport selection, the
     HTTP auth matrix, and the base-env exit-4 guard. CI grows an `mcp` job.
 
+- **M3c — review fixes, and the ChatGPT connection guide.** Everything the M2 and M3b
+  independent reviews asked for, plus the operator-facing tunnel walkthrough:
+  - **Descriptor drift is now structural, not a review habit.** `mcp_server.server` builds each
+    tool from `schema/<name>.json` (`tool_document`) and exposes `descriptor_drift` /
+    `signature_drift`; the suite asserts both are empty and a mutation test (dropping a
+    description, a bound and a property in a copied schema tree) proves the check fires. Eight
+    documented parameters that were advertised but not implemented now reach the facade:
+    `node` on `fleet_sessions`/`fleet_session_search` (a name that is not this server's home is
+    refused, never silently ignored), `include_inactive`/`max_chars` on
+    `fleet_session_messages`, `include_inactive`/`max_chars`/`tools` on `fleet_session_search`,
+    and `board`/`limit` on `fleet_status` (both echoed in `value.filters`). `fleet_status`
+    declares no `since`: it reads the present, so a window would be a lie, and DESIGN §3.2 has
+    no code for "your snapshot is too old".
+  - **Every documented command is executed by the test suite.** The parser accepts `--stdio`,
+    `--transport {stdio,http,streamable-http}` (with `http` as the §6.2 spelling of
+    `streamable-http`) and keeps `--http`; a parametrised test lifts every
+    `uv run ... hermes-fleetwatch-mcp` block from `README.md` and `docs/*.md`, joins
+    continuations, reproduces the block's exported token, appends `--check` and requires exit
+    `0`. A loopback `--insecure` listener still enforces a token that happens to be exported —
+    documented, because a tunnel client cannot send a header.
+  - **Launcher exit codes split:** `4` is "install the `[mcp]` extra", `5` (`EXIT_CONFIG`) is a
+    configuration or listener refusal. README has the table.
+  - `serverInfo` reports this package's version (FastMCP passes none down, so `_pin_version`
+    sets it on the low-level server), and every tool carries `readOnlyHint=True` /
+    `openWorldHint=False`, which ChatGPT needs before it will treat a call as read-only.
+    Internal failures re-raise through `guard_internal_errors`, so the `isError` text is redacted
+    and length-bounded like every other emitted string.
+  - **Docs:** `docs/chatgpt-connect.md` replaces the outline with the live procedure — Secure
+    MCP Tunnel (`tunnel-client`, an outbound-only tunnel, *not* Cloudflare), the ChatGPT
+    Business/Enterprise/Edu plugin flow, the stdio config for other clients, a verification
+    walkthrough with a real `next_cursor` page, a troubleshooting table, and an explicit
+    statement that ChatGPT offers only OAuth / none, so the bearer-token listener cannot be
+    reached publicly without an OAuth proxy. Response-budget scope and the archived-session
+    default are documented in README and at the trim site.
+  - M2 review follow-ups carried here: `loop_stalled` fires at exactly `>= 3` ticks, the two
+    liveness rules keep their distinct evidence with opt-in suppression
+    (`--no-suppressed`, `related_finding`), evidence paths from every rule round-trip through
+    `resolve()` (the `join("")` leading-bracket defect is gone), the read-only AST guard
+    propagates constants and one level of f-string, and `docs/config.md` +
+    `schema/fleetwatch-config.schema.json` document every config section, validated by a
+    stdlib-only test.
+
 ### Changed
 
 - README status now reads "M1 complete pending review (core engine + collectors)".
 - README documents the MCP quickstart, the `http` config block and the read-only limits, and
-  `docs/chatgpt-connect.md` carries the M3c outline.
+  `docs/chatgpt-connect.md` replaces the M3c outline with the tunnel walkthrough.
+- **Tests: 726** (654 without the `mcp` extra).
 
 ## [0.0.1] - 2026-12-09
 
