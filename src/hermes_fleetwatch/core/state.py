@@ -427,7 +427,12 @@ def _cron_row(
         "executions": None,
         "locks": {},
     }
-    if not exists:
+    if not exists or unreadable:
+        # Unlistable means every read below would be a guess at best and a bare
+        # ``PermissionError`` at worst — ``Path.is_file`` only swallows EACCES from
+        # Python 3.13 on, so on 3.11/3.12 an unsearchable parent escapes the collector
+        # entirely. Neither outcome is acceptable: report the row as unreadable and let
+        # the caller count it as an excluded source.
         return row
 
     jobs_path = cron_dir / "jobs.json"

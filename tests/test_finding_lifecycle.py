@@ -550,6 +550,11 @@ def test_unreadable_cron_dir_is_an_excluded_source(tmp_path: Path) -> None:
         cron_dir.chmod(0o755)
     row = next(item for item in cron["value"]["cron"] if item["profile"] == "maint")
     assert row["unreadable"] is True
+    # No member read was even attempted: on Python 3.11/3.12 ``Path.is_file`` re-raises
+    # EACCES, so touching jobs.json/locks here would crash the collector instead of
+    # degrading it (that is how this test failed on CI before the guard).
+    assert row["jobs"] is None
+    assert row["locks"] == {}
     # Unreadable is not absent: "no cron jobs" would be a claim we cannot make.
     assert "maint" not in cron["value"]["absent"]
     assert cron["value"]["excluded"] == ["maint"]
