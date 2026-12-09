@@ -995,7 +995,7 @@ def _detect_cron_verdicts(
                         f"cron.value.cron[{cron_index}].ticker_heartbeat.writer_alive",
                         writer_alive,
                     ),
-                    (f"cron.value.cron[{cron_index}].locks", lock),
+                    (join(f"cron.value.cron[{cron_index}].locks", ".jobs.lock"), lock),
                 ],
                 reason=alive_reason,
                 now=now,

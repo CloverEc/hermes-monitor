@@ -16,7 +16,7 @@ import pytest
 
 import hermes_fleetwatch.core.rules as rules
 from hermes_fleetwatch.core.config import ThresholdsCfg
-from hermes_fleetwatch.core.evidence import resolve
+from hermes_fleetwatch.core.evidence import join, resolve
 from hermes_fleetwatch.core.rules import evaluate_findings
 
 NOW = 1_800_000_000
@@ -418,6 +418,34 @@ def test_grammar_rejects_the_old_offenders(bad: str) -> None:
     document = rich_document()
     with pytest.raises(KeyError):
         resolve(document, bad)
+
+
+def test_quoted_bracket_keys_are_addressable() -> None:
+    # state.py keys the cron lock map by file name, so ``.jobs.lock`` is a real key.
+    document = {"cron": {"value": {"cron": [{"locks": {".jobs.lock": {"age_s": 42}}}]}}}
+    assert resolve(document, 'cron.value.cron[0].locks[".jobs.lock"].age_s') == 42
+    assert resolve(document, "cron.value.cron[0].locks['.jobs.lock'].age_s") == 42
+
+
+def test_quoted_keys_take_escapes_and_literal_brackets() -> None:
+    document = {"m": {'a"b': 1, "x[y].z": 2, "p\\q": 3}}
+    assert resolve(document, r'm["a\"b"]') == 1
+    assert resolve(document, 'm["x[y].z"]') == 2
+    assert resolve(document, r'm["p\\q"]') == 3
+
+
+def test_join_quotes_dotted_keys_and_round_trips() -> None:
+    document = {"cron": {"value": {"cron": [{"locks": {".jobs.lock": 1}}]}}}
+    path = join("cron.value.cron[0].locks", ".jobs.lock")
+    assert path == 'cron.value.cron[0].locks[".jobs.lock"]'
+    assert resolve(document, path) == 1
+    assert join("a", "b", 0, "c.d") == 'a.b[0]["c.d"]'
+
+
+@pytest.mark.parametrize("bad", ["m[a.b]", 'm["a.b', 'm["a.b"].'])
+def test_quoted_key_grammar_rejects_malformed_tokens(bad: str) -> None:
+    with pytest.raises(KeyError):
+        resolve({"m": {"a.b": 1}}, bad)
 
 
 GRAMMAR = re.compile(r"^[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+(?:\[\d+\])*)*$")

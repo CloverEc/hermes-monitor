@@ -1316,8 +1316,8 @@ def test_m2m7_stale_jobs_lock_age_is_not_a_firing_signal() -> None:
     found = by_rule(cron_verdicts(row), "scheduler_alive")
     assert [item.state for item in found] == ["ok"]
     paths = [item["path"] for item in found[0].evidence]
-    assert "cron.value.cron[0].locks" in paths
-    lock_evidence = next(item for item in found[0].evidence if item["path"].endswith(".locks"))
+    assert 'cron.value.cron[0].locks[".jobs.lock"]' in paths
+    lock_evidence = next(item for item in found[0].evidence if ".locks[" in item["path"])
     assert lock_evidence["value"]["age_s"] == 90 * 86_400
 
 
