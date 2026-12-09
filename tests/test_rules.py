@@ -1168,13 +1168,13 @@ def job_detail(job_id: str = "job-1", **extra: Any) -> dict[str, Any]:
     return row
 
 
-def cron_verdicts(row: dict[str, Any]) -> list[Finding]:
+def cron_verdicts(row: dict[str, Any], thresholds: ThresholdsCfg = TH) -> list[Finding]:
     return detect_n2(
         node="n1",
         goals=goals([]),
         loops=loops([]),
         cron=cron([row]),
-        thresholds=TH,
+        thresholds=thresholds,
         now=NOW,
     )
 
@@ -1290,6 +1290,24 @@ def test_m2m2_job_outcomes_marks_missed_only_past_reclaim_window() -> None:
     )
     assert by_rule(cron_verdicts(missed), "job_outcomes")[0].state == "firing"
     assert by_rule(cron_verdicts(in_flight), "job_outcomes")[0].state == "ok"
+
+
+def test_m2m2_job_outcomes_reclaim_window_honours_the_script_timeout() -> None:
+    # DESIGN §5.5: window = max(3 x job timeout, script timeout, 7200). A 3 h script
+    # bound (10800 s) must protect a run that is 9000 s overdue even though both
+    # 3 x 600 s and the 7200 s floor are already exceeded.
+    row = cron_row(
+        jobs={
+            "exists": True,
+            "count": 1,
+            "detail": [job_detail(next_run_age_s=9000, timeout_s=600)],
+            "error": None,
+        },
+        executions={"total": 0, "counts": {}, "last_by_job": {}},
+    )
+    assert by_rule(cron_verdicts(row), "job_outcomes")[0].state == "firing"
+    script_bound = replace(TH, cron_script_timeout_s=10_800)
+    assert by_rule(cron_verdicts(row, script_bound), "job_outcomes")[0].state == "ok"
 
 
 def test_m2m2_job_outcomes_does_not_call_a_fresh_run_missed() -> None:

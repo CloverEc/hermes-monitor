@@ -91,6 +91,11 @@ class ThresholdsCfg:
     cron_heartbeat_s: int = 200
     #: DESIGN §5.5 [RV-M2 M2-M5]: cron ticker heartbeat silence bound (its own key).
     ticker_silent_s: int = 200
+    #: DESIGN §5.5: longest a cron script may legitimately run (upstream
+    #: `cron.script_timeout_seconds`, default 3600). Term of the missed-run reclaim
+    #: window `max(3 x job timeout, script timeout, 7200)` so a long script is not
+    #: reported missed.
+    cron_script_timeout_s: int = 3600
     #: DESIGN §5.4: `_MAX_BARRIER_WAIT_S` — longest legitimate wait-barrier.
     barrier_wait_s: int = 1800
     #: DESIGN §5.4: `waiting_until` past + this grace before `wait_barrier_expired`.
@@ -120,6 +125,7 @@ class ThresholdsCfg:
             "loop_ticker_s": self.loop_ticker_s,
             "cron_heartbeat_s": self.cron_heartbeat_s,
             "ticker_silent_s": self.ticker_silent_s,
+            "cron_script_timeout_s": self.cron_script_timeout_s,
             "barrier_wait_s": self.barrier_wait_s,
             "barrier_grace_s": self.barrier_grace_s,
             "resume_grace_polls": self.resume_grace_polls,
@@ -336,6 +342,7 @@ _THRESHOLD_KEYS: Final = (
     "loop_ticker_s",
     "cron_heartbeat_s",
     "ticker_silent_s",
+    "cron_script_timeout_s",
     "barrier_wait_s",
     "barrier_grace_s",
     "resume_grace_polls",

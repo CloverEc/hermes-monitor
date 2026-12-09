@@ -1056,7 +1056,13 @@ def _detect_cron_verdicts(
         for job_index, job in due:
             timeout = job.get("timeout_s")
             timeout_s = timeout if isinstance(timeout, int) and not isinstance(timeout, bool) else 0
-            reclaim = max(3 * max(timeout_s, 0), 7200)
+            # DESIGN §5.5: the reclaim window covers the longest legitimate execution —
+            # three job timeouts, the cron script timeout floor, and 2 h.
+            reclaim = max(
+                3 * max(timeout_s, 0),
+                max(thresholds.cron_script_timeout_s, 0),
+                RECLAIM_WINDOW_FLOOR_S,
+            )
             overdue = job.get("next_run_age_s")
             if not isinstance(overdue, int) or overdue <= reclaim:
                 continue
@@ -1321,6 +1327,8 @@ DRIFT_EXPECTED_DEFAULTS: Final[dict[str, bool]] = {
     "dispatch_in_gateway": False,
 }
 RECLAIM_STORM_WINDOW_S: Final = 600
+#: DESIGN §5.5: floor of the missed-run reclaim window (2 h).
+RECLAIM_WINDOW_FLOOR_S: Final = 7200
 
 
 def _detect_dispatch_config_drift(
