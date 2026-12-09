@@ -1555,6 +1555,12 @@ def _envelope_with_page(
     value[key] = [row for row, _ in delivered]
     trimmed = False
     budget = min(cfg.response_budget_bytes, MAX_RESPONSE_BUDGET)
+    # The budget is spent on ``value`` (items + cursor fields), not on the §3.2 envelope
+    # wrapped around it (m3a-m4 / M3b-m4, deliberate). The envelope is fixed metadata of a
+    # few hundred bytes; counting it would make the number of rows per page depend on the
+    # length of a ``reason`` or a path, which is exactly the kind of coupling a byte budget
+    # is meant to remove. A caller that needs a hard wire limit should subtract the
+    # envelope size, or read ``value.count`` to see what the budget actually bought.
     # Always deliver at least one row: dropping the last one would make progress
     # impossible (a single oversized row is capped by ``max_message_chars`` anyway).
     while len(value[key]) > 1 and _payload_size(value) > budget:
