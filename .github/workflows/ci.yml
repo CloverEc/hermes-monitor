@@ -69,6 +69,13 @@ jobs:
         run: uv sync --extra dev --extra mcp
       - name: pytest (full suite incl. in-memory MCP transport)
         run: uv run pytest -q
+      # A documented command that only parses because the shell happens to carry a token or a
+      # populated HOME is not verified. Run the doc-command tests with both stripped, which is
+      # how they behave for a reader who has just cloned the repo.
+      - name: documented launch commands (scrubbed environment)
+        run: |
+          env -i PATH="$PATH" HOME="$(mktemp -d)" \
+            uv run --extra mcp pytest -q tests/test_mcp_server.py -k documented_launch
       - name: server starts and lists its tools (stdio, no side effects)
         run: |
           mkdir -p "$RUNNER_TEMP/fw-home"
