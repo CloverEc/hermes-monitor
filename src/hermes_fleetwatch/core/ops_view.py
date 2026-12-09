@@ -324,6 +324,13 @@ def _session_rows(
     else:
         tmp = tmp_root
     try:
+        # The single documented exception to envelopes-only aggregation: no collector
+        # publishes session activity (``NodeSnapshot`` has no ``sessions`` section), and
+        # ``core.sessions`` is the full-history collector with pagination and message
+        # reads this projection must not pay for. ``read_db`` is SELECT-only under the
+        # DESIGN §3.4 read-only ladder (opened ``mode=ro``; this module has no write
+        # path), and the ``COALESCE(last_activity_at, started_at)`` activity — plus
+        # ``archived`` — is the same expression ``core/sessions.py:1225``/``:1230`` ship.
         with read_db(db_path, tmp_root=tmp) as db:
             if not db.ok or db.conn is None:
                 raise _SessionsUnreadable(db.reason or "state.db unreadable")
@@ -865,6 +872,7 @@ def build_ops_view(
                     reason=reason,
                     last_ts=last_ts,
                     last_source=last_source,
+                    archived=archived,
                     read_at=read_at,
                     pid_alive=pid_alive,
                 )
@@ -929,6 +937,7 @@ def build_ops_view(
                     reason=reason,
                     last_ts=task_last,
                     last_source=task_source,
+                    archived=False,
                     read_at=read_at,
                     pid_alive=pid_alive,
                 )
@@ -993,6 +1002,7 @@ def _agent_row(
     reason: str,
     last_ts: float | None,
     last_source: str | None,
+    archived: bool,
     read_at: int,
     pid_alive: Callable[[int], bool],
 ) -> dict[str, Any]:
@@ -1036,6 +1046,7 @@ def _agent_row(
         "active_loop": _loop_ref(loop),
         "active_tasks": [str(task.get("id")) for task in tasks if task.get("id") is not None],
         "barrier": barrier,
+        "archived": archived,
         "read_at": _iso(read_at),
         "age_s": 0,
     }

@@ -327,6 +327,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `status_document`), proving intentional wait vs unbacked idle on identical activity,
     unreachable home ⇒ `unknown`, every state reachable, threshold overrides, and reason
     codes on non-running rows.
+  - Every agent row now emits `archived` (the value that already drives the R4
+    `STOP_ARCHIVED` verdict), so the flag is on the wire instead of being inferred from
+    the state — closing the gap where `docs/fleet-status.md` listed the key and
+    `_agent_row()` omitted it.
 
 ## [0.0.1] - 2026-12-09
 

@@ -168,6 +168,11 @@ def test_every_state_is_reachable_by_constructed_evidence(tmp_path: Path) -> Non
     assert by_session[("default", "s_run")]["state"] == "running"
     assert by_session[("chief", "s_arch")]["state"] == "stopped"
     assert by_session[("chief", "s_arch")]["reason_code"] == "E_ARCHIVED_SESSION"
+    # The contract key `archived` is emitted, and it is true exactly on the row whose
+    # verdict it produced — the flag is evidence, not a duplicate of the state.
+    assert by_session[("chief", "s_arch")]["archived"] is True
+    assert by_session[("maint", "s_wait")]["archived"] is False
+    assert by_session[("default", "s_run")]["archived"] is False
 
     # stalled: same idle goal with the wait stripped (unbacked).
     _seed_state(
@@ -203,6 +208,66 @@ def test_every_state_is_reachable_by_constructed_evidence(tmp_path: Path) -> Non
     assert seen <= STATES
     assert {"running", "stopped", "unknown"} <= seen, seen
     assert not any(a["why"] == "UNK_NO_RULE" for a in row["agents"])
+
+
+def test_archived_is_emitted_and_outranks_the_stall_rule(tmp_path: Path) -> None:
+    """Archived is checked before R1: identical idle goals, archive decides the verdict.
+
+    The row also carries the flag itself (``archived``), so the evidence behind
+    ``E_ARCHIVED_SESSION`` is visible on the wire instead of being inferred from the code.
+    """
+    home = _home(tmp_path)
+    idle_goal = {
+        "status": "running",
+        "turns_used": 2,
+        "max_turns": 20,
+        "last_turn_at": NOW - 7200,  # past agent_goal_stall_s (3600), no backing
+    }
+    # Control: a live session with that goal is stalled by R1.
+    _seed_state(home, "maint", goals={"goal:s_idle": idle_goal})
+    write_sessions(
+        home,
+        [
+            {
+                "id": "s_idle",
+                "profile_name": "maint",
+                "started_at": NOW - 9000,
+                "last_activity_at": NOW - 7200,
+                "archived": 0,
+            }
+        ],
+        profile="maint",
+    )
+    _seed_active(home, "maint", [])
+    # The same goal shape on an archived session: the archive short-circuits before R1.
+    _seed_state(home, "chief", goals={"goal:s_arch": idle_goal})
+    write_sessions(
+        home,
+        [
+            {
+                "id": "s_arch",
+                "profile_name": "chief",
+                "started_at": NOW - 9000,
+                "last_activity_at": NOW - 7200,
+                "archived": 1,
+            }
+        ],
+        profile="chief",
+    )
+    _seed_active(home, "chief", [])
+
+    row = _row(home, tmp_path)
+    live = _agent(row, "maint", "s_idle")
+    archived = _agent(row, "chief", "s_arch")
+
+    assert live["archived"] is False
+    assert live["state"] == "stalled"
+    assert live["reason_code"] == "E_GOAL_IDLE"
+    assert archived["archived"] is True
+    assert archived["state"] == "stopped"
+    assert archived["reason_code"] == "E_ARCHIVED_SESSION"
+    for agent in row["agents"]:
+        assert isinstance(agent["archived"], bool), agent
 
 
 def test_mechanically_backed_wait_is_waiting_but_the_same_idle_is_stalled(
@@ -614,8 +679,10 @@ def test_row_carries_host_gateway_and_profile_activity_additively(tmp_path: Path
             "active_loop",
             "active_tasks",
             "barrier",
+            "archived",
         ):
             assert key in agent, (key, agent)
+        assert isinstance(agent["archived"], bool)
 
 
 def test_multi_gateway_ambiguity_nulls_the_pid_with_a_reason_code(tmp_path: Path) -> None:
