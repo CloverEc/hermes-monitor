@@ -14,7 +14,11 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import re
 import shlex
+import shutil
+import subprocess
 import sys
 import types
 from pathlib import Path
@@ -108,6 +112,25 @@ def _list_tools(cfg: Config) -> list[Any]:
 
 def test_advertises_exactly_the_seven_tools(cfg: Config) -> None:
     assert [tool.name for tool in _list_tools(cfg)] == list(TOOL_NAMES)
+
+
+def test_every_tool_advertises_read_only_hints(cfg: Config) -> None:
+    """The wire form, not the constant: a client must see ``readOnlyHint: true`` (m3f-M6).
+
+    ChatGPT treats a tool *without* the hint as a write action and asks for confirmation
+    ("Tools without this hint are treated as write actions"), which is why docs/chatgpt-connect.md
+    tells readers the seven tools are not treated as writes. The annotations were set at
+    construction and never asserted to survive the handshake — this closes that gap for every
+    tool, and pins ``openWorldHint: false`` so no tool claims to reach the open world.
+    """
+    tools = _list_tools(cfg)
+    assert len(tools) == len(TOOL_NAMES)
+    for tool in tools:
+        annotations = tool.annotations
+        assert annotations is not None, tool.name
+        assert annotations.readOnlyHint is True, tool.name
+        assert annotations.openWorldHint is False, tool.name
+        assert annotations.destructiveHint is not True, tool.name
 
 
 def test_every_tool_has_a_published_schema_file() -> None:
@@ -416,6 +439,8 @@ def test_internal_errors_arrive_redacted(
     assert payload == {}
 
 
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
 DOC_PATHS = [
     Path(__file__).resolve().parents[1] / "README.md",
     *sorted((Path(__file__).resolve().parents[1] / "docs").glob("*.md")),
@@ -486,24 +511,131 @@ def test_every_documented_launch_command_parses(
     block exports one, absent otherwise — which is also what makes the loopback/``--insecure``
     examples behave as docs/chatgpt-connect.md describes.
     """
-    env: dict[str, str] = {"PATH": "/usr/bin:/bin", "HOME": str(home.root)}
-    if token_exported:
-        env[_TOKEN_EXPORT] = "documented-token"
+    env = _documented_env(home.root, token_exported)
     tokens = shlex.split(line)
     argv = tokens[tokens.index("hermes-fleetwatch-mcp") + 1 :]
-    # A shell would expand `~`/`$HOME` before the process ever saw the flag; shlex does not, so
-    # point every documented home at this test's fixture. Without this the command reads the
-    # developer's real home (passes on a laptop) and a runner's empty one (EXIT_CONFIG).
-    documented_homes = {
-        "~/.hermes",
-        "$HOME/.hermes",
-        "/Users/you/.hermes",
-        str(Path("~/.hermes").expanduser()),
-    }
-    argv = [str(home.root) if item in documented_homes else item for item in argv]
+    argv = [_shell_expand(item, home.root) for item in argv]
     assert page
     assert server_mod.main([*argv, "--check"], environ=env) == 0
     capsys.readouterr()
+
+
+def _documented_env(home_root: Path, token_exported: bool) -> dict[str, str]:
+    """The environment a reader's shell would hand the process — and nothing else.
+
+    Pinned rather than inherited: a developer's exported token must not make a token-less
+    example pass, and a runner's ``HOME`` must not change what a home path resolves to.
+    """
+    env: dict[str, str] = {"PATH": _documented_path(), "HOME": str(home_root)}
+    if token_exported:
+        env[_TOKEN_EXPORT] = "documented-token"
+    return env
+
+
+def _documented_path() -> str:
+    """A PATH with ``uv`` and the system — and deliberately **not** this checkout's ``.venv/bin``.
+
+    The test process runs inside ``uv run``, which puts the project's ``.venv/bin`` on ``PATH``.
+    Inheriting that would let a documented command find ``hermes-fleetwatch-mcp`` by name and
+    hide exactly the bug this pins (m3f-M1: ``Failed to spawn`` outside the checkout).
+    """
+    uv = shutil.which("uv")
+    assert uv is not None, "uv must be on PATH to run the documented commands"
+    return os.pathsep.join([str(Path(uv).parent), "/usr/bin", "/bin", "/usr/sbin", "/sbin"])
+
+
+def _shell_expand(token: str, home_root: Path) -> str:
+    """Expand the tokens a shell would expand before the process saw ``argv``.
+
+    ``shlex`` does not do tilde or variable expansion, and the docs deliberately use
+    ``$FLEETWATCH_REPO`` and ``$HOME`` so they work from any directory. Point them at the
+    checkout and the fixture home the way a reader's shell would.
+    """
+    documented_homes = {
+        "~/.hermes",
+        "$HOME/.hermes",
+        "${HOME}/.hermes",
+        "/Users/you/.hermes",
+        str(Path("~/.hermes").expanduser()),
+    }
+    if token in documented_homes:
+        return str(home_root)
+    if token in {"$FLEETWATCH_REPO", "${FLEETWATCH_REPO}", "/absolute/path/to/hermes-monitor/repo"}:
+        return str(REPO_ROOT)
+    return token
+
+
+@pytest.mark.parametrize(
+    ("page", "line", "token_exported"),
+    _documented_launch_lines(),
+    ids=lambda value: str(value)[:44],
+)
+@pytest.mark.parametrize("cwd_kind", ["home", "scratch"])
+def test_every_documented_launch_command_runs_from_any_directory(
+    page: str, line: str, token_exported: bool, cwd_kind: str, tmp_path: Path
+) -> None:
+    """m3f-M1: the docs used to fail outside the checkout (``Failed to spawn``).
+
+    This runs the documented text through ``bash``, with the documented ``FLEETWATCH_REPO``
+    exported, from a directory that is **not** the repo: a tunnel client or desktop MCP client
+    launches servers from its own cwd, and a shell can sit anywhere. Without
+    ``uv run --directory`` this fails with ``error: Failed to spawn`` — the bug this pins.
+    """
+    fake_home = tmp_path / "fake-home"
+    (fake_home / ".hermes").mkdir(parents=True)  # a reader's home exists; the DB need not
+    scratch = tmp_path / "elsewhere"
+    scratch.mkdir()
+    # README commands are written "from the checkout" (the sync step needs a project); the
+    # guide's are written to run anywhere, including from a client's own working directory.
+    cwd = REPO_ROOT if page == "README.md" else (fake_home if cwd_kind == "home" else scratch)
+    if page == "README.md":
+        assert cwd == REPO_ROOT  # the page's stated contract: run from the checkout
+    else:
+        assert REPO_ROOT != cwd and REPO_ROOT not in cwd.parents
+
+    script = ["set -euo pipefail"]
+    if token_exported:
+        script.append(f"export {_TOKEN_EXPORT}=documented-token")
+    script.append(f"{line} --check")
+    env = {
+        "PATH": _documented_path(),
+        "HOME": str(fake_home),
+        "FLEETWATCH_REPO": str(REPO_ROOT),
+        # Reuse the cache this test is already running out of: no network, no re-download.
+        "UV_CACHE_DIR": os.environ.get("UV_CACHE_DIR", str(Path.home() / ".cache" / "uv")),
+        "UV_PYTHON_DOWNLOADS": "never",
+    }
+    result = subprocess.run(
+        ["bash", "-c", "\n".join(script)], cwd=cwd, env=env, capture_output=True, text=True
+    )
+    assert result.returncode == 0, (
+        page,
+        line,
+        cwd_kind,
+        result.stdout[-2000:],
+        result.stderr[-2000:],
+    )
+    summary = json.loads(result.stdout)
+    assert summary["server"] == "hermes-fleetwatch"
+    assert "Failed to spawn" not in result.stderr
+
+
+def test_documented_repo_paths_exist() -> None:
+    """No fictional files in the docs: every repo-relative path a page cites must exist."""
+    # Only repo-rooted citations count: a bare filename may legitimately name agent state
+    # (``auth.json``, ``cron/jobs.json``) that lives in a HERMES_HOME, not in this repo.
+    repo_roots = ("src/", "tests/", "docs/", "schema/", "scripts/")
+    missing: list[str] = []
+    for path in DOC_PATHS:
+        text = path.read_text(encoding="utf-8")
+        for cited in re.findall(r"`([A-Za-z0-9_./-]+\.(?:py|json|md|toml|sh))`", text):
+            if "<" in cited or not cited.startswith(repo_roots):
+                continue
+            candidates = [path.parent / cited, REPO_ROOT / cited]
+            candidates.append(REPO_ROOT / "src" / "hermes_fleetwatch" / cited)
+            if not any(candidate.exists() for candidate in candidates):
+                missing.append(f"{path.name}: {cited}")
+    assert not missing, f"documented paths that do not exist: {missing}"
 
 
 # --- launcher -----------------------------------------------------------------------

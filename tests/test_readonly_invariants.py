@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import ast
 import re
+from collections.abc import Mapping
 from pathlib import Path
 
 import pytest
@@ -219,20 +220,26 @@ def _poisoned_names(stmt: ast.stmt) -> set[str]:
     return names
 
 
-def _scope_env(stmts: list[ast.stmt]) -> dict[str, str | None]:
+def _scope_env(
+    stmts: list[ast.stmt], inherited: Mapping[str, str | None] | None = None
+) -> dict[str, str | None]:
     """Constant-propagate ``NAME = <renderable string>`` through one statement list.
 
-    Statements run top to bottom, so the last assignment wins. A compound block
-    (``if``/``try``/``with``/``for``) may or may not run, so names it assigns are
-    poisoned to ``None`` (unknown) for the rest of the scope.
+    Statements run top to bottom, so the last assignment wins. ``inherited`` carries the
+    enclosing constants in *for rendering only* — a local ``m = MODE`` therefore resolves
+    to the module's value of ``MODE``, and so does a second copy of that copy. Locals still
+    shadow: an assignment the guard cannot render poisons the name to ``None``. A compound
+    block (``if``/``try``/``with``/``for``) may or may not run, so names it assigns are
+    poisoned for the rest of the scope.
 
-    Deliberate limits (m2d-05, best-effort): intra-scope only — no inter-procedural
-    flow, no mutable containers or attributes, no loop fixpoint, nothing through
-    ``.format``/``%``/``"".join``. Anything unproven renders as unknown rather than
-    guessing, so the guard can only miss, never slander.
+    Deliberate limits (best-effort): no inter-procedural *arguments*, no mutable containers
+    or attributes, no loop fixpoint, nothing through ``.format``/``%``/``"".join``, no
+    imports. Anything unproven renders as unknown rather than guessing, so the guard can
+    only miss, never slander. What it *does* catch is pinned by
+    ``test_value_flow_guard_follows_local_copies``.
     """
 
-    env: dict[str, str | None] = {}
+    env: dict[str, str | None] = dict(inherited or {})
     for stmt in stmts:
         if isinstance(stmt, ast.Assign):
             rendered = _render(stmt.value, env)
@@ -246,6 +253,15 @@ def _scope_env(stmts: list[ast.stmt]) -> dict[str, str | None]:
             for name in _poisoned_names(stmt):
                 env[name] = None
     return env
+
+
+def _param_names(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> set[str]:
+    args = fn.args
+    names = {a.arg for a in [*args.posonlyargs, *args.args, *args.kwonlyargs]}
+    for extra in (args.vararg, args.kwarg):
+        if extra is not None:
+            names.add(extra.arg)
+    return names
 
 
 def _call_envs(tree: ast.Module) -> dict[int, dict[str, str | None]]:
@@ -262,8 +278,9 @@ def _call_envs(tree: ast.Module) -> dict[int, dict[str, str | None]]:
     def walk(node: ast.AST, env: dict[str, str | None]) -> None:
         for child in ast.iter_child_nodes(node):
             if isinstance(child, ast.FunctionDef | ast.AsyncFunctionDef):
-                inner = dict(env)
-                inner.update(_scope_env(child.body))
+                inner = _scope_env(child.body, env)
+                for param in _param_names(child):
+                    inner[param] = None  # a parameter shadows whatever the enclosing scope had
                 walk(child, inner)
             else:
                 if isinstance(child, ast.Call):
@@ -342,7 +359,8 @@ def test_no_open_for_writing_outside_main() -> None:
 
     The mode argument is resolved through module- and function-scope constants, ``+``
     and one-level f-strings (m2d-05), so ``MODE = "w"; open(p, MODE)`` is caught just
-    like the literal. See ``_scope_env`` for the deliberate limits.
+    like the literal — including a local ``m = MODE`` copy. See ``_scope_env`` for the
+    deliberate limits.
     """
     offenders = _scan_write_opens(SRC)
     assert not offenders, f"write-mode open outside allowlist: {offenders}"
@@ -379,6 +397,29 @@ def test_value_flow_guard_catches_planted_constant_and_fstring_modes(tmp_path: P
     sqlite_offenders = _scan_sqlite_modes(pkg)
     assert len(sqlite_offenders) == 1, sqlite_offenders
     assert "mode=rw" in sqlite_offenders[0]
+
+
+def test_value_flow_guard_follows_local_copies(tmp_path: Path) -> None:
+    """A local copy of a module constant is still that constant (m3f-M5).
+
+    The docstring used to claim this was out of reach. It was: ``_scope_env`` started from
+    an empty mapping, so ``m = MODE`` rendered as unknown and the guard went quiet. Now the
+    enclosing scope seeds rendering, so one copy and two copies both resolve.
+    """
+    pkg = tmp_path / "copied"
+    pkg.mkdir()
+    (pkg / "copy.py").write_text(
+        'MODE = "w"\n'
+        "def sink(path, mode_input):\n"
+        "    m = MODE\n"
+        "    n = m\n"
+        "    open(path, n)\n"
+        "    return open(path, mode_input)\n",
+        encoding="utf-8",
+    )
+    offenders = _scan_write_opens(pkg)
+    # one copy (line 5) is caught; the parameter is unknown and is not guessed at (line 6)
+    assert offenders == ["copy.py:5 open(mode='w')"], offenders
 
 
 def test_value_flow_guard_accepts_read_only_shapes(tmp_path: Path) -> None:

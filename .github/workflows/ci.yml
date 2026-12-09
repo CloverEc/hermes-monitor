@@ -75,7 +75,7 @@ jobs:
       - name: documented launch commands (scrubbed environment)
         run: |
           env -i PATH="$PATH" HOME="$(mktemp -d)" \
-            uv run --extra mcp pytest -q tests/test_mcp_server.py -k documented_launch
+            uv run --extra mcp pytest -q tests/test_mcp_server.py -k "documented or any_directory"
       - name: server starts and lists its tools (stdio, no side effects)
         run: |
           mkdir -p "$RUNNER_TEMP/fw-home"

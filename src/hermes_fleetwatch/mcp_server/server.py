@@ -313,7 +313,12 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
             "--http exposes StreamableHTTP on loopback behind a bearer token."
         ),
     )
-    parser.add_argument("--config", "-c", help="path to config.json (default: discovery)")
+    parser.add_argument(
+        "--config",
+        "-c",
+        metavar="PATH",
+        help="path to config.json (default: $HERMES_FLEETWATCH_CONFIG, else --homes)",
+    )
     parser.add_argument(
         "--homes",
         action="append",
@@ -341,8 +346,15 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
         action="store_true",
         help="alias for --transport streamable-http",
     )
-    parser.add_argument("--host", default=None, help="HTTP bind host (default: config/127.0.0.1)")
-    parser.add_argument("--port", type=int, default=None, help="HTTP bind port (default: 8765)")
+    parser.add_argument(
+        "--host", default=None, help="HTTP bind host (default: http.host in config, else 127.0.0.1)"
+    )
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=None,
+        help="HTTP bind port (default: http.port in config, else 8765)",
+    )
     parser.add_argument(
         "--auth-env",
         default=None,
