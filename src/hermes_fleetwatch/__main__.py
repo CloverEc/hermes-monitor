@@ -23,9 +23,10 @@ import json
 import sys
 from dataclasses import replace
 from pathlib import Path
-from typing import Final
+from typing import Any, Final
 
 from hermes_fleetwatch.core.config import BoardScope, Config, ConfigError, load_json_file
+from hermes_fleetwatch.core.rules import suppress_duplicate_liveness
 from hermes_fleetwatch.core.sessions import SessionsApi
 from hermes_fleetwatch.core.snapshot import (
     LocalFleetSnapshot,
@@ -63,6 +64,12 @@ def build_parser() -> argparse.ArgumentParser:
         dest="all_findings",
         help="include healthy (ok) verdicts in the findings section",
     )
+    snap.add_argument(
+        "--no-suppressed",
+        action="store_true",
+        dest="no_suppressed",
+        help="drop the ticker_silent row when scheduler_alive already fires (m2d-03)",
+    )
     snap.add_argument("--json", action="store_true", dest="json_output", help="compact JSON")
 
     findings = sub.add_parser(
@@ -74,6 +81,12 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         dest="all_findings",
         help="include healthy (ok) verdicts as well",
+    )
+    findings.add_argument(
+        "--no-suppressed",
+        action="store_true",
+        dest="no_suppressed",
+        help="drop the ticker_silent row when scheduler_alive already fires (m2d-03)",
     )
     findings.add_argument("--json", action="store_true", dest="json_output", help="compact JSON")
 
@@ -210,6 +223,7 @@ def main(argv: list[str] | None = None) -> int:
     text = snapshot.to_json(
         indent=None if args.json_output else 2,
         all_findings=bool(getattr(args, "all_findings", False)),
+        no_suppressed=bool(getattr(args, "no_suppressed", False)),
     )
     if args.out:
         try:
@@ -293,11 +307,18 @@ def _print_findings(snapshot: Snapshot, args: argparse.Namespace) -> int:
     findings = [item for node in _node_list(snapshot) for item in node.findings]
     if not args.all_findings:
         findings = [item for item in findings if item.get("state") != "ok"]
+    suppressed: list[dict[str, Any]] = []
+    if getattr(args, "no_suppressed", False):
+        findings, suppressed = suppress_duplicate_liveness(findings)
     doc = {
         "schema_version": 1,
         "read_at": snapshot.read_at,
         "findings": findings,
     }
+    if getattr(args, "no_suppressed", False):
+        doc["findings_suppressed"] = [
+            {"finding_id": item.get("finding_id"), "rule": item.get("rule")} for item in suppressed
+        ]
     print(json.dumps(doc, sort_keys=True, indent=None if args.json_output else 2))
     return EXIT_PARTIAL if any(item.get("state") == "firing" for item in findings) else EXIT_OK
 

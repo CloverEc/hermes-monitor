@@ -58,6 +58,10 @@ def _assert_valid(item: dict[str, Any], schema: dict[str, Any]) -> None:
     assert isinstance(item["first_seen"], int) and isinstance(item["last_seen"], int)
     if item["state"] == "insufficient_evidence":
         assert item["reason"]
+    # m2d-03: optional, but when present it must be well-formed ids.
+    for ref in item.get("related_finding", []):
+        assert isinstance(ref, str) and len(ref) == 16
+        assert all(ch in "0123456789abcdef" for ch in ref)
 
 
 def test_snapshot_carries_findings_section(home: Path, tmp_path: Path) -> None:
@@ -136,3 +140,85 @@ def test_cli_findings_pretty_output_parses(home: Path, capsys: pytest.CaptureFix
     out = capsys.readouterr().out
     assert rc in (EXIT_OK, EXIT_PARTIAL)
     assert json.loads(out)["findings"]
+
+
+# --- m2d-03: --no-suppressed (opt-in collapse of the duplicate liveness pair) -------
+
+_TICKER_ID = "0123456789abcdef"
+_ALIVE_ID = "fedcba9876543210"
+
+
+class _Stub:
+    """Minimal stand-in for NodeSnapshot: _print_findings only needs these two."""
+
+    def __init__(self, findings: list[dict[str, Any]]) -> None:
+        self.read_at = 1_800_000_000
+        self.findings = findings
+
+
+def _liveness_pair() -> list[dict[str, Any]]:
+    def verdict(rule: str, fid: str, related: str) -> dict[str, Any]:
+        return {
+            "schema_version": 1,
+            "finding_id": fid,
+            "detector": "N2",
+            "rule": rule,
+            "severity": "warning",
+            "state": "firing",
+            "node": "n1",
+            "board": None,
+            "profile": "maint",
+            "subject": "profile:maint",
+            "evidence": [
+                {"path": "cron.value.cron[0].ticker_heartbeat.content_age_s", "value": 900}
+            ],
+            "first_seen": 1,
+            "last_seen": 1,
+            "reason": "stale",
+            "related_finding": [related],
+        }
+
+    return [
+        verdict("ticker_silent", _TICKER_ID, _ALIVE_ID),
+        verdict("scheduler_alive", _ALIVE_ID, _TICKER_ID),
+    ]
+
+
+@pytest.fixture()
+def stubbed(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        "hermes_fleetwatch.__main__.collect_local", lambda cfg: _Stub(_liveness_pair())
+    )
+
+
+def test_m2d03_cli_default_keeps_both_liveness_rows(
+    home: Path, stubbed: None, capsys: pytest.CaptureFixture[str]
+) -> None:
+    rc = main(["findings", "--homes", str(home), "--json"])
+    doc = json.loads(capsys.readouterr().out)
+    assert rc == EXIT_PARTIAL
+    assert [item["rule"] for item in doc["findings"]] == ["ticker_silent", "scheduler_alive"]
+    assert "findings_suppressed" not in doc
+
+
+def test_m2d03_cli_no_suppressed_drops_the_narrow_row_auditably(
+    home: Path, stubbed: None, capsys: pytest.CaptureFixture[str]
+) -> None:
+    rc = main(["findings", "--homes", str(home), "--no-suppressed", "--json"])
+    doc = json.loads(capsys.readouterr().out)
+    assert rc == EXIT_PARTIAL
+    assert [item["rule"] for item in doc["findings"]] == ["scheduler_alive"]
+    assert doc["findings_suppressed"] == [{"finding_id": _TICKER_ID, "rule": "ticker_silent"}]
+
+
+def test_m2d03_cli_no_suppressed_is_a_noop_without_a_pair(
+    home: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    lonely = _liveness_pair()[:1]
+    lonely[0]["related_finding"] = []
+    monkeypatch.setattr("hermes_fleetwatch.__main__.collect_local", lambda cfg: _Stub(lonely))
+    rc = main(["findings", "--homes", str(home), "--no-suppressed", "--json"])
+    doc = json.loads(capsys.readouterr().out)
+    assert rc == EXIT_PARTIAL
+    assert [item["rule"] for item in doc["findings"]] == ["ticker_silent"]
+    assert doc["findings_suppressed"] == []
