@@ -50,16 +50,25 @@ def task(task_id: str, status: str = "running", **extra: Any) -> dict[str, Any]:
 
 
 def board(
-    rows: list[dict[str, Any]], *, state: str = "ok", total: int | None = None
+    rows: list[dict[str, Any]],
+    *,
+    state: str = "ok",
+    total: int | None = None,
+    events: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     total = len(rows) if total is None else total
+    event_rows = events or []
     return {
         "tasks": envelope(
             "kanban.tasks",
             {"rows": rows, "limit": 500, "total": total, "truncated": False},
             state=state,
         ),
-        "events": envelope("kanban.events", {"rows": [], "total": 0, "truncated": False}),
+        "events": envelope(
+            "kanban.events",
+            {"rows": event_rows, "total": len(event_rows), "truncated": False},
+            state=state,
+        ),
     }
 
 
@@ -81,6 +90,24 @@ def dispatch(workers: list[dict[str, Any]], *, state: str = "ok") -> dict[str, A
         ),
         "auto_decompose": envelope(
             "dispatch_guard.auto_decompose", {"count": 0, "first_20": []}, state=state
+        ),
+        "config_drift": envelope(
+            "dispatch_guard.config_drift",
+            {
+                "path": "/home/config.yaml",
+                "exists": True,
+                "file_values": {
+                    "auto_decompose": False,
+                    "dispatch_in_gateway": False,
+                    "dispatch_interval_seconds": 60,
+                    "failure_limit": 2,
+                },
+                "effective_values": {"auto_decompose": False, "dispatch_in_gateway": False},
+                "missing_keys": [],
+                "effective_error": None,
+                "note": "",
+            },
+            state=state,
         ),
     }
 
@@ -654,7 +681,7 @@ def test_n3_auto_decompose_churn_fires_warning() -> None:
 def test_n3_unreadable_dispatch_guard_is_insufficient() -> None:
     found = detect_n3(
         node="n1",
-        boards={"default": board([task("t1")])},
+        boards={},
         dispatch_guard={"worker_processes": envelope("x", None, state="unknown")},
         thresholds=TH,
         now=NOW,
@@ -1269,3 +1296,151 @@ def test_m2m2_job_outcomes_does_not_call_a_fresh_run_missed() -> None:
         },
     )
     assert by_rule(cron_verdicts(row), "job_outcomes")[0].state == "ok"
+
+
+# --- M2-M3: dispatch config drift and event anomalies (DESIGN §5.7) ---
+
+
+def drift(value: dict[str, Any], *, state: str = "ok") -> dict[str, Any]:
+    guard = dispatch([])
+    guard["config_drift"] = envelope("dispatch_guard.config_drift", value, state=state)
+    return guard
+
+
+def test_m2m3_config_drift_fires_when_auto_decompose_enabled() -> None:
+    guard = drift(
+        {
+            "path": "/home/config.yaml",
+            "exists": True,
+            "file_values": {"auto_decompose": True, "dispatch_in_gateway": False},
+            "effective_values": {"auto_decompose": True, "dispatch_in_gateway": False},
+            "missing_keys": [],
+        }
+    )
+    found = by_rule(
+        detect_n3(node="n1", boards={}, dispatch_guard=guard, thresholds=TH, now=NOW),
+        "config_drift",
+    )
+    assert found[0].state == "firing"
+    assert "auto_decompose" in found[0].reason
+
+
+def test_m2m3_config_drift_fires_when_effective_overrides_file() -> None:
+    guard = drift(
+        {
+            "path": "/home/config.yaml",
+            "exists": True,
+            "file_values": {"auto_decompose": False, "dispatch_interval_seconds": 60},
+            "effective_values": {"auto_decompose": False, "dispatch_interval_seconds": 5},
+            "missing_keys": [],
+        }
+    )
+    found = by_rule(
+        detect_n3(node="n1", boards={}, dispatch_guard=guard, thresholds=TH, now=NOW),
+        "config_drift",
+    )
+    assert found[0].state == "firing"
+    assert "dispatch_interval_seconds" in found[0].reason
+
+
+def test_m2m3_config_drift_is_ok_when_safe_and_consistent() -> None:
+    found = by_rule(
+        detect_n3(node="n1", boards={}, dispatch_guard=dispatch([]), thresholds=TH, now=NOW),
+        "config_drift",
+    )
+    assert found[0].state == "ok"
+
+
+def test_m2m3_config_drift_is_insufficient_when_drivers_are_unset() -> None:
+    guard = drift(
+        {
+            "path": "/home/config.yaml",
+            "exists": True,
+            "file_values": {"failure_limit": 5},
+            "effective_values": {},
+            "missing_keys": ["auto_decompose", "dispatch_in_gateway"],
+        }
+    )
+    found = by_rule(
+        detect_n3(node="n1", boards={}, dispatch_guard=guard, thresholds=TH, now=NOW),
+        "config_drift",
+    )
+    assert found[0].state == "insufficient_evidence"
+    assert "cannot be verified" in found[0].reason
+
+
+def test_m2m3_config_drift_is_insufficient_when_unreadable() -> None:
+    guard = dispatch([], state="unreachable")
+    found = by_rule(
+        detect_n3(node="n1", boards={}, dispatch_guard=guard, thresholds=TH, now=NOW),
+        "config_drift",
+    )
+    assert found[0].state == "insufficient_evidence"
+
+
+def events(*kinds: str, base: int | None = None) -> list[dict[str, Any]]:
+    start = NOW - 600 if base is None else base
+    return [
+        {"id": index + 1, "kind": kind, "task_id": "t1", "created_at": start + index * 10}
+        for index, kind in enumerate(kinds)
+    ]
+
+
+def test_m2m3_reclaim_storm_fires_at_threshold() -> None:
+    rows = events(*["reclaimed"] * 5)
+    found = detect_n3(
+        node="n1",
+        boards={"b1": board([], events=rows)},
+        dispatch_guard=dispatch([]),
+        thresholds=TH,
+        now=NOW,
+    )
+    storm = by_rule(found, "reclaim_storm")[0]
+    assert storm.state == "firing"
+    assert "threshold 5" in storm.reason
+
+
+def test_m2m3_reclaim_storm_ignores_events_outside_window() -> None:
+    rows = events(*["reclaimed"] * 5, base=NOW - 86_400)
+    found = detect_n3(
+        node="n1",
+        boards={"b1": board([], events=rows)},
+        dispatch_guard=dispatch([]),
+        thresholds=TH,
+        now=NOW,
+    )
+    assert by_rule(found, "reclaim_storm")[0].state == "ok"
+
+
+def test_m2m3_spawn_failed_streak_fires_at_failure_limit() -> None:
+    rows = events("spawn_failed", "spawn_failed")
+    found = detect_n3(
+        node="n1",
+        boards={"b1": board([], events=rows)},
+        dispatch_guard=dispatch([]),
+        thresholds=TH,
+        now=NOW,
+    )
+    spawn = by_rule(found, "spawn_failed")[0]
+    assert spawn.state == "firing"
+    assert "failure_limit 2" in spawn.reason
+
+
+def test_m2m3_spawn_failed_streak_resets_after_a_later_event() -> None:
+    rows = events("spawn_failed", "spawn_failed", "spawned")
+    found = detect_n3(
+        node="n1",
+        boards={"b1": board([], events=rows)},
+        dispatch_guard=dispatch([]),
+        thresholds=TH,
+        now=NOW,
+    )
+    assert by_rule(found, "spawn_failed")[0].state == "ok"
+
+
+def test_m2m3_reclaim_storm_is_insufficient_when_events_unreadable() -> None:
+    broken = board([], state="unreachable")
+    found = detect_n3(
+        node="n1", boards={"b1": broken}, dispatch_guard=dispatch([]), thresholds=TH, now=NOW
+    )
+    assert by_rule(found, "reclaim_storm")[0].state == "insufficient_evidence"

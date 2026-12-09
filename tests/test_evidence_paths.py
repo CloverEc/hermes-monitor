@@ -68,6 +68,18 @@ def rich_document() -> dict[str, Any]:
     ]
     boards = {
         "b1": {
+            "events": env(
+                "kanban.events",
+                {
+                    "rows": [
+                        {"id": 1, "kind": "reclaimed", "task_id": "t1", "created_at": NOW - 60},
+                        {"id": 2, "kind": "spawn_failed", "task_id": "t4", "created_at": NOW - 5},
+                    ],
+                    "total": 2,
+                    "limit": 500,
+                    "truncated": False,
+                },
+            ),
             "tasks": env(
                 "kanban.tasks",
                 {
@@ -76,7 +88,7 @@ def rich_document() -> dict[str, Any]:
                     "limit": 500,
                     "truncated": False,
                 },
-            )
+            ),
         }
     }
     goals = env(
@@ -223,6 +235,23 @@ def rich_document() -> dict[str, Any]:
             "dispatch.auto_decompose",
             {"count": 1, "first_20": [{"task_id": "t1", "title": "x"}]},
         ),
+        "config_drift": env(
+            "dispatch.config_drift",
+            {
+                "path": "/home/config.yaml",
+                "exists": True,
+                "file_values": {
+                    "auto_decompose": True,
+                    "dispatch_in_gateway": True,
+                    "dispatch_interval_seconds": 60,
+                    "failure_limit": 2,
+                },
+                "effective_values": {"auto_decompose": True, "dispatch_in_gateway": False},
+                "missing_keys": [],
+                "effective_error": None,
+                "note": "",
+            },
+        ),
     }
     worktrees = {
         "worktrees": env(
@@ -335,6 +364,7 @@ UNREADABLE_DOCUMENT = {
     "boards": {
         "b1": {
             "tasks": env("kanban.tasks", None, state="unreachable"),
+            "events": env("kanban.events", None, state="unreachable"),
         }
     },
     "goals": env("state.goals", None, state="unreachable"),
@@ -344,6 +374,7 @@ UNREADABLE_DOCUMENT = {
         "worker_processes": env("dispatch.worker_processes", None, state="unreachable"),
         "claim_without_assign": env("dispatch.claim_without_assign", None, state="unreachable"),
         "auto_decompose": env("dispatch.auto_decompose", None, state="unreachable"),
+        "config_drift": env("dispatch.config_drift", None, state="unreachable"),
     },
     "worktrees": {"worktrees": env("worktrees.status", None, state="unreachable")},
     "profiles": {

@@ -24,6 +24,7 @@ from dataclasses import dataclass
 from typing import Any, Final
 
 from .config import ThresholdsCfg
+from .dispatch_guard import DRIFT_KEYS
 from .evidence import join
 from .state import JOBS_LOCK_TTL_S
 
@@ -1288,7 +1289,210 @@ def detect_n3(
                 now=now,
             )
         )
+    _detect_dispatch_config_drift(findings, node=node, dispatch_guard=dispatch_guard, now=now)
+    _detect_dispatch_events(findings, node=node, boards=boards, thresholds=thresholds, now=now)
     return _dedupe(findings)
+
+
+DRIFT_EXPECTED_DEFAULTS: Final[dict[str, bool]] = {
+    "auto_decompose": False,
+    "dispatch_in_gateway": False,
+}
+RECLAIM_STORM_WINDOW_S: Final = 600
+
+
+def _detect_dispatch_config_drift(
+    findings: list[Finding],
+    *,
+    node: str,
+    dispatch_guard: dict[str, Any],
+    now: int,
+) -> None:
+    """DESIGN §5.7 item 4: effective dispatch config must match the configured file."""
+
+    env = dispatch_guard.get("config_drift")
+    value = _value(env)
+    if value is None:
+        findings.append(
+            _finding(
+                detector="N3",
+                rule="config_drift",
+                severity="warning",
+                state="insufficient_evidence",
+                node=node,
+                subject="config",
+                evidence=[("dispatch_guard.config_drift.state", env.get("state") if env else None)],
+                reason="dispatch config unreadable: drift is not judged",
+                now=now,
+            )
+        )
+        return
+
+    file_raw = value.get("file_values")
+    file_values: dict[str, Any] = file_raw if isinstance(file_raw, dict) else {}
+    eff_raw = value.get("effective_values")
+    effective_values: dict[str, Any] = eff_raw if isinstance(eff_raw, dict) else {}
+    drifted: list[str] = []
+    for key, expected in DRIFT_EXPECTED_DEFAULTS.items():
+        # An unset key takes the upstream default; an explicit True deviates from the
+        # expectation that gateways run with dispatch/DECOMpose disabled.
+        observed = effective_values.get(key, file_values.get(key, expected))
+        if observed is True and expected is False:
+            drifted.append(key)
+    for key in DRIFT_KEYS:
+        if key in file_values and key in effective_values:
+            if file_values[key] != effective_values[key]:
+                drifted.append(key)
+    drifted = sorted(set(drifted))
+    # A key absent from both the file and the effective view is not the upstream
+    # default - it is unknown, and unknown must never read as ok (DESIGN 3.2).
+    unverifiable = sorted(
+        key
+        for key in DRIFT_EXPECTED_DEFAULTS
+        if key not in effective_values and key not in file_values
+    )
+    if drifted:
+        drift_state = "firing"
+        drift_reason = (
+            "effective dispatch config deviates from the configured kanban block: "
+            + ", ".join(drifted)
+        )
+    elif value.get("effective_error") or unverifiable:
+        drift_state = "insufficient_evidence"
+        drift_reason = (
+            "effective dispatch config cannot be verified (missing: "
+            + ", ".join(unverifiable or ["effective_values"])
+            + "): drift is not judged"
+        )
+    else:
+        drift_state, drift_reason = "ok", ""
+    findings.append(
+        _finding(
+            detector="N3",
+            rule="config_drift",
+            severity="warning",
+            state=drift_state,
+            node=node,
+            subject="config",
+            evidence=[
+                ("dispatch_guard.config_drift.value.file_values", file_values),
+                ("dispatch_guard.config_drift.value.effective_values", effective_values),
+                ("dispatch_guard.config_drift.value.missing_keys", value.get("missing_keys")),
+            ],
+            reason=drift_reason,
+            now=now,
+        )
+    )
+
+
+def _detect_dispatch_events(
+    findings: list[Finding],
+    *,
+    node: str,
+    boards: dict[str, dict[str, Any]],
+    thresholds: ThresholdsCfg,
+    now: int,
+) -> None:
+    """DESIGN §5.7 item 5: reclaim storms and spawn-failure streaks per board."""
+
+    limit = max(1, thresholds.failure_limit)
+    storm_limit = max(1, thresholds.reclaim_storm_per_10min)
+    for slug in sorted(boards):
+        board = boards.get(slug)
+        env = board.get("events") if isinstance(board, dict) else None
+        env_value = _value(env) or {}
+        rows_raw = env_value.get("rows") if isinstance(env_value, dict) else None
+        rows = (
+            [row for row in rows_raw if isinstance(row, dict)]
+            if isinstance(rows_raw, list)
+            else None
+        )
+        if _unreadable(env) or rows is None:
+            findings.append(
+                _finding(
+                    detector="N3",
+                    rule="reclaim_storm",
+                    severity="warning",
+                    state="insufficient_evidence",
+                    node=node,
+                    board=slug,
+                    subject=f"board:{slug}",
+                    evidence=[(f"boards.{slug}.events.state", env.get("state") if env else None)],
+                    reason="event history unreadable: reclaim/spawn anomalies are not judged",
+                    now=now,
+                )
+            )
+            continue
+
+        indexed = [
+            (index, row)
+            for index, row in enumerate(rows)
+            if isinstance(row, dict) and isinstance(row.get("created_at"), int)
+        ]
+        stamped: list[tuple[int, int, dict[str, Any]]] = sorted(
+            ((int(row["created_at"]), index, row) for index, row in indexed),
+            key=lambda item: (item[0], item[1]),
+        )
+        recent: list[tuple[int, dict[str, Any]]] = [
+            (index, row)
+            for created_at, index, row in stamped
+            if row.get("kind") in {"reclaimed", "stale"}
+            and 0 <= now - created_at <= RECLAIM_STORM_WINDOW_S
+        ]
+        findings.append(
+            _finding(
+                detector="N3",
+                rule="reclaim_storm",
+                severity="warning",
+                state="firing" if len(recent) >= storm_limit else "ok",
+                node=node,
+                board=slug,
+                subject=f"board:{slug}",
+                evidence=[
+                    (f"boards.{slug}.events.value.rows[{index}]", row) for index, row in recent[:5]
+                ]
+                or [(f"boards.{slug}.events.value.total", env_value.get("total"))],
+                reason=(
+                    f"{len(recent)} reclaimed/stale events in the last "
+                    f"{RECLAIM_STORM_WINDOW_S}s (threshold {storm_limit})"
+                    if len(recent) >= storm_limit
+                    else ""
+                ),
+                now=now,
+            )
+        )
+
+        streak: list[tuple[int, dict[str, Any]]] = []
+        for _created_at, index, row in reversed(stamped):
+            if row.get("kind") != "spawn_failed":
+                break
+            streak.append((index, row))
+            if len(streak) >= limit:
+                break
+        firing_streak = len(streak) >= limit
+        findings.append(
+            _finding(
+                detector="N3",
+                rule="spawn_failed",
+                severity="warning",
+                state="firing" if firing_streak else "ok",
+                node=node,
+                board=slug,
+                subject=f"board:{slug}",
+                evidence=[
+                    (f"boards.{slug}.events.value.rows[{index}]", row)
+                    for index, row in reversed(streak)
+                ]
+                or [(f"boards.{slug}.events.value.total", env_value.get("total"))],
+                reason=(
+                    f"{len(streak)} consecutive spawn_failed events "
+                    f"(failure_limit {limit}): the dispatcher is flailing"
+                    if firing_streak
+                    else ""
+                ),
+                now=now,
+            )
+        )
 
 
 # --- N4: worktree integrity ---------------------------------------------------------
