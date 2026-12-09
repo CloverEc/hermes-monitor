@@ -99,7 +99,17 @@ class NodeSnapshot:
     findings: list[dict[str, Any]] = field(default_factory=list)
     schema_version: int = SCHEMA_VERSION
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self, *, all_findings: bool = False) -> dict[str, Any]:
+        """Serialise; by default ``findings`` carries firing + insufficient only.
+
+        ``ok`` verdicts are audit noise in a live document (and dominated the wire
+        size), so they are omitted unless ``all_findings`` is set (``--all``).
+        ``findings_ok_count`` keeps the suppressed count visible instead of silent.
+        """
+        ok_count = sum(1 for item in self.findings if item.get("state") == "ok")
+        findings = (
+            self.findings if all_findings else [f for f in self.findings if f.get("state") != "ok"]
+        )
         return {
             "schema_version": self.schema_version,
             "node": self.node,
@@ -115,12 +125,13 @@ class NodeSnapshot:
             "worktrees": self.worktrees,
             "logs": self.logs,
             "resources": self.resources,
-            "findings": self.findings,
+            "findings": findings,
+            "findings_ok_count": ok_count,
             "config_echo": self.config_echo,
         }
 
-    def to_json(self, *, indent: int | None = None) -> str:
-        return json.dumps(self.to_dict(), sort_keys=True, indent=indent)
+    def to_json(self, *, indent: int | None = None, all_findings: bool = False) -> str:
+        return json.dumps(self.to_dict(all_findings=all_findings), sort_keys=True, indent=indent)
 
 
 @dataclass
@@ -132,16 +143,16 @@ class LocalFleetSnapshot:
     read_at: int
     schema_version: int = SCHEMA_VERSION
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self, *, all_findings: bool = False) -> dict[str, Any]:
         return {
             "schema_version": self.schema_version,
             "read_at": self.read_at,
-            "homes": [node.to_dict() for node in self.nodes],
+            "homes": [node.to_dict(all_findings=all_findings) for node in self.nodes],
             "config_echo": self.config_echo,
         }
 
-    def to_json(self, *, indent: int | None = None) -> str:
-        return json.dumps(self.to_dict(), sort_keys=True, indent=indent)
+    def to_json(self, *, indent: int | None = None, all_findings: bool = False) -> str:
+        return json.dumps(self.to_dict(all_findings=all_findings), sort_keys=True, indent=indent)
 
 
 Snapshot = NodeSnapshot | LocalFleetSnapshot

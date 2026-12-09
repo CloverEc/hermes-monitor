@@ -343,3 +343,21 @@ def test_node_identity_drops_a_stale_code_sha(home: Path, tmp_path: Path) -> Non
     identity = snap.node["value"]
     assert identity["version"] is None
     assert identity["node_id"].endswith("|noversion")
+
+
+def test_snapshot_findings_default_to_firing_and_insufficient(home: Path, tmp_path: Path) -> None:
+    """§6: the published document must not flood ``findings`` with ok verdicts."""
+
+    from hermes_fleetwatch.core.config import Config
+    from hermes_fleetwatch.core.snapshot import collect_local
+
+    cfg = Config.from_mapping({"homes": [str(home)]})
+    snapshot = collect_local(cfg, tmp_root=tmp_path / "scratch", now=1_800_000_000)
+    node = snapshot if not hasattr(snapshot, "nodes") else snapshot.nodes[0]
+    doc = node.to_dict()
+    assert all(item["state"] != "ok" for item in doc["findings"])
+    assert doc["findings_ok_count"] >= 1
+
+    audit = node.to_dict(all_findings=True)
+    assert len(audit["findings"]) == len(node.findings)
+    assert any(item["state"] == "ok" for item in audit["findings"])

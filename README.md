@@ -12,7 +12,7 @@ for remote ones such as ChatGPT). Distributed as the Python package `hermes-flee
 repository, `hermes-monitor`.
 
 - **License:** MIT
-- **Status:** M2b complete pending review (N1–N4 detection rules + `findings` CLI; §5.6 CPU/memory/disk-free/usage resource health)
+- **Status:** M2c review-fix in progress (N1–N4 detection rules + `findings` CLI; §5.6 CPU/memory/disk-free/usage resource health; §5.5 cron, §5.7 dispatch, §5.8 worktrees)
 - **Python:** 3.10+ (stdlib only; no runtime dependencies)
 
 ## What it monitors
@@ -21,9 +21,9 @@ repository, `hermes-monitor`.
 |---|---|
 | Cross-host Kanban | boards, task status counts, runs, events, freshness — per `(node, board)` |
 | Gateway & profiles | topology (multiplex vs multi-gateway), liveness consensus, per-profile state |
-| Goals & loops | stalled goals (`goal_stalled`), expired wait barriers (`wait_barrier_expired`), un-resumed goals (`goal_resume_failed`), continuations whose session left the active set (`continuation_stalled`), `/loop` and cron tickers |
-| Dispatch guard | unauthorized claims, auto-decompose churn, unintended workers, config drift |
-| Worktrees | orphaned, lost, or abnormally cleaned worktrees; stale worktree registry entries |
+| Goals & loops | stalled goals (`goal_stalled`), expired wait barriers (`wait_barrier_expired`), un-resumed goals (`goal_resume_failed`), continuations whose session left the active set (`continuation_stalled`), `/loop` tickers, cron `scheduler_alive` (heartbeat + writer pid), `scheduler_firing`, `job_outcomes` (running / late / missed with a reclaim window) |
+| Dispatch guard | unauthorized claims, auto-decompose churn (`#auto-decompose:allowed` parent-title exemption), unintended workers, config drift, reclaim storms, `spawn_failed` streaks |
+| Worktrees | orphaned, lost, or abnormally cleaned worktrees (needs the in-memory last-good capture of the previous poll); stale worktree registry entries |
 | Resources | host load + gateway CPU/RSS (per pid), host memory totals, per-home disk free (bytes + percent), DB/WAL sizes, `profiles/`·`logs/`·`cache/` subtree sizes, per-profile log sizes |
 
 Board visibility is an explicit allowlist (`boards.include` / `boards.exclude`, fnmatch
@@ -63,8 +63,9 @@ state only in its plugin data dir or private temp dirs.
   `/proc/meminfo` (Linux) or the optional read-only `hw.memsize` probe on macOS, which is
   skipped when the binary is absent; `os.statvfs()` for each home's volume; a bounded
   `os.walk` of `profiles/`, `logs/` and `cache/` (`followlinks=False`, no FIFO/socket reads,
-  ~200k-entry budget). The subtree-size cache lives in memory for the process lifetime and
-  is never written to disk.
+  ~200k-entry budget). The subtree-size cache and the last-good worktree capture live in
+  memory for the process lifetime and are never written to disk; a fresh process therefore
+  reports `worktree_abnormal_cleanup` as `insufficient_evidence` until it has seen two polls.
 - **Remote hosts** — a content-hash-pinned `fleetwatch.pyz` may be uploaded to
   `~/.cache/fleetwatch/` on allowlisted hosts over SSH and executed there (`python3 <pyz>
   --json`) with a dedicated read-only key. Optional HTTP reads are GET-only against a loopback
@@ -104,6 +105,36 @@ resources:                    # §5.6 collection budgets (not detector threshold
 `--board SLUG` adds a pattern for a single run; `config_echo` in every snapshot reports the
 effective scope. The maint deployment lists `hermes-maint` here so its own board is the only
 one read.
+
+## CLI
+
+```bash
+# one document for every configured home (default findings: firing + insufficient only)
+hermes-fleetwatch snapshot --homes ~/.hermes --json
+hermes-fleetwatch snapshot --homes ~/.hermes --all        # include ok verdicts (audit)
+hermes-fleetwatch snapshot --homes ~/.hermes --out /tmp/snap.json
+
+# rule verdicts only; exit 3 when anything is firing
+hermes-fleetwatch findings --homes ~/.hermes --board hermes-maint --json
+hermes-fleetwatch findings --homes ~/.hermes --all        # full audit including ok
+```
+
+Exit codes: `0` healthy, `3` at least one `firing` verdict (partial), `4` configuration error.
+`snapshot --out` refuses a path inside a configured `HERMES_HOME` unless `--force` is given.
+
+Payload keys: a snapshot has `schema_version`, `node`/`home`/`read_at` (single home) or
+`homes[]` (multi-home), `config_echo`, the §3.2 envelope sections (`boards`, `goals`, `loops`,
+`cron`, `dispatch_guard`, `worktrees`, `profiles`, `logs`, `resources`) and `findings` +
+`findings_ok_count`. The `findings` command emits
+`{schema_version, read_at, findings[]}`. Each finding record carries `schema_version`,
+`finding_id`, `detector`, `rule`, `severity`, `state` (`firing|ok|insufficient_evidence`),
+`node`, `board`, `profile`, `subject`, `evidence[]`, `reason`, `first_seen`, `last_seen`.
+Every `evidence[].path` is a dot-path that resolves against the same snapshot document
+(`boards.<slug>.tasks.value.rows[0]`, `cron.value.cron[0].ticker_heartbeat.age_s`, …); the
+test suite walks every fixture finding and fails if a path does not resolve. Thresholds
+appear as payload values, never as invented evidence roots.
+
+`findings --json` prints compact JSON; without `--json` the same document is pretty-printed.
 
 ## Quickstart — MCP server (arrives in M3)
 

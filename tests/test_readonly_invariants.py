@@ -52,7 +52,33 @@ DESTRUCTIVE_CALLS = {
     "shutil.copytree",
 }
 FORBIDDEN_IMPORTS = {"signal", "kill", "killpg", "SIGKILL", "SIGTERM", "SIGINT"}
-FORBIDDEN_ATTRS = {"system", "popen", "spawn", "spawnl", "spawnv", "execv", "execl"}
+FORBIDDEN_ATTRS = {
+    "system",
+    "popen",
+    "spawn",
+    "spawnl",
+    "spawnle",
+    "spawnlp",
+    "spawnlpe",
+    "spawnv",
+    "spawnve",
+    "spawnvp",
+    "spawnvpe",
+    "execv",
+    "execve",
+    "execvp",
+    "execvpe",
+    "execl",
+    "execle",
+    "execlp",
+    "execlpe",
+    "posix_spawn",
+    "posix_spawnp",
+}
+#: Mode characters that open a file for writing (``r+`` included).
+WRITE_MODE_CHARS = set("wax+")
+#: ``os.open`` flag names that permit mutation.
+WRITE_OPEN_FLAGS = {"O_WRONLY", "O_RDWR", "O_CREAT", "O_TRUNC", "O_APPEND"}
 
 
 def _modules() -> list[tuple[str, ast.Module]]:
@@ -145,6 +171,72 @@ def test_no_writes_outside_main() -> None:
             elif method == "mkdir" and rel not in MKDIR_ALLOWLIST:
                 offenders.append(f"{rel}:{node.lineno} {name}")
     assert not offenders, f"write outside allowlist: {offenders}"
+
+
+def _const_mode(node: ast.Call, index: int) -> str | None:
+    mode: ast.expr | None = node.args[index] if len(node.args) > index else None
+    for keyword in node.keywords:
+        if keyword.arg == "mode":
+            mode = keyword.value
+    if isinstance(mode, ast.Constant) and isinstance(mode.value, str):
+        return mode.value
+    return None
+
+
+def test_no_open_for_writing_outside_main() -> None:
+    """Builtin ``open`` and ``Path.open`` must not request a write mode outside __main__."""
+    offenders: list[str] = []
+    for rel, tree in _modules():
+        if rel in WRITE_ALLOWLIST:
+            continue
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            name = _call_name(node) or ""
+            mode: str | None = None
+            if name == "open":
+                mode = _const_mode(node, 1)
+            elif name.endswith(".open"):
+                mode = _const_mode(node, 0)
+            else:
+                continue
+            if mode and WRITE_MODE_CHARS & set(mode):
+                offenders.append(f"{rel}:{node.lineno} {name}(mode={mode!r})")
+    assert not offenders, f"write-mode open outside allowlist: {offenders}"
+
+
+def test_no_os_open_write_flags_outside_main() -> None:
+    offenders: list[str] = []
+    for rel, tree in _modules():
+        if rel in WRITE_ALLOWLIST:
+            continue
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            name = _call_name(node) or ""
+            if name != "os.open":
+                continue
+            flag_node: ast.expr | None = node.args[1] if len(node.args) > 1 else None
+            for keyword in node.keywords:
+                if keyword.arg == "flags":
+                    flag_node = keyword.value
+            if flag_node is None:
+                continue
+            rendered = ast.unparse(flag_node)
+            if any(flag in rendered for flag in WRITE_OPEN_FLAGS):
+                offenders.append(f"{rel}:{node.lineno} os.open(flags={rendered})")
+    assert not offenders, f"os.open with write flags outside allowlist: {offenders}"
+
+
+def test_no_exec_or_spawn_family() -> None:
+    offenders: list[str] = []
+    for rel, tree in _modules():
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call):
+                name = _call_name(node) or ""
+                if name.startswith(("os.exec", "os.spawn", "os.posix_spawn")):
+                    offenders.append(f"{rel}:{node.lineno} {name}")
+    assert not offenders, f"exec/spawn call at {offenders}"
 
 
 def test_subprocess_is_confined_to_the_proc_seam() -> None:

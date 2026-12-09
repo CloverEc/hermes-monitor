@@ -49,6 +49,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="allow --out inside a configured HERMES_HOME (read-only invariant override)",
     )
     force.default = False
+    snap.add_argument(
+        "--all",
+        action="store_true",
+        dest="all_findings",
+        help="include healthy (ok) verdicts in the findings section",
+    )
     snap.add_argument("--json", action="store_true", dest="json_output", help="compact JSON")
 
     findings = sub.add_parser(
@@ -113,7 +119,10 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "findings":
         return _print_findings(snapshot, args)
 
-    text = snapshot.to_json(indent=None if args.json_output else 2)
+    text = snapshot.to_json(
+        indent=None if args.json_output else 2,
+        all_findings=bool(getattr(args, "all_findings", False)),
+    )
     if args.out:
         try:
             Path(args.out).expanduser().write_text(text + "\n", encoding="utf-8")
