@@ -12,7 +12,7 @@ from typing import Any
 
 from hermes_fleetwatch.core.config import ThresholdsCfg
 from hermes_fleetwatch.core.rules import Finding, detect_n1, detect_n2, detect_n3, detect_n4
-from hermes_fleetwatch.core.state import JOBS_LOCK_TTL_S
+from hermes_fleetwatch.core.state import JOBS_LOCK_ACQUIRE_TIMEOUT_S
 
 NOW = 1_800_000_000
 TH = ThresholdsCfg()
@@ -1176,9 +1176,9 @@ def cron_verdicts(row: dict[str, Any]) -> list[Finding]:
     )
 
 
-def test_m2m2_jobs_lock_ttl_is_source_verified() -> None:
-    # DESIGN §5.5: upstream cron/jobs.py holds .jobs.lock for at most 30.0 s.
-    assert JOBS_LOCK_TTL_S == 30.0
+def test_m2m7_jobs_lock_timeout_is_the_acquisition_wait_bound() -> None:
+    # DESIGN §5.5 [RV-M2 M2-M7]: upstream cron/jobs.py polls flock for at most 30.0 s.
+    assert JOBS_LOCK_ACQUIRE_TIMEOUT_S == 30.0
 
 
 def test_m2m2_scheduler_alive_fires_when_writer_pid_dead() -> None:
@@ -1215,9 +1215,14 @@ def test_m2m2_scheduler_alive_fires_when_heartbeat_older_than_window() -> None:
     assert found[0].state == "firing"
 
 
-def test_m2m2_scheduler_alive_fires_on_stale_jobs_lock() -> None:
+def test_m2m7_stale_jobs_lock_age_is_not_a_firing_signal() -> None:
+    """Regression for the live 15/15 false positives: a persistent flock anchor.
+
+    ``.jobs.lock`` mtime never refreshes while healthy (live mtimes were months old
+    next to a seconds-old ticker heartbeat), so age alone must never fire.
+    """
     row = cron_row(
-        locks={".jobs.lock": {"exists": True, "age_s": 31}},
+        locks={".jobs.lock": {"exists": True, "age_s": 90 * 86_400}},
         ticker_heartbeat={
             "exists": True,
             "content_age_s": 5,
@@ -1226,8 +1231,11 @@ def test_m2m2_scheduler_alive_fires_on_stale_jobs_lock() -> None:
         },
     )
     found = by_rule(cron_verdicts(row), "scheduler_alive")
-    assert found[0].state == "firing"
-    assert ".jobs.lock" in found[0].reason
+    assert [item.state for item in found] == ["ok"]
+    paths = [item["path"] for item in found[0].evidence]
+    assert "cron.value.cron[0].locks" in paths
+    lock_evidence = next(item for item in found[0].evidence if item["path"].endswith(".locks"))
+    assert lock_evidence["value"]["age_s"] == 90 * 86_400
 
 
 def test_m2m2_scheduler_firing_fires_when_due_job_and_stale_success() -> None:

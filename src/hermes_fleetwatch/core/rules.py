@@ -27,7 +27,6 @@ from typing import Any, Final
 from .config import ThresholdsCfg
 from .dispatch_guard import DRIFT_KEYS
 from .evidence import join
-from .state import JOBS_LOCK_TTL_S
 
 __all__ = [
     "FINDING_SCHEMA_VERSION",
@@ -947,8 +946,9 @@ def _detect_cron_verdicts(
         lock = (
             row.get("locks", {}).get(".jobs.lock") if isinstance(row.get("locks"), dict) else None
         )
-        lock_age = lock.get("age_s") if isinstance(lock, dict) else None
-        lock_stale = isinstance(lock_age, (int, float)) and lock_age > JOBS_LOCK_TTL_S
+        # ``.jobs.lock`` is a persistent flock anchor: upstream never refreshes its
+        # mtime while healthy, so lock age is inert payload context only and MUST
+        # NOT be a firing signal (DESIGN §5.5 [RV-M2 M2-M7]).
 
         # scheduler_alive: heartbeat age <= heartbeat window AND the writer pid is alive.
         if not isinstance(hb_age, int):
@@ -966,12 +966,6 @@ def _detect_cron_verdicts(
         elif hb_age > heartbeat_window:
             alive_state = "firing"
             alive_reason = "ticker heartbeat is older than the cron heartbeat window"
-        elif lock_stale:
-            alive_state = "firing"
-            alive_reason = (
-                f".jobs.lock held for longer than the {JOBS_LOCK_TTL_S:g}s lock TTL: "
-                "the scheduler is stuck, not busy"
-            )
         else:
             alive_state, alive_reason = "ok", ""
         findings.append(

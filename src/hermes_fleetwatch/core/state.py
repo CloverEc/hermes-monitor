@@ -29,14 +29,16 @@ from .proc import pid_alive as default_pid_alive
 from .redact import redact_text
 from .sqlite_ro import read_db, table_has
 
-# DESIGN §5.5 [RV-M2 M2-M2]: upstream ``cron/jobs.py`` guards ``.jobs.lock`` with a
-# 30.0 s timeout; 300 s is the retry delay, not the lock TTL. A held ``.jobs.lock``
-# older than this is a broken scheduler, not a busy one.
-JOBS_LOCK_TTL_S: Final = 30.0
+# DESIGN §5.5 [RV-M2 M2-M7], source-verified upstream ``cron/jobs.py``
+# (``_acquire_flock`` + ``_JOBS_LOCK_TIMEOUT_SECONDS``): ``.jobs.lock`` is a
+# persistent flock anchor and this 30.0 s is the **acquisition wait bound**, not a
+# hold TTL — its mtime never refreshes while the lock is held. Never derive a
+# firing signal from lock-file age.
+JOBS_LOCK_ACQUIRE_TIMEOUT_S: Final = 30.0
 _MAX_JOB_ROWS: Final = 200
 
 __all__ = [
-    "JOBS_LOCK_TTL_S",
+    "JOBS_LOCK_ACQUIRE_TIMEOUT_S",
     "CRON_STATUSES",
     "GoaloopFiles",
     "GoalSignals",
