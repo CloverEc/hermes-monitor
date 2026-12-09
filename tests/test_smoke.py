@@ -53,6 +53,20 @@ EXPECTED_ERROR_CODES = (
     # M3a additions (DESIGN §5.9): §3.3's table predates profile-scoped history reads.
     "E_FORBIDDEN",
     "E_CURSOR_INVALID",
+    # M3.1b additions (DESIGN §6.5.4): envelope-legal codes for the derived layer.
+    "E_HOST_UNREACHABLE",
+    "E_GATEWAY_UNKNOWN",
+    "E_GATEWAY_PID_AMBIGUOUS",
+    "E_VERSION_UNAVAILABLE",
+    "E_VERSION_STALE",
+    "E_ACTIVITY_UNAVAILABLE",
+    "E_LAST_ACTIVITY_UNAVAILABLE",
+    "E_GOAL_CLOCK_MISSING",
+    "E_LOOP_CLOCK_MISSING",
+    "E_GOAL_SECTION_UNREADABLE",
+    "E_LOOP_SECTION_UNREADABLE",
+    "E_TASK_INDEX_UNREADABLE",
+    "E_AGENT_EVIDENCE_INSUFFICIENT",
 )
 
 #: DESIGN §3.3 (state -> the code a coded state must carry in these tests).

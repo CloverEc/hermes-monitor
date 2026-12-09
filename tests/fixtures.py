@@ -546,6 +546,39 @@ def _write_state_db(
     conn.close()
 
 
+SESSIONS_SCHEMA: Final = """
+CREATE TABLE IF NOT EXISTS sessions (
+    id TEXT PRIMARY KEY,
+    profile_name TEXT,
+    started_at REAL,
+    last_activity_at REAL,
+    archived INTEGER NOT NULL DEFAULT 0
+);
+"""
+
+
+def write_sessions(
+    home: Path, rows: list[dict[str, Any]], *, profile: str = "default"
+) -> Path:
+    """Create/append the M3a ``sessions`` table used by the M3.1b activity chain.
+
+    The table is created only when this helper is called, so every existing fixture home
+    keeps its previous shape (and its previous assertions).
+    """
+    if profile == "default":
+        db_path = home / "state.db"
+    else:
+        db_path = home / "profiles" / profile / "state.db"
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(db_path)
+    conn.executescript(SESSIONS_SCHEMA)
+    conn.execute("DELETE FROM sessions")
+    insert_rows(conn, "sessions", rows)
+    conn.commit()
+    conn.close()
+    return db_path
+
+
 def _write_cron(cron_dir: Path, now: int) -> None:
     cron_dir.mkdir(parents=True, exist_ok=True)
     (cron_dir / "jobs.json").write_text(

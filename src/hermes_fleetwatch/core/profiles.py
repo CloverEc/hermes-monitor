@@ -120,6 +120,16 @@ def collect_profiles(
     }
 
 
+def session_activity(home: str | Path, profile: str, *, read_at: int) -> dict[str, Any]:
+    """Active-session row for one profile, including the home-level ``default``.
+
+    ``profiles.status`` covers only ``profiles/*``; the root profile has the same file at
+    ``<home>/runtime/active_sessions.json``. M3.1b needs one uniform projection for both.
+    """
+    base = Path(home) if profile in ("default", "", None) else Path(home) / "profiles" / profile
+    return _active_sessions(base / "runtime" / "active_sessions.json", read_at)
+
+
 def _profile_row(
     profile_dir: Path,
     *,

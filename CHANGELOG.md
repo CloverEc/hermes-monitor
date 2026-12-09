@@ -295,6 +295,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   absent directory (`empty`) or an unreadable one (`unreachable`) is never mistaken for a
   verified-empty inventory. `[]` remains the answer for a missing section — no name is invented.
 
+- **M3.1b — `fleet_status` operational layer (DESIGN §6.5).** Every node row now answers
+  the four owner questions — is the host reachable, is the gateway alive and which build is
+  it, which profiles exist, and what is each agent doing — from evidence the collectors
+  already ship. No new probe, no new privileged read, no write path.
+  - Additive row keys: `host`, `host_state`, `host_reason`, `gateway_verdict`,
+    `profile_activity`, `agents`, `agents_state`, `agents_truncated`. Every pre-existing key
+    (including `profiles_state`) keeps its name, meaning and nesting.
+  - `agents` holds node + profile + session rows with a five-state verdict
+    `running|waiting|stalled|stopped|unknown`, evaluated R0–R4 from observable evidence
+    only: an unreadable section or missing clock is `unknown` (never `stopped`);
+    `waiting` requires mechanical backing (future `waiting_until`, live `waiting_on_pid`, or
+    a free-text `waiting_reason` inside `agent_barrier_grace_s`); `stalled` covers goal idle,
+    expired barriers, unbacked waits and loops ≥3 ticks overdue; `stopped` requires positive
+    proof nothing should run. The `UNK_NO_RULE` fallback is asserted absent in tests.
+  - `last_activity_ts` follows `sessions.effective_activity_at` → `goal.last_turn_at` →
+    `loop.last_tick_at` → `null` + `E_LAST_ACTIVITY_UNAVAILABLE`; it is never estimated,
+    is RFC3339 UTC on the wire, and `last_activity_age_s` clamps at 0.
+  - Machine-readable `E_*` codes on every non-`running` row (`E_WAIT_SCHEDULED`,
+    `E_WAIT_ON_PROCESS`, `E_WAIT_GRACE`, `E_WAIT_BARRIER_EXPIRED`, `E_WAIT_UNBACKED`,
+    `E_GOAL_IDLE`, `E_LOOP_OVERDUE`, `E_ARCHIVED_SESSION`, `E_WORK_INACTIVE`,
+    `E_REASON_STALE`, `E_REASON_UNKNOWN`, `E_REASON_INSUFFICIENT`, …). Unknown version is
+    `version: null` + `E_VERSION_UNAVAILABLE`; an ambiguous multi-gateway pid is `null` with
+    a code rather than an arbitrary pick.
+  - Three operator thresholds under `thresholds.*` — `agent_stop_s` (3600),
+    `agent_goal_stall_s` (3600), `agent_barrier_grace_s` (200) — plus the row inclusion and
+    cap keys `agent_activity_window_s` (86400, must exceed `agent_stop_s` so a stopped session
+    can still be reported) and `agents_limit` (200). All are documented in `docs/config.md`
+    and the config JSON schema, and covered by override tests.
+  - Regression coverage drives the real pipeline (`tmp` Hermes home → collectors →
+    `status_document`), proving intentional wait vs unbacked idle on identical activity,
+    unreachable home ⇒ `unknown`, every state reachable, threshold overrides, and reason
+    codes on non-running rows.
+
 ## [0.0.1] - 2026-12-09
 
 ### Added

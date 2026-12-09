@@ -133,6 +133,11 @@ left as decorative config.
 | `thresholds.orphan_retention_override_days` | integer \| null | `null` | Overrides the board's `done_sub_retention_days` for `worktree_orphan`. |
 | `thresholds.reclaim_storm_per_10min` | integer | `5` | Reclaims per 10 minutes before `reclaim_storm`. |
 | `thresholds.worker_pid_trust` | boolean | `true` | Trust a live worker pid over heartbeat age. |
+| `thresholds.agent_activity_window_s` | integer | `86400` | M3.1b: how far back a session may have been active and still appear in `fleet_status.agents`. |
+| `thresholds.agent_stop_s` | integer | `3600` | M3.1b: zero activity evidence for longer than this (plus absence from `active_sessions`) is the only path to the `stopped` verdict. |
+| `thresholds.agent_goal_stall_s` | integer | `3600` | M3.1b: agent-row goal idle bound (`stalled` when a turn is older than this and no wait is mechanically backed). |
+| `thresholds.agent_barrier_grace_s` | integer | `200` | M3.1b: grace for an expired `waiting_until` and for a free-text `waiting_reason` before a wait counts as unbacked. |
+| `thresholds.agents_limit` | integer | `200` | M3.1b: hard cap on `fleet_status` agent rows per node; `agents_truncated` reports when it bites. |
 
 ## `resources`
 

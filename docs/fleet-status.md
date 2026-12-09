@@ -1,0 +1,84 @@
+# `fleet_status` operational layer (M3.1b)
+
+`fleet_status` answers four owner questions per node, using only evidence the shipped
+collectors already produce: **is the host reachable, is the gateway alive and which build
+is it, which profiles exist, and what is each agent doing?**
+
+Nothing here adds a probe, a signal, a write, a subprocess or a privileged read. Every
+field is a projection of `collect_gateway`, `collect_profiles`, `collect_state`,
+`collect_kanban`, `collect_logs`, `collect_sessions` and the per-profile
+`runtime/active_sessions.json` file.
+
+Row keys are additive over the pre-M3.1b set — `node`, `home`, `state`, `signals`,
+`boards`, `profiles`, `profiles_state`, `verdicts` keep their name, meaning and nesting:
+
+| key | meaning |
+| --- | --- |
+| `host` | node hostname (`NodeIdentity.hostname`, `unknown` when absent) — the M4 remote-node hook; a remote node keeps the same row shape and only `name`/`home` differ |
+| `host_state` | worst of the host's signal states, same vocabulary as `state` |
+| `host_reason` | `{code, reason, last_good_at}`; `code` is `null` iff `host_state` is `ok`/`empty` |
+| `gateway_verdict` | `{state, alive, pid, version, version_state, per_gateway, mode, reason_code, reason}` from the gateway consensus, never a second probe |
+| `profile_activity` | one row per discovered profile: `state`, `activity`, `session_ids`, `age_s`, `code`, `reason` |
+| `agents` | agent rows at node + profile + session granularity (see below) |
+| `agents_state` | `ok` \| `empty` \| `unreachable` \| `unknown` — an empty list is never a verified-empty fleet |
+| `agents_truncated` | true when `thresholds.agents_limit` clipped the list |
+
+`profiles_state` is untouched.
+
+## Agent rows
+
+An agent row exists for every session seen in the profile's `sessions` table inside
+`thresholds.agent_activity_window_s` (default 86400), for every session id listed in
+`runtime/active_sessions.json`, and for goals/loops that carry no session id (then
+`session_id` is `null` and `profile` still names the owner). Each row carries `node`,
+`host`, `profile`, `session_id`, `state`, `why`, `reason_code`, `reason`,
+`last_activity_ts`, `last_activity_age_s`, `last_activity_source`, `last_activity_code`,
+`active_goal`, `active_loop`, `active_tasks`, `barrier`, `archived`.
+
+`last_activity_ts` is RFC3339 UTC on the wire and epoch internally. The chain is
+`sessions.effective_activity_at` → `goal.last_turn_at` → `loop.last_tick_at` → `null` with
+`E_LAST_ACTIVITY_UNAVAILABLE`. It is **never** estimated; `last_activity_age_s` is clamped
+at 0, and `waiting_until` is compared to the read clock numerically (raw float), never as a
+string.
+
+## State → required evidence
+
+| state | required evidence | code |
+| --- | --- | --- |
+| `unknown` | R0: a section the verdict needs is unreadable, or a clock the rule needs is missing | `E_GOAL_SECTION_UNREADABLE`, `E_LOOP_SECTION_UNREADABLE`, `E_TASK_INDEX_UNREADABLE`, `E_ACTIVITY_UNAVAILABLE`, `E_GOAL_CLOCK_MISSING`, `E_LOOP_CLOCK_MISSING`, `E_AGENT_EVIDENCE_INSUFFICIENT` |
+| `stalled` | R1: active goal idle > `agent_goal_stall_s` with no future deadline and no live `waiting_on_pid`; `waiting_until` passed by more than `agent_barrier_grace_s`; a wait with no backing at all; loop ≥ 3 × `loop_ticker_s` overdue | `E_GOAL_IDLE`, `E_WAIT_BARRIER_EXPIRED`, `E_WAIT_UNBACKED`, `E_LOOP_OVERDUE` |
+| `waiting` | R2: a future `waiting_until` (raw float), **or** a live `waiting_on_pid`, **or** a free-text `waiting_reason` with `waiting_since` inside `agent_barrier_grace_s` | `E_WAIT_SCHEDULED`, `E_WAIT_ON_PROCESS`, `E_WAIT_GRACE` |
+| `running` | R3: the session id is in `active_sessions.json` (mechanical), or an active goal's last turn is inside the stall window, or a loop tick is inside 3 × `loop_ticker_s`, or a live task worker pid | `null` |
+| `stopped` | R4: archived session, **or** every attached goal/loop is paused/terminal, **or** not in `active_sessions` + `last_activity_age_s` > `agent_stop_s` + no active work + no live pid — i.e. positive proof nothing should run | `E_ARCHIVED_SESSION`, `E_WORK_INACTIVE`, `E_REASON_STALE` |
+| `stopped`/`unknown` | R5 fallback `UNK_NO_RULE` — a spec bug; asserted absent for well-formed evidence in the test suite | `E_REASON_UNKNOWN` |
+
+Rules are ordered R0 → R5; a row that matches no rule falls to R5 `unknown` with
+`E_REASON_UNKNOWN` rather than an invented verdict. `unknown` and `stopped` are never
+conflated: an unreadable `state.db`, a missing `active_sessions.json`, or a missing clock
+always produces `unknown`, while `stopped` needs affirmative evidence that nothing should
+be running.
+
+## Configuration
+
+| key | default | meaning |
+| --- | --- | --- |
+| `thresholds.agent_activity_window_s` | `86400` | session lookback for agent rows; must exceed `agent_stop_s` or a stopped session leaves the surface before it can be reported |
+| `thresholds.agent_stop_s` | `3600` | zero-activity horizon that, together with absence from `active_sessions` and no live pid, is the only path to `stopped` |
+| `thresholds.agent_goal_stall_s` | `3600` | agent-row goal idle bound for `stalled` |
+| `thresholds.agent_barrier_grace_s` | `200` | grace for an expired `waiting_until` and for a free-text `waiting_reason` |
+| `thresholds.agents_limit` | `200` | hard cap on agent rows per node; sets `agents_truncated` |
+
+The existing `goal_stall_s` (900) and `barrier_grace_s` (120) findings thresholds are
+unchanged: the agent-row bounds are separate keys so the operational layer can be tuned
+without moving finding severity.
+
+## Where it lives
+
+- Verdict machine and row assembly: `core/ops_view.py` — R0 at :454/:478, R1 at :505,
+  R2 at :574, R3 at :605, R4 at :659/:679, R5 at :695, `_backed_wait` at :416,
+  `_last_activity` at :967, `_agent_row` at :986, gateway projection at :159.
+- Row wiring: `mcp_server/tools.py` — `build_ops_view` call at :316, new keys at :317-325.
+- Threshold defaults: `core/config.py` :143-147, `to_dict` at :170-172, allow-list at
+  :462-464.
+- Envelope-legal reason codes: `core/__init__.py` `ERROR_STATES`; row-only codes (including
+  the `stalled` outcomes) live in `core.ops_view.AGENT_REASON_CODES`.

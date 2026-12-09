@@ -79,6 +79,22 @@ ERROR_STATES: Final[dict[str, tuple[str, ...]]] = {
     # "clean read" reading, so they are coded states, not ``empty``.
     "E_FORBIDDEN": ("unreachable",),
     "E_CURSOR_INVALID": ("unknown",),
+    # M3.1b (DESIGN §6.5.4): codes the derived host/gateway/agent layer can attach to a
+    # signal. Row-only verdict codes (e.g. ``E_WAIT_UNBACKED`` on a ``stalled`` row) are
+    # not envelope codes and live in ``core.ops_view.AGENT_REASON_CODES`` instead.
+    "E_HOST_UNREACHABLE": ("unreachable",),
+    "E_GATEWAY_UNKNOWN": ("unknown",),
+    "E_GATEWAY_PID_AMBIGUOUS": ("unknown",),
+    "E_VERSION_UNAVAILABLE": ("unknown",),
+    "E_VERSION_STALE": ("stale",),
+    "E_ACTIVITY_UNAVAILABLE": ("unknown",),
+    "E_LAST_ACTIVITY_UNAVAILABLE": ("unknown",),
+    "E_GOAL_CLOCK_MISSING": ("unknown",),
+    "E_LOOP_CLOCK_MISSING": ("unknown",),
+    "E_GOAL_SECTION_UNREADABLE": ("unknown", "stale"),
+    "E_LOOP_SECTION_UNREADABLE": ("unknown", "stale"),
+    "E_TASK_INDEX_UNREADABLE": ("unknown", "stale"),
+    "E_AGENT_EVIDENCE_INSUFFICIENT": ("unknown",),
 }
 
 #: Closed vocabulary of codes, derived from the matrix so the two can never drift.

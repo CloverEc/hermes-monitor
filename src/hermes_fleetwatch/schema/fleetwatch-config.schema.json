@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/CloverEc/hermes-monitor/schema/fleetwatch-config.schema.json",
   "title": "hermes-fleetwatch configuration",
-  "description": "Validated configuration for hermes-fleetwatch (DESIGN §6.4). Unknown keys and wrong types are rejected. 'homes' is required; every other section is optional and shows its built-in default. A JSON Schema can express shape and range, not cross-field rules (default_limit <= max_limit) or path grammar; core.config is the normative validator.",
+  "description": "Validated configuration for hermes-fleetwatch (DESIGN \u00a76.4). Unknown keys and wrong types are rejected. 'homes' is required; every other section is optional and shows its built-in default. A JSON Schema can express shape and range, not cross-field rules (default_limit <= max_limit) or path grammar; core.config is the normative validator.",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -192,6 +192,31 @@
           "type": "boolean",
           "description": "Trust a live worker pid over heartbeat age.",
           "default": true
+        },
+        "agent_activity_window_s": {
+          "type": "integer",
+          "description": "M3.1b: session activity lookback for fleet_status agent rows, seconds. Must exceed agent_stop_s or a stopped session would leave the surface before it could be reported.",
+          "default": 86400
+        },
+        "agent_stop_s": {
+          "type": "integer",
+          "description": "M3.1b: zero-activity window that proves nothing should run (stopped verdict), seconds.",
+          "default": 3600
+        },
+        "agent_goal_stall_s": {
+          "type": "integer",
+          "description": "M3.1b: agent-row goal idle bound before stalled, seconds.",
+          "default": 3600
+        },
+        "agent_barrier_grace_s": {
+          "type": "integer",
+          "description": "M3.1b: grace past waiting_until or a free-text waiting_reason before a wait is unbacked, seconds.",
+          "default": 200
+        },
+        "agents_limit": {
+          "type": "integer",
+          "description": "M3.1b: maximum agent rows returned per node.",
+          "default": 200
         }
       }
     },
@@ -303,7 +328,7 @@
     },
     "sessions": {
       "type": "object",
-      "description": "Session-history read scope and budgets (DESIGN §5.9).",
+      "description": "Session-history read scope and budgets (DESIGN \u00a75.9).",
       "additionalProperties": false,
       "properties": {
         "allow_profiles": {
@@ -322,7 +347,7 @@
         },
         "max_limit": {
           "type": "integer",
-          "description": "Hard ceiling on page size (1-100; DESIGN §5.9 forbids raising it). A larger limit is clamped and the effective value echoed.",
+          "description": "Hard ceiling on page size (1-100; DESIGN \u00a75.9 forbids raising it). A larger limit is clamped and the effective value echoed.",
           "default": 100,
           "minimum": 1,
           "maximum": 100
