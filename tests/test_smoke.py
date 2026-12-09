@@ -50,6 +50,9 @@ EXPECTED_ERROR_CODES = (
     "E_STALE_BUDGET",
     "E_JOURNAL_FULL",
     "E_PARTIAL_NODE",
+    # M3a additions (DESIGN §5.9): §3.3's table predates profile-scoped history reads.
+    "E_FORBIDDEN",
+    "E_CURSOR_INVALID",
 )
 
 #: DESIGN §3.3 (state -> the code a coded state must carry in these tests).
