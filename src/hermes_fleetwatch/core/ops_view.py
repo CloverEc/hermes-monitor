@@ -797,11 +797,10 @@ def build_ops_view(
         active_ids = [sid for sid in raw_ids if isinstance(sid, str)]
         activity_known = activity_row is not None and activity != "unknown"
         errors: list[str] = []
-        if not activity_known:
-            # Not fatal: a session can still be `running` on its own state.db activity or
-            # an active goal. It only means R3's busy signal and R4's absence proof are
-            # unavailable, so a would-be `stopped` degrades to `unknown`.
-            pass
+        # A missing ``active_sessions.json`` is not fatal: a session can still be
+        # ``running`` on its own state.db activity or an active goal. It only means R3's
+        # busy signal and R4's absence proof are unavailable, so a would-be ``stopped``
+        # degrades to ``unknown``.
 
         profile_goal_rows = goals_by_profile.get(name, [])
         if any(isinstance(row.get("parse_error"), str) for row in profile_goal_rows):
