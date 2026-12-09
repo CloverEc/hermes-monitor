@@ -330,6 +330,9 @@ def profile(name: str, *, ids: list[str] | None = None, age_s: int | None = 5000
 
 
 def profiles(rows: list[dict[str, Any]], *, state: str = "ok") -> dict[str, Any]:
+    # Unit tests hand rules the bare envelope they consume; the production wrapper
+    # ``{"profiles": envelope}`` is unwrapped once in the adapter and guarded by
+    # tests/test_snapshot.py::test_m2c01_profile_rules_fire_through_the_production_adapter.
     return envelope("profiles.profiles", {"profiles": rows, "count": len(rows)}, state=state)
 
 
@@ -996,7 +999,7 @@ def test_n2b_goal_resume_failed_is_insufficient_without_profile_activity() -> No
     assert by_rule(found, "goal_resume_failed")[0].state == "insufficient_evidence"
 
 
-def test_n2b_goal_resume_failed_silent_while_profile_is_active() -> None:
+def test_n2b_goal_resume_failed_ok_while_profile_is_active() -> None:
     row = goal(
         status="waiting",
         waiting_until=NOW - 2000,
@@ -1012,7 +1015,7 @@ def test_n2b_goal_resume_failed_silent_while_profile_is_active() -> None:
         now=NOW,
         profiles=profiles([profile("maint", age_s=5)]),
     )
-    assert not by_rule(found, "goal_resume_failed")
+    assert by_rule(found, "goal_resume_failed")[0].state == "ok"
 
 
 def test_m2m5_aggressive_shrinks_worker_heartbeat_window() -> None:

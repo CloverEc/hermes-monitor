@@ -340,13 +340,18 @@ def _collect_home(
     )
     worktrees_status = worktrees.get("worktrees")
     previous_worktrees = last_good.get(str(home))
-    profiles = collect_profiles(
+    profiles_section = collect_profiles(
         home,
         cfg,
         now=read_at,
         tmp_root=scratch,
         copy_small_max_bytes=cfg.poll.copy_small_max_bytes,
     )
+    # m2c-01: the published document keeps the ``{"profiles": envelope}`` section shape,
+    # but the rules judge an *envelope*. Unwrap exactly once, here in the adapter, the
+    # same way ``worktrees`` is unwrapped above; anything else hands rules a wrapper with
+    # no ``state`` and silently degrades every profile-dependent rule to insufficient.
+    profiles = profiles_section["profiles"]
     findings = evaluate_findings(
         node=node_name,
         boards=boards,
@@ -370,7 +375,7 @@ def _collect_home(
         node=node,
         boards=boards,
         gateway=gateway,
-        profiles=profiles,
+        profiles=profiles_section,
         goals=state_sections["goals"],
         loops=state_sections["loops"],
         cron=state_sections["cron"],

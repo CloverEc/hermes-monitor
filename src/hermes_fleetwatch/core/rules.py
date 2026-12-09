@@ -674,48 +674,50 @@ def detect_n2(
                         )
                     else:
                         state, reason = "ok", ""
-                    if state != "ok":
-                        findings.append(
-                            _finding(
-                                detector="N2b",
-                                rule="goal_resume_failed",
-                                severity="error",
-                                state=state,
-                                node=node,
-                                profile=row.get("profile"),
-                                subject=subject,
-                                evidence=[
-                                    (
-                                        f"goals.value.rows[{goal_index}].waiting_until_age_s",
-                                        overdue,
+                    # m2c-08: emit the ok verdict too. Omitting it made a live document
+                    # indistinguishable from "rule never ran", which is exactly how the
+                    # m2c-01 wrapper bug stayed invisible in production.
+                    findings.append(
+                        _finding(
+                            detector="N2b",
+                            rule="goal_resume_failed",
+                            severity="error",
+                            state=state,
+                            node=node,
+                            profile=row.get("profile"),
+                            subject=subject,
+                            evidence=[
+                                (
+                                    f"goals.value.rows[{goal_index}].waiting_until_age_s",
+                                    overdue,
+                                ),
+                                (
+                                    f"goals.value.rows[{goal_index}].last_turn_age_s",
+                                    last_turn_age,
+                                ),
+                                (
+                                    f"goals.value.rows[{goal_index}].consecutive_parse_failures",
+                                    row.get("consecutive_parse_failures"),
+                                ),
+                                (
+                                    "goals.value.rows"
+                                    f"[{goal_index}].consecutive_transport_failures",
+                                    row.get("consecutive_transport_failures"),
+                                ),
+                                (
+                                    join(
+                                        "profiles.profiles.value.profiles",
+                                        active["index"] if active else 0,
+                                        "active_sessions",
+                                        "age_s",
                                     ),
-                                    (
-                                        f"goals.value.rows[{goal_index}].last_turn_age_s",
-                                        last_turn_age,
-                                    ),
-                                    (
-                                        f"goals.value.rows[{goal_index}].consecutive_parse_failures",
-                                        row.get("consecutive_parse_failures"),
-                                    ),
-                                    (
-                                        "goals.value.rows"
-                                        f"[{goal_index}].consecutive_transport_failures",
-                                        row.get("consecutive_transport_failures"),
-                                    ),
-                                    (
-                                        join(
-                                            "profiles.profiles.value.profiles",
-                                            active["index"] if active else 0,
-                                            "active_sessions",
-                                            "age_s",
-                                        ),
-                                        active["age_s"] if active else None,
-                                    ),
-                                ],
-                                reason=reason,
-                                now=now,
-                            )
+                                    active["age_s"] if active else None,
+                                ),
+                            ],
+                            reason=reason,
+                            now=now,
                         )
+                    )
 
     loop_rows = _rows(loops)
     if _unreadable(loops):
