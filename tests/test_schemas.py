@@ -65,11 +65,22 @@ def test_tool_schema_parses(name: str) -> None:
     assert doc["inputSchema"]["type"] == "object"
 
 
-@pytest.mark.parametrize("name", TOOLS)
+#: ``fleet_status`` reads the present, so a ``since`` window would be a lie: it declares the
+#: scope filters it can honour (node/board/limit) and nothing else. Every other tool is
+#: history-shaped and must accept all four.
+HISTORY_TOOLS = [name for name in TOOLS if name != "fleet_status"]
+
+
+@pytest.mark.parametrize("name", HISTORY_TOOLS)
 def test_tool_schema_declares_common_params(name: str) -> None:
     props = _load(name)["inputSchema"]["properties"]
     for param in ("node", "board", "since", "limit"):
         assert param in props
+
+
+def test_status_schema_declares_only_what_it_honours() -> None:
+    props = _load("fleet_status")["inputSchema"]["properties"]
+    assert set(props) == {"node", "board", "limit"}
 
 
 @pytest.mark.parametrize("name", TOOLS + SESSION_TOOLS + MCP_DOC_TOOLS)

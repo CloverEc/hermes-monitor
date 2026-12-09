@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import shlex
 import sys
 import types
 from pathlib import Path
@@ -75,7 +76,10 @@ def _run(server: Any, name: str, arguments: dict[str, Any]) -> tuple[bool, dict[
         async with create_connected_server_and_client_session(server._mcp_server) as session:
             result = await session.call_tool(name, arguments)
             text = "".join(getattr(item, "text", "") or "" for item in result.content)
-            payload = json.loads(text) if text else {}
+            try:
+                payload = json.loads(text) if text else {}
+            except json.JSONDecodeError:  # an isError result carries free text, not an envelope
+                payload = {}
             if result.structuredContent is not None:
                 assert result.structuredContent == payload
             return bool(result.isError), payload, text
@@ -113,29 +117,62 @@ def test_every_tool_has_a_published_schema_file() -> None:
         assert (SCHEMA_DIR / f"{name}.json").is_file(), name
 
 
-def test_mcp_arguments_match_the_published_input_schema(cfg: Config) -> None:
-    """The SDK-generated argument schema and ``schema/<tool>.json`` must not drift.
+def test_advertised_descriptors_equal_the_published_schemas(cfg: Config) -> None:
+    """Deep equality, not a subset: the descriptor a client sees IS the schema file (M3b-M2).
 
-    Compared: property names (MCP ⊆ published — a binding may expose a narrower surface than
-    the documented contract), required names (exact) and every enum (exact).
+    Name, description and the whole ``inputSchema`` — per-parameter descriptions, bounds,
+    enums, ``additionalProperties: false`` — are compared byte-for-byte after a JSON round
+    trip. A lossy projection used to pass the old subset test; now it cannot.
     """
     for tool in _list_tools(cfg):
         published = json.loads((SCHEMA_DIR / f"{tool.name}.json").read_text(encoding="utf-8"))
-        doc = published["inputSchema"]
-        assert set(tool.inputSchema.get("properties", {})) <= set(doc["properties"]), tool.name
-        assert set(tool.inputSchema.get("required", [])) == set(doc["required"]), tool.name
-        for param, spec in tool.inputSchema.get("properties", {}).items():
-            documented = doc["properties"][param]
-            if not isinstance(documented, dict) or "enum" not in documented:
-                continue
-            # Optional parameters arrive as ``anyOf: [{enum: ...}, {type: null}]``.
-            advertised = spec.get("enum")
-            if advertised is None:
-                advertised = next(
-                    (part.get("enum") for part in spec.get("anyOf", []) if part.get("enum")),
-                    None,
-                )
-            assert advertised == documented["enum"], (tool.name, param)
+        assert tool.name == published["name"]
+        assert tool.description == published["description"], tool.name
+        assert tool.inputSchema == published["inputSchema"], tool.name
+
+
+def test_the_server_reports_no_schema_drift(cfg: Config) -> None:
+    server = server_mod.build_server(cfg)
+    assert server_mod.descriptor_drift(server) == []
+    assert server_mod.signature_drift(server) == []
+
+
+def test_drift_check_catches_a_mutated_schema(cfg: Config, tmp_path: Path) -> None:
+    """Drop a description, a bound and a property in a copy of the schemas; all must be caught."""
+    mutated = tmp_path / "schema"
+    mutated.mkdir()
+    for path in SCHEMA_DIR.glob("*.json"):
+        (mutated / path.name).write_text(path.read_text(encoding="utf-8"), encoding="utf-8")
+
+    target = mutated / "fleet_sessions.json"
+    document = json.loads(target.read_text(encoding="utf-8"))
+    del document["inputSchema"]["properties"]["limit"]["description"]
+    document["inputSchema"]["properties"]["limit"].pop("maximum")
+    document["inputSchema"]["properties"].pop("include_archived")
+    target.write_text(json.dumps(document), encoding="utf-8")
+
+    server = server_mod.build_server(cfg)
+    assert server_mod.descriptor_drift(server, schema_dir=mutated) == [
+        "fleet_sessions: inputSchema differs from fleet_sessions.json"
+    ]
+    problems = server_mod.signature_drift(server, schema_dir=mutated)
+    assert any("include_archived" in problem for problem in problems), problems
+
+
+def test_drift_check_catches_a_mutated_description(cfg: Config, tmp_path: Path) -> None:
+    mutated = tmp_path / "schema"
+    mutated.mkdir()
+    for path in SCHEMA_DIR.glob("*.json"):
+        (mutated / path.name).write_text(path.read_text(encoding="utf-8"), encoding="utf-8")
+    target = mutated / "fleet_status.json"
+    document = json.loads(target.read_text(encoding="utf-8"))
+    document["description"] = "something else"
+    target.write_text(json.dumps(document), encoding="utf-8")
+
+    server = server_mod.build_server(cfg)
+    assert server_mod.descriptor_drift(server, schema_dir=mutated) == [
+        "fleet_status: description differs from fleet_status.json"
+    ]
 
 
 def test_descriptions_are_present_for_every_tool(cfg: Config) -> None:
@@ -171,6 +208,42 @@ def test_findings_document_shape(cfg: Config, tmp_path: Path) -> None:
     assert isinstance(value["findings"], list)
 
 
+def test_status_applies_and_echoes_board_since_and_limit(cfg: Config, tmp_path: Path) -> None:
+    """§6.3 common params: board/since/limit are answered, and the answer says so."""
+    _, payload, _ = _call(cfg, "fleet_status", {"board": "kanban-x", "limit": 1}, tmp_path)
+    assert payload["signal"] == "fleet.status"
+    value = payload["value"]
+    assert value["filters"] == {
+        "node": None,
+        "board": "kanban-x",
+        "limit": 1,
+        "truncated": False,
+    }
+    assert all(row["boards"] == [] for row in value["nodes"])
+
+
+def test_status_does_not_offer_a_history_window(cfg: Config) -> None:
+    """Status reads the present; ``since`` is history and lives in findings/sessions."""
+    props = json.loads((SCHEMA_DIR / "fleet_status.json").read_text(encoding="utf-8"))
+    assert "since" not in props["inputSchema"]["properties"]
+
+
+def test_status_limit_truncates_rows(home: Home, tmp_path: Path) -> None:
+    second = Home(tmp_path / "home2")
+    con2 = second.build()
+    second.add_session(con2, "t1", started=BASE, last=BASE)
+    many = Config.from_mapping(
+        {
+            "homes": [str(home.root), str(second.root)],
+            "sessions": {"allow_profiles": ["alpha"]},
+        }
+    )
+    _, payload, _ = _call(many, "fleet_status", {"limit": 1}, tmp_path)
+    assert payload["value"]["count"] == 1
+    assert payload["value"]["filters"]["truncated"] is True
+    assert payload["value"]["filters"]["limit"] == 1
+
+
 def test_unknown_node_is_a_coded_result_not_an_exception(cfg: Config, tmp_path: Path) -> None:
     is_error, payload, _ = _call(cfg, "fleet_status", {"node": "ghost"}, tmp_path)
     assert is_error is False
@@ -187,6 +260,49 @@ def test_sessions_list_passes_the_envelope_through(cfg: Config, tmp_path: Path) 
     assert payload["signal"] == "sessions.list"
     assert payload["state"] == "ok"
     assert [row["id"] for row in payload["value"]["sessions"]] == ["s3", "s2", "s1"]
+
+
+def test_sessions_node_must_name_the_single_home(cfg: Config, tmp_path: Path) -> None:
+    """§6.3 ``node``: a name that is not this server's home is refused, never silently ignored."""
+    is_error, payload, _ = _call(
+        cfg, "fleet_sessions", {"profile": "alpha", "node": "ghost"}, tmp_path
+    )
+    assert is_error is False
+    assert payload["state"] == "unknown"
+    assert payload["value"]["items"] == []
+
+
+def test_session_messages_honours_max_chars(cfg: Config, tmp_path: Path) -> None:
+    _, wide, wide_text = _call(
+        cfg, "fleet_session_messages", {"profile": "alpha", "session": "s1"}, tmp_path
+    )
+    _, narrow, narrow_text = _call(
+        cfg,
+        "fleet_session_messages",
+        {"profile": "alpha", "session": "s1", "max_chars": 4},
+        tmp_path,
+    )
+    assert narrow["state"] == "ok"
+    assert len(narrow_text) < len(wide_text)
+    first = narrow["value"]["messages"][0]["content"]
+    assert len(first) <= 4 and first != wide["value"]["messages"][0]["content"]
+    assert wide["value"]["count"] == narrow["value"]["count"]
+
+
+def test_session_messages_include_inactive_requires_the_flag(
+    home: Home, cfg: Config, tmp_path: Path
+) -> None:
+    home.add_message(home.con, "s1", "user", "rotated away", ts=BASE + 3, active=0)
+    _, default, _ = _call(
+        cfg, "fleet_session_messages", {"profile": "alpha", "session": "s1"}, tmp_path
+    )
+    _, widened, _ = _call(
+        cfg,
+        "fleet_session_messages",
+        {"profile": "alpha", "session": "s1", "include_inactive": True},
+        tmp_path,
+    )
+    assert widened["value"]["count"] == default["value"]["count"] + 1
 
 
 def test_denied_profile_is_an_e_fobidden_result(cfg: Config, tmp_path: Path) -> None:
@@ -271,6 +387,69 @@ def test_multi_home_config_refuses_session_reads(tmp_path: Path, home: Home) -> 
     assert "exactly one HERMES_HOME" in payload["reason"]
 
 
+def test_serverinfo_reports_the_fleetwatch_version(cfg: Config) -> None:
+    """M3b-m3: serverInfo.version used to be the SDK's (1.30.0), not this package's."""
+    from hermes_fleetwatch import __version__
+
+    server = server_mod.build_server(cfg)
+    options = server._mcp_server.create_initialization_options()  # noqa: SLF001
+    assert options.server_name == "hermes-fleetwatch"
+    assert options.server_version == __version__
+    assert options.server_version != "1.30.0"
+
+
+def test_internal_errors_arrive_redacted(
+    cfg: Config, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """M3b-m2: the isError path carried ``str(exc)`` verbatim, bypassing redaction."""
+    secret = "sk-proj-" + "A" * 40
+
+    def boom(*args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError(f"driver exploded while opening /tmp/x with key {secret}")
+
+    monkeypatch.setattr(server_mod.tool_impl, "collect_local", boom)
+    is_error, payload, text = _call(cfg, "fleet_snapshot", {}, tmp_path)
+    assert is_error is True
+    assert secret not in text
+    assert "REDACTED" in text
+    assert "driver exploded" in text  # the useful part survives
+    assert payload == {}
+
+
+README = Path(__file__).resolve().parents[1] / "README.md"
+
+
+def _documented_launch_lines() -> list[str]:
+    """Every ``uv run ... hermes-fleetwatch-mcp`` line the README asks a reader to type."""
+    return [
+        line.strip()
+        for line in README.read_text(encoding="utf-8").splitlines()
+        if line.strip().startswith("uv run") and "hermes-fleetwatch-mcp" in line
+    ]
+
+
+def test_readme_documents_at_least_one_launch() -> None:
+    assert len(_documented_launch_lines()) >= 3
+
+
+@pytest.mark.parametrize("line", _documented_launch_lines())
+def test_every_documented_launch_command_parses(
+    line: str, home: Home, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """M3b-M1: a documented command may not be rejected by the parser.
+
+    ``--check`` is appended so the documented lifetime (a foreground server) is never
+    actually entered; everything else — every flag, in the documented order — is exactly
+    what a reader copies.
+    """
+    monkeypatch.setenv("HERMES_FLEETWATCH_TOKEN", "s3cret")
+    argv = shlex.split(line)[shlex.split(line).index("hermes-fleetwatch-mcp") + 1 :]
+    default_home = str(Path("~/.hermes").expanduser())
+    argv = [str(home.root) if item == default_home else item for item in argv]
+    assert server_mod.main([*argv, "--check"]) == 0
+    capsys.readouterr()
+
+
 # --- launcher -----------------------------------------------------------------------
 
 
@@ -293,7 +472,7 @@ def test_check_resolves_the_listener_policy_before_serving(
     monkeypatch.setenv("HERMES_FLEETWATCH_TOKEN", "s3cret")
     base = ["--check", "--homes", str(home.root), "--transport", "streamable-http"]
 
-    assert server_mod.main([*base, "--host", "0.0.0.0"]) == 4
+    assert server_mod.main([*base, "--host", "0.0.0.0"]) == server_mod.EXIT_CONFIG
     assert "i-know-this-is-public" in capsys.readouterr().err
 
     assert server_mod.main([*base, "--host", "0.0.0.0", "--i-know-this-is-public"]) == 0
@@ -303,7 +482,7 @@ def test_check_resolves_the_listener_policy_before_serving(
     monkeypatch.delenv("HERMES_FLEETWATCH_TOKEN")
     assert server_mod.main([*base, "--insecure"]) == 0
     assert json.loads(capsys.readouterr().out)["http"]["auth"] == "none"
-    assert server_mod.main([*base, "--insecure", "--host", "0.0.0.0"]) == 4
+    assert server_mod.main([*base, "--insecure", "--host", "0.0.0.0"]) == server_mod.EXIT_CONFIG
     assert "without a bearer token" in capsys.readouterr().err
 
     # stdio needs no listener policy at all
@@ -357,6 +536,67 @@ def test_http_serving_wraps_the_app_in_the_bearer_gate(
     )
     assert isinstance(captured["app"], BearerAuthMiddleware)
     assert captured["kw"]["host"] == "127.0.0.1"
+
+
+def test_config_errors_and_missing_extra_have_distinct_codes() -> None:
+    """M3b-m1: rc 4 means "install the extra", rc 5 means "fix the config", never both."""
+    from hermes_fleetwatch import mcp_server
+
+    assert mcp_server.EXIT_MISSING_EXTRA == 4
+    assert server_mod.EXIT_CONFIG == 5
+
+
+def test_documented_stdio_flag_is_accepted(home: Home, capsys: pytest.CaptureFixture[str]) -> None:
+    """README quickstart passes ``--stdio``; it must be a real flag, not rc 2 (M3b-M1)."""
+    assert server_mod.main(["--check", "--homes", str(home.root), "--stdio"]) == 0
+    assert json.loads(capsys.readouterr().out)["transport"] == "stdio"
+
+
+@pytest.mark.parametrize("spelling", ["http", "streamable-http"])
+def test_transport_accepts_both_http_spellings(
+    spelling: str, home: Home, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """DESIGN §6.2 says ``--transport http``; the SDK spelling is streamable-http (M3b-M1)."""
+    monkeypatch.setenv("HERMES_FLEETWATCH_TOKEN", "s3cret")
+    code = server_mod.main(
+        ["--check", "--homes", str(home.root), "--transport", spelling, "--port", "8799"]
+    )
+    assert code == 0
+    summary = json.loads(capsys.readouterr().out)
+    assert summary["transport"] == "streamable-http"
+    assert summary["http"]["port"] == 8799
+
+
+def test_stdio_and_http_flags_conflict(home: Home) -> None:
+    with pytest.raises(SystemExit) as info:
+        server_mod.main(["--check", "--homes", str(home.root), "--stdio", "--http"])
+    assert info.value.code == 2
+
+
+def test_public_bind_attempt_reaches_uvicorn_only_with_the_acknowledgement(
+    home: Home, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """M3b-m6: exercise the non-loopback path end to end without opening a socket.
+
+    A real ``0.0.0.0`` bind in CI is a firewall/port-contention hazard on a shared runner, so
+    the bind attempt is checked at the seam where the resolved address is handed to uvicorn
+    (uvicorn is replaced with a recorder) — the refusal path is proven by ``EXIT_CONFIG`` and
+    the absence of any call. The auth-layer rules are unit-tested separately.
+    """
+    monkeypatch.setenv("HERMES_FLEETWATCH_TOKEN", "s3cret")
+    binds: list[dict[str, Any]] = []
+    fake = types.SimpleNamespace(run=lambda app, **kw: binds.append(kw))
+    monkeypatch.setitem(sys.modules, "uvicorn", fake)
+
+    argv = ["--homes", str(home.root), "--transport", "http", "--host", "0.0.0.0", "--port", "8798"]
+    assert server_mod.main(argv) == server_mod.EXIT_CONFIG
+    assert binds == []
+    assert "i-know-this-is-public" in capsys.readouterr().err
+
+    assert server_mod.main([*argv, "--i-know-this-is-public"]) == 0
+    assert len(binds) == 1
+    assert binds[0]["host"] == "0.0.0.0"
+    assert binds[0]["port"] == 8798
 
 
 def test_config_is_required(capsys: pytest.CaptureFixture[str]) -> None:

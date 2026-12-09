@@ -22,8 +22,9 @@ Design notes:
 
 from __future__ import annotations
 
+import functools
 import re
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any, Final
 
@@ -41,6 +42,7 @@ from hermes_fleetwatch.core.snapshot import (
 
 __all__ = [
     "TOOL_NAMES",
+    "guard_internal_errors",
     "findings_document",
     "session_messages_document",
     "session_relations_document",
@@ -104,6 +106,29 @@ def _apply(obj: Any, patterns: Sequence[re.Pattern[str]]) -> Any:
 
 def _redactor(cfg: Config) -> _BoundaryRedactor:
     return _BoundaryRedactor(cfg.redaction.extra_patterns)
+
+
+def guard_internal_errors(fn: Callable[..., Any], cfg: Config) -> Callable[..., Any]:
+    """Redact an unexpected exception before the SDK turns it into ``isError`` text (M3b-m2).
+
+    Every normal result already passes through :func:`_redactor`; the raised-exception path
+    did not, so ``str(exc)`` — a driver message, a path, a DSN — reached the client verbatim.
+    The re-raised ``RuntimeError`` carries the redacted, length-bounded text; the original is
+    dropped (``from None``) so it cannot reappear in a chained traceback on the wire.
+    """
+    redactor = _redactor(cfg)
+
+    @functools.wraps(fn)
+    def guarded(*args: Any, **kwargs: Any) -> Any:
+        try:
+            return fn(*args, **kwargs)
+        except Exception as exc:  # noqa: BLE001 - the boundary must convert everything
+            masked = redactor(str(exc))
+            text = masked if isinstance(masked, str) else str(masked)
+            message = text.replace("\n", " ")[:400]
+            raise RuntimeError(f"internal error in {fn.__name__}: {message}") from None
+
+    return guarded
 
 
 # --- snapshot / findings / status ---------------------------------------------------
@@ -225,10 +250,18 @@ def status_document(
     cfg: Config,
     *,
     node: str | None = None,
+    board: str | None = None,
+    limit: int | None = None,
     tmp_root: Path | None = None,
     now: int | None = None,
 ) -> dict[str, Any]:
-    """Per-node topology/verdict summary (``fleet_status``, DESIGN §6.3)."""
+    """Per-node topology/verdict summary (``fleet_status``, DESIGN §6.3).
+
+    ``board`` narrows each row's inventory to that slug and ``limit`` caps the rows; both are
+    echoed in ``value.filters``. There is deliberately no ``since`` here: status reads the
+    present, so a time window is meaningless — history belongs to ``fleet_findings`` and the
+    session tools, and a freshness floor would need an error code DESIGN §3.2 never defines.
+    """
     scoped, reason = _scope_home(cfg, node)
     if scoped is None:
         return _refused("fleet.status", reason or "no home selected")
@@ -246,7 +279,7 @@ def status_document(
             "unreachable": states.count("unreachable"),
             "unknown": states.count("unknown"),
             "stale": states.count("stale"),
-            "boards": sorted(item.boards),
+            "boards": sorted(slug for slug in item.boards if board is None or slug == board),
             "profiles": sorted(
                 str(profile.get("name"))
                 for profile in _value_of(item.profiles, "profiles", []).get("items", [])
@@ -261,10 +294,25 @@ def status_document(
             },
         }
         rows.append(row)
+    effective_limit = max(1, min(int(limit), 1000)) if limit is not None else None
+    truncated = effective_limit is not None and len(rows) > effective_limit
+    if effective_limit is not None:
+        rows = rows[:effective_limit]
     state, code, why = _aggregate(snapshot)
     return envelope(
         "fleet.status",
-        value=_redactor(cfg)({"nodes": rows, "count": len(rows)}),
+        value=_redactor(cfg)(
+            {
+                "nodes": rows,
+                "count": len(rows),
+                "filters": {
+                    "node": node,
+                    "board": board,
+                    "limit": effective_limit,
+                    "truncated": truncated,
+                },
+            }
+        ),
         state=state,
         code=code,
         reason=why or "",
@@ -321,9 +369,16 @@ def _refused(signal: str, reason: str) -> dict[str, Any]:
 # --- session tools ------------------------------------------------------------------
 
 
-def _sessions_api(cfg: Config) -> tuple[SessionsApi | None, str | None]:
-    """The session surface reads exactly one home; anything else is refused explicitly."""
-    homes = list(cfg.homes)
+def _sessions_api(cfg: Config, node: str | None = None) -> tuple[SessionsApi | None, str | None]:
+    """The session surface reads exactly one home; anything else is refused explicitly.
+
+    ``node`` (DESIGN §6.3) narrows to that node's home. Session reads need a local home, so
+    a remote or unknown node name is a coded refusal rather than an empty page.
+    """
+    scoped, reason = _scope_home(cfg, node)
+    if scoped is None:
+        return None, reason
+    homes = list(scoped.homes)
     if len(homes) != 1:
         return None, (
             "session tools read exactly one HERMES_HOME; this server is configured with "
@@ -336,6 +391,7 @@ def sessions_list_document(
     cfg: Config,
     profile: str,
     *,
+    node: str | None = None,
     limit: int | None = None,
     cursor: str | None = None,
     order: str = "desc",
@@ -343,7 +399,7 @@ def sessions_list_document(
     until: str | None = None,
     include_archived: bool = False,
 ) -> dict[str, Any]:
-    api, reason = _sessions_api(cfg)
+    api, reason = _sessions_api(cfg, node)
     if api is None:
         return _refused("fleet.sessions", reason or "no home")
     return api.list(
@@ -369,6 +425,8 @@ def session_messages_document(
     since: str | None = None,
     until: str | None = None,
     tools: str | None = None,
+    max_chars: int | None = None,
+    include_inactive: bool = False,
 ) -> dict[str, Any]:
     api, reason = _sessions_api(cfg)
     if api is None:
@@ -383,6 +441,8 @@ def session_messages_document(
         since=since,
         until=until,
         tools=tools,
+        max_chars=max_chars,
+        include_inactive=include_inactive,
     )
 
 
@@ -398,8 +458,12 @@ def session_search_document(
     role: str | None = None,
     since: str | None = None,
     until: str | None = None,
+    node: str | None = None,
+    tools: str | None = None,
+    max_chars: int | None = None,
+    include_inactive: bool = False,
 ) -> dict[str, Any]:
-    api, reason = _sessions_api(cfg)
+    api, reason = _sessions_api(cfg, node)
     if api is None:
         return _refused("fleet.session.search", reason or "no home")
     return api.search(
@@ -412,6 +476,9 @@ def session_search_document(
         role=role,
         since=since,
         until=until,
+        tools=tools,
+        max_chars=max_chars,
+        include_inactive=include_inactive,
     )
 
 

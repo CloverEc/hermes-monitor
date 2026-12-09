@@ -18,6 +18,8 @@ client can tell "the fleet has a problem" apart from "the server is broken".
 from __future__ import annotations
 
 import argparse
+import copy
+import inspect
 import json
 import os
 import sys
@@ -40,49 +42,87 @@ from hermes_fleetwatch.mcp_server.auth import (
 
 __all__ = ["build_server", "main", "run_stdio"]
 
-#: Return code for a configuration problem on the MCP launcher itself.
-EXIT_CONFIG: Final = 4
+#: Return code for "the launcher itself cannot start": a configuration error or a refused
+#: listener. Distinct from :data:`hermes_fleetwatch.mcp_server.EXIT_MISSING_EXTRA` (4) so a
+#: caller can tell "install the extra" apart from "fix the config" without parsing stderr.
+EXIT_CONFIG: Final = 5
 
 _TRANSPORT_STDIO: Final = "stdio"
 _TRANSPORT_HTTP: Final = "streamable-http"
 
+#: The published descriptors (DESIGN §6.3). One file per tool, generated into the package.
+_SCHEMA_DIR: Final = Path(__file__).resolve().parents[1] / "schema"
 
-def _tool_descriptions() -> dict[str, str]:
-    """Short descriptions; the full argument docs live in ``schema/*.json``."""
-    return {
-        "fleet_snapshot": (
-            "One read-only snapshot of every configured HERMES_HOME as a DESIGN §3.2 envelope: "
-            "node identity, boards, gateway, profiles, goals, loops, cron, dispatch guard, "
-            "worktrees, resources, logs and M2a findings. Findings marked ok are omitted unless "
-            "all_findings is true."
-        ),
-        "fleet_findings": (
-            "M2a rule verdicts only (firing + insufficient_evidence by default), flattened across "
-            "nodes with counts. Each finding carries its rule, severity, subject, evidence paths "
-            "and first/last seen."
-        ),
-        "fleet_status": (
-            "Per-node summary: which signals are ok/stale/unreachable/unknown, board and profile "
-            "inventory, and firing/insufficient verdict counts. Start here, then drill in."
-        ),
-        "fleet_sessions": (
-            "List one allow-listed profile's sessions, newest first by default, with a stable "
-            "keyset cursor. Fails closed: a profile not in sessions.allow_profiles returns an "
-            "E_FORBIDDEN envelope, and denied/absent profiles are indistinguishable."
-        ),
-        "fleet_session_messages": (
-            "Page one session's messages in id order. Requires profile + session. Tool-role bodies "
-            "are withheld unless tools=results|errors; every string is credential-redacted."
-        ),
-        "fleet_session_search": (
-            "Full-text search inside one profile (optionally one session). Requires a query and a "
-            "profile. Malformed FTS syntax degrades to literal terms rather than failing."
-        ),
-        "fleet_session_relations": (
-            "Recorded parent/child session links and async delegation records for one session. "
-            "Recorded relationships only — no time-window inference."
-        ),
-    }
+
+def tool_document(name: str, *, schema_dir: Path | None = None) -> dict[str, Any]:
+    """Load the published descriptor for ``name`` from ``schema/<name>.json``.
+
+    Args:
+        name: tool name, e.g. ``fleet_sessions``.
+        schema_dir: override for tests; defaults to the packaged ``schema/`` directory.
+
+    Returns:
+        The parsed document: ``name``, ``description``, ``inputSchema``, ``outputSchema``.
+    """
+    path = (schema_dir or _SCHEMA_DIR) / f"{name}.json"
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _bind_published_descriptors(server: FastMCP, *, schema_dir: Path | None = None) -> None:
+    """Advertise the published schema verbatim instead of the signature-derived subset.
+
+    FastMCP builds ``inputSchema`` from the Python signature, which loses per-parameter
+    descriptions, numeric bounds and ``additionalProperties: false`` — so the descriptor a
+    client sees was a lossy projection of the contract it documents. The JSON file is the
+    contract (DESIGN §6.3): copy it over the derived schema, and let
+    :func:`descriptor_drift` / :func:`signature_drift` prove the two never diverge.
+    """
+    catalogue = {tool.name: tool for tool in _declared_tools(server)}
+    for name in tool_impl.TOOL_NAMES:
+        document = tool_document(name, schema_dir=schema_dir)
+        bound = catalogue[name]
+        bound.description = str(document["description"])
+        bound.parameters = copy.deepcopy(document["inputSchema"])
+
+
+def descriptor_drift(server: FastMCP, *, schema_dir: Path | None = None) -> list[str]:
+    """Advertised name/description/inputSchema that differ from the published files."""
+    problems: list[str] = []
+    for bound in _declared_tools(server):
+        document = tool_document(bound.name, schema_dir=schema_dir)
+        if bound.description != document["description"]:
+            problems.append(f"{bound.name}: description differs from {bound.name}.json")
+        if bound.parameters != document["inputSchema"]:
+            problems.append(f"{bound.name}: inputSchema differs from {bound.name}.json")
+    return problems
+
+
+def signature_drift(server: FastMCP, *, schema_dir: Path | None = None) -> list[str]:
+    """Documented parameters the bound Python function cannot accept.
+
+    The descriptor is copied, not generated, so this is the check that keeps the copy
+    honest: a parameter added to a schema file without a matching argument would be
+    advertised and then rejected at call time.
+    """
+    problems: list[str] = []
+    for bound in _declared_tools(server):
+        document = tool_document(bound.name, schema_dir=schema_dir)
+        documented = set(document["inputSchema"].get("properties", {}))
+        accepted = set(inspect.signature(bound.fn).parameters)
+        if accepted != documented:
+            missing = sorted(documented - accepted)
+            extra = sorted(accepted - documented)
+            problems.append(f"{bound.name}: undocumented={extra} unimplemented={missing}")
+    return problems
+
+
+def _pin_version(server: FastMCP) -> None:
+    """Report the fleetwatch version in ``serverInfo``, not the MCP SDK's (M3b-m3).
+
+    The SDK falls back to ``importlib.metadata.version("mcp")`` when the low-level server
+    carries no version, which made a 0.0.1 server introduce itself as 1.30.0.
+    """
+    server._mcp_server.version = __version__  # noqa: SLF001 - FastMCP exposes no version kwarg
 
 
 def build_server(
@@ -105,11 +145,12 @@ def build_server(
         host=host or http.host,
         port=port if port is not None else http.port,
     )
-    descriptions = _tool_descriptions()
+    _pin_version(server)
+    documents = {name: tool_document(name) for name in tool_impl.TOOL_NAMES}
 
     @server.tool(
         name="fleet_snapshot",
-        description=descriptions["fleet_snapshot"],
+        description=documents["fleet_snapshot"]["description"],
         annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False),
     )
     def fleet_snapshot(
@@ -122,7 +163,7 @@ def build_server(
 
     @server.tool(
         name="fleet_findings",
-        description=descriptions["fleet_findings"],
+        description=documents["fleet_findings"]["description"],
         annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False),
     )
     def fleet_findings(
@@ -136,19 +177,26 @@ def build_server(
 
     @server.tool(
         name="fleet_status",
-        description=descriptions["fleet_status"],
+        description=documents["fleet_status"]["description"],
         annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False),
     )
-    def fleet_status(node: str | None = None) -> dict[str, Any]:
-        return tool_impl.status_document(cfg, node=node, tmp_root=tmp_root)
+    def fleet_status(
+        node: str | None = None,
+        board: str | None = None,
+        limit: int | None = None,
+    ) -> dict[str, Any]:
+        return tool_impl.status_document(
+            cfg, node=node, board=board, limit=limit, tmp_root=tmp_root
+        )
 
     @server.tool(
         name="fleet_sessions",
-        description=descriptions["fleet_sessions"],
+        description=documents["fleet_sessions"]["description"],
         annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False),
     )
     def fleet_sessions(
         profile: str,
+        node: str | None = None,
         limit: int | None = None,
         cursor: str | None = None,
         order: Literal["asc", "desc"] | None = None,
@@ -159,6 +207,7 @@ def build_server(
         return tool_impl.sessions_list_document(
             cfg,
             profile,
+            node=node,
             limit=limit,
             cursor=cursor,
             order=order or "desc",
@@ -169,7 +218,7 @@ def build_server(
 
     @server.tool(
         name="fleet_session_messages",
-        description=descriptions["fleet_session_messages"],
+        description=documents["fleet_session_messages"]["description"],
         annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False),
     )
     def fleet_session_messages(
@@ -182,6 +231,8 @@ def build_server(
         since: str | None = None,
         until: str | None = None,
         tools: str | None = None,
+        max_chars: int | None = None,
+        include_inactive: bool = False,
     ) -> dict[str, Any]:
         return tool_impl.session_messages_document(
             cfg,
@@ -194,16 +245,19 @@ def build_server(
             since=since,
             until=until,
             tools=tools,
+            max_chars=max_chars,
+            include_inactive=include_inactive,
         )
 
     @server.tool(
         name="fleet_session_search",
-        description=descriptions["fleet_session_search"],
+        description=documents["fleet_session_search"]["description"],
         annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False),
     )
     def fleet_session_search(
         profile: str,
-        query: str,
+        node: str | None = None,
+        query: str = "",
         limit: int | None = None,
         cursor: str | None = None,
         order: Literal["asc", "desc"] | None = None,
@@ -211,6 +265,9 @@ def build_server(
         role: str | None = None,
         since: str | None = None,
         until: str | None = None,
+        tools: str | None = None,
+        max_chars: int | None = None,
+        include_inactive: bool = False,
     ) -> dict[str, Any]:
         return tool_impl.session_search_document(
             cfg,
@@ -223,16 +280,23 @@ def build_server(
             role=role,
             since=since,
             until=until,
+            node=node,
+            tools=tools,
+            max_chars=max_chars,
+            include_inactive=include_inactive,
         )
 
     @server.tool(
         name="fleet_session_relations",
-        description=descriptions["fleet_session_relations"],
+        description=documents["fleet_session_relations"]["description"],
         annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False),
     )
     def fleet_session_relations(profile: str, session: str) -> dict[str, Any]:
         return tool_impl.session_relations_document(cfg, profile, session)
 
+    _bind_published_descriptors(server)
+    for bound in _declared_tools(server):
+        bound.fn = tool_impl.guard_internal_errors(bound.fn, cfg)
     return server
 
 
@@ -259,9 +323,18 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--transport",
-        choices=(_TRANSPORT_STDIO, _TRANSPORT_HTTP),
+        choices=(_TRANSPORT_STDIO, _TRANSPORT_HTTP, "http"),
         default=None,
-        help="transport to serve (default: stdio, or http when http.enabled is set in config)",
+        metavar="{stdio,http,streamable-http}",
+        help=(
+            "transport to serve (default: stdio, or streamable-http when http.enabled is set "
+            "in config). 'http' is accepted as an alias for 'streamable-http' (DESIGN §6.2)."
+        ),
+    )
+    parser.add_argument(
+        "--stdio",
+        action="store_true",
+        help="alias for --transport stdio (already the default)",
     )
     parser.add_argument(
         "--http",
@@ -293,7 +366,13 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
         help="build the server, print a JSON summary and exit without serving",
     )
     parser.add_argument("--version", action="version", version=f"hermes-fleetwatch {__version__}")
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    http_asked = bool(args.http) or args.transport in ("http", _TRANSPORT_HTTP)
+    if args.stdio and http_asked:
+        parser.error("--stdio conflicts with --http/--transport; pick one")
+    if args.http and args.transport == _TRANSPORT_STDIO:
+        parser.error("--http conflicts with --transport stdio")
+    return args
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -305,7 +384,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"hermes-fleetwatch-mcp: config error: {exc}", file=sys.stderr)
         return EXIT_CONFIG
 
-    transport = args.transport or (
+    requested = args.transport
+    if requested == "http":  # documented alias, DESIGN §6.2
+        requested = _TRANSPORT_HTTP
+    transport = requested or (
         _TRANSPORT_HTTP if (args.http or cfg.http.enabled) else _TRANSPORT_STDIO
     )
 

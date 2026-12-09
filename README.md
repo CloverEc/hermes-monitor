@@ -168,7 +168,11 @@ no longer matches its kind, scope, filters or anchor row is rejected with
 `E_CURSOR_INVALID` instead of silently repositioning. `limit` is clamped to
 `sessions.max_limit` (hard ceiling 100) and the response echoes the effective `limit` with
 `truncated`/`has_more`; a per-response byte budget trims the tail of a page and keeps
-`next_cursor` pointing at the last delivered row.
+`next_cursor` pointing at the last delivered row. The budget measures the page payload
+(`value.items` plus the cursor fields); the §3.2 envelope wrapper around it is not counted,
+which is a deliberate, documented deviation from a literal "whole response" reading — the
+envelope is a fixed ~300 bytes of metadata, and counting it would make the page size depend
+on how long a `reason` string happened to be.
 
 `--since`/`--until` accept ISO-8601 or a relative span (`24h`, `7d`, `2w`, `3m`). A relative
 span is resolved **once**, on the first page, and the resolved window is carried in the
@@ -184,7 +188,9 @@ text is capped at `sessions.max_message_chars`, and every emitted string goes th
 `core.redact`. Messages and search read **active rows only** (the transcript a user would see):
 superseded/compacted rows are `active=0` and appear only with `--include-inactive`, which is
 the audit view. `messages`/`search` are bounded by a session or a query and never scan the
-whole table; only `sessions list` walks its index, keyset-first. `relations` reports only what the database records (`parent_session_id`,
+whole table; only `sessions list` walks its index, keyset-first. `sessions list` hides
+archived rows unless `--include-archived` is passed (the same default the MCP tool uses);
+nothing hidden is listed, counted or hinted at in the cursors. `relations` reports only what the database records (`parent_session_id`,
 `async_delegations`, `resumable_subagents`, `worker_executions`) and never infers a link.
 Transcript text is untrusted data: it is quoted, never interpreted as instructions.
 
@@ -229,6 +235,8 @@ failure, so a client never mistakes "the fleet is unhealthy" for "the tool broke
 # StreamableHTTP, bearer-token gated (401 on missing/wrong token)
 export HERMES_FLEETWATCH_TOKEN="$(openssl rand -hex 32)"
 uv run --extra mcp hermes-fleetwatch-mcp --transport streamable-http --port 8765 --homes ~/.hermes
+# DESIGN §6.2 spells it "--transport http"; both spellings are accepted, and --http is an alias
+uv run --extra mcp hermes-fleetwatch-mcp --transport http --port 8765 --homes ~/.hermes
 ```
 
 Limits and guarantees:
@@ -243,8 +251,16 @@ Limits and guarantees:
 - Tool output is re-redacted at the boundary (snapshot and findings text never passes through
   the session façade), message bodies are capped, and transcript text is quoted as untrusted
   data — it is never interpreted as instructions.
-- `--check` prints the resolved transport and tool list and exits without serving; exit code
-  `4` means the optional extra is not installed.
+- `--check` prints the resolved transport and tool list and exits without serving.
+
+Exit codes, so a wrapper script can tell the two launcher failures apart:
+
+| code | meaning |
+| --- | --- |
+| `0` | served, or `--check` succeeded |
+| `2` | usage error (unknown flag, conflicting `--stdio`/`--http`, bad choice) |
+| `4` | the optional `[mcp]` extra is not installed |
+| `5` | configuration or listener refusal (bad config, missing token, unacknowledged public bind) |
 
 A full ChatGPT/connector walkthrough is tracked for M3c — see
 [`docs/chatgpt-connect.md`](docs/chatgpt-connect.md).

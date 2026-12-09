@@ -1,46 +1,42 @@
 {
-  "name": "fleet_status",
-  "description": "Per-node summary: gateway topology (\u00a75.1), profile inventory, goal/loop/cron signals, dispatch-guard and worktree collection, exit status.",
-  "inputSchema": {
-    "type": "object",
-    "properties": {
-      "node": {
-        "type": "string",
-        "description": "Node name from config; omitted means every enabled node."
-      },
-      "board": {
-        "type": "string",
-        "description": "Kanban board slug; omitted means all boards."
-      },
-      "since": {
-        "type": "string",
-        "description": "ISO-8601 timestamp or duration (e.g. 2h); collection window start."
-      },
-      "limit": {
-        "type": "integer",
-        "minimum": 1,
-        "maximum": 1000,
-        "description": "Maximum rows returned."
-      }
-    },
-    "required": [],
-    "additionalProperties": false
+ "name": "fleet_status",
+ "description": "Per-node summary: gateway topology (§5.1), profile inventory, goal/loop/cron signals, dispatch-guard and worktree collection, exit status.",
+ "inputSchema": {
+  "type": "object",
+  "properties": {
+   "node": {
+    "type": "string",
+    "description": "Node name from config; omitted means every enabled node. A node that does not name a readable local home is refused with a coded envelope."
+   },
+   "board": {
+    "type": "string",
+    "description": "Restrict the board inventory in each row to this board slug. Rows are still returned for every node; the narrowing is echoed in value.filters.board."
+   },
+   "limit": {
+    "type": "integer",
+    "minimum": 1,
+    "maximum": 1000,
+    "description": "Maximum node rows to return; the effective limit and a truncated flag are echoed in value.filters."
+   }
   },
-  "outputSchema": {
-    "$ref": "core/envelope.schema.json"
-  },
-  "x-payload-keys": [
-    "node",
-    "boards",
-    "gateway",
-    "profiles",
-    "goals",
-    "loops",
-    "cron",
-    "dispatch_guard",
-    "worktrees",
-    "logs",
-    "resources",
-    "exit_status"
-  ]
+  "required": [],
+  "additionalProperties": false
+ },
+ "outputSchema": {
+  "$ref": "core/envelope.schema.json"
+ },
+ "x-payload-keys": [
+  "node",
+  "boards",
+  "gateway",
+  "profiles",
+  "goals",
+  "loops",
+  "cron",
+  "dispatch_guard",
+  "worktrees",
+  "logs",
+  "resources",
+  "exit_status"
+ ]
 }
