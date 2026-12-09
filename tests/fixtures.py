@@ -557,9 +557,7 @@ CREATE TABLE IF NOT EXISTS sessions (
 """
 
 
-def write_sessions(
-    home: Path, rows: list[dict[str, Any]], *, profile: str = "default"
-) -> Path:
+def write_sessions(home: Path, rows: list[dict[str, Any]], *, profile: str = "default") -> Path:
     """Create/append the M3a ``sessions`` table used by the M3.1b activity chain.
 
     The table is created only when this helper is called, so every existing fixture home

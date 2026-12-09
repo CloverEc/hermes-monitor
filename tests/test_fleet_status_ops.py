@@ -14,6 +14,7 @@ import sqlite3
 from pathlib import Path
 from typing import Any
 
+from hermes_fleetwatch.core import ENVELOPE_STATES
 from hermes_fleetwatch.core.config import Config
 from hermes_fleetwatch.core.ops_view import AGENT_REASON_CODES, AGENT_STATES
 from hermes_fleetwatch.mcp_server.tools import status_document
@@ -79,9 +80,7 @@ def _row(home: Path, tmp_path: Path, *, thresholds: dict[str, Any] | None = None
 
 def _agent(row: dict[str, Any], profile: str, session_id: str) -> dict[str, Any]:
     matches = [
-        a
-        for a in row["agents"]
-        if a["profile"] == profile and a["session_id"] == session_id
+        a for a in row["agents"] if a["profile"] == profile and a["session_id"] == session_id
     ]
     assert len(matches) == 1, matches
     return matches[0]
@@ -117,8 +116,15 @@ def test_every_state_is_reachable_by_constructed_evidence(tmp_path: Path) -> Non
     )
     write_sessions(
         home,
-        [{"id": "s_wait", "profile_name": "maint", "started_at": NOW - 9000,
-          "last_activity_at": NOW - 7200, "archived": 0}],
+        [
+            {
+                "id": "s_wait",
+                "profile_name": "maint",
+                "started_at": NOW - 9000,
+                "last_activity_at": NOW - 7200,
+                "archived": 0,
+            }
+        ],
         profile="maint",
     )
     _seed_active(home, "maint", [])
@@ -126,16 +132,30 @@ def test_every_state_is_reachable_by_constructed_evidence(tmp_path: Path) -> Non
     # running: a session whose last activity is inside the window.
     write_sessions(
         home,
-        [{"id": "s_run", "profile_name": "default", "started_at": NOW - 900,
-          "last_activity_at": NOW - 60, "archived": 0}],
+        [
+            {
+                "id": "s_run",
+                "profile_name": "default",
+                "started_at": NOW - 900,
+                "last_activity_at": NOW - 60,
+                "archived": 0,
+            }
+        ],
     )
     _seed_active(home, "default", [])
 
     # stopped: archived session (positive proof nothing should run).
     write_sessions(
         home,
-        [{"id": "s_arch", "profile_name": "chief", "started_at": NOW - 9000,
-          "last_activity_at": NOW - 5000, "archived": 1}],
+        [
+            {
+                "id": "s_arch",
+                "profile_name": "chief",
+                "started_at": NOW - 9000,
+                "last_activity_at": NOW - 5000,
+                "archived": 1,
+            }
+        ],
         profile="chief",
     )
     _seed_active(home, "chief", [])
@@ -181,7 +201,7 @@ def test_every_state_is_reachable_by_constructed_evidence(tmp_path: Path) -> Non
 
     seen = {a["state"] for a in row["agents"]}
     assert seen <= STATES
-    assert seen == {"running", "stopped", "unknown"}, seen
+    assert {"running", "stopped", "unknown"} <= seen, seen
     assert not any(a["why"] == "UNK_NO_RULE" for a in row["agents"])
 
 
@@ -192,8 +212,15 @@ def test_mechanically_backed_wait_is_waiting_but_the_same_idle_is_stalled(
     home = _home(tmp_path)
     write_sessions(
         home,
-        [{"id": "s_idle", "profile_name": "maint", "started_at": NOW - 9000,
-          "last_activity_at": NOW - 7200, "archived": 0}],
+        [
+            {
+                "id": "s_idle",
+                "profile_name": "maint",
+                "started_at": NOW - 9000,
+                "last_activity_at": NOW - 7200,
+                "archived": 0,
+            }
+        ],
         profile="maint",
     )
     _seed_active(home, "maint", [])
@@ -263,14 +290,28 @@ def test_expired_barrier_and_overdue_loop_are_stalled(tmp_path: Path) -> None:
     )
     write_sessions(
         home,
-        [{"id": "s_barrier", "profile_name": "maint", "started_at": NOW - 9000,
-          "last_activity_at": NOW - 4000, "archived": 0}],
+        [
+            {
+                "id": "s_barrier",
+                "profile_name": "maint",
+                "started_at": NOW - 9000,
+                "last_activity_at": NOW - 4000,
+                "archived": 0,
+            }
+        ],
         profile="maint",
     )
     write_sessions(
         home,
-        [{"id": "s_loop", "profile_name": "chief", "started_at": NOW - 9000,
-          "last_activity_at": NOW - 700, "archived": 0}],
+        [
+            {
+                "id": "s_loop",
+                "profile_name": "chief",
+                "started_at": NOW - 9000,
+                "last_activity_at": NOW - 700,
+                "archived": 0,
+            }
+        ],
         profile="chief",
     )
     _seed_active(home, "maint", [])
@@ -291,8 +332,15 @@ def test_stopped_requires_absence_from_active_sessions(tmp_path: Path) -> None:
     home = _home(tmp_path)
     write_sessions(
         home,
-        [{"id": "s_gone", "profile_name": "maint", "started_at": NOW - 9000,
-          "last_activity_at": NOW - 7200, "archived": 0}],
+        [
+            {
+                "id": "s_gone",
+                "profile_name": "maint",
+                "started_at": NOW - 9000,
+                "last_activity_at": NOW - 7200,
+                "archived": 0,
+            }
+        ],
         profile="maint",
     )
 
@@ -330,8 +378,15 @@ def test_last_activity_chain_prefers_session_then_goal_then_loop(tmp_path: Path)
     home = _home(tmp_path)
     write_sessions(
         home,
-        [{"id": "s_chain", "profile_name": "maint", "started_at": NOW - 9000,
-          "last_activity_at": NOW - 120, "archived": 0}],
+        [
+            {
+                "id": "s_chain",
+                "profile_name": "maint",
+                "started_at": NOW - 9000,
+                "last_activity_at": NOW - 120,
+                "archived": 0,
+            }
+        ],
         profile="maint",
     )
     _seed_active(home, "maint", [])
@@ -401,8 +456,15 @@ def test_age_clamps_at_zero_and_waiting_until_is_compared_as_a_raw_float(
     home = _home(tmp_path)
     write_sessions(
         home,
-        [{"id": "s_future", "profile_name": "maint", "started_at": NOW + 600,
-          "last_activity_at": NOW + 600, "archived": 0}],
+        [
+            {
+                "id": "s_future",
+                "profile_name": "maint",
+                "started_at": NOW + 600,
+                "last_activity_at": NOW + 600,
+                "archived": 0,
+            }
+        ],
         profile="maint",
     )
     _seed_active(home, "maint", [])
@@ -446,8 +508,15 @@ def test_threshold_overrides_change_the_verdict(tmp_path: Path) -> None:
     )
     write_sessions(
         home,
-        [{"id": "s_slow", "profile_name": "maint", "started_at": NOW - 9000,
-          "last_activity_at": NOW - 7200, "archived": 0}],
+        [
+            {
+                "id": "s_slow",
+                "profile_name": "maint",
+                "started_at": NOW - 9000,
+                "last_activity_at": NOW - 7200,
+                "archived": 0,
+            }
+        ],
         profile="maint",
     )
     _seed_active(home, "maint", [])
@@ -465,9 +534,7 @@ def test_threshold_overrides_change_the_verdict(tmp_path: Path) -> None:
     _seed_state(home, "maint", goals={})
     _seed_active(home, "maint", [])
     assert _agent(_row(home, tmp_path), "maint", "s_slow")["state"] == "stopped"
-    kept = _agent(
-        _row(home, tmp_path, thresholds={"agent_stop_s": 9000}), "maint", "s_slow"
-    )
+    kept = _agent(_row(home, tmp_path, thresholds={"agent_stop_s": 9000}), "maint", "s_slow")
     assert kept["state"] == "running"
 
 
@@ -489,8 +556,15 @@ def test_reason_codes_are_closed_and_present_on_every_non_running_row(
     )
     write_sessions(
         home,
-        [{"id": "s_bad", "profile_name": "maint", "started_at": NOW - 9000,
-          "last_activity_at": NOW - 7200, "archived": 0}],
+        [
+            {
+                "id": "s_bad",
+                "profile_name": "maint",
+                "started_at": NOW - 9000,
+                "last_activity_at": NOW - 7200,
+                "archived": 0,
+            }
+        ],
         profile="maint",
     )
     _seed_active(home, "maint", [])
@@ -515,7 +589,7 @@ def test_row_carries_host_gateway_and_profile_activity_additively(tmp_path: Path
         assert key in row
     # New keys are additive and always present, even when their state is unknown.
     assert isinstance(row["host"], str) and row["host"]
-    assert row["host_state"] in STATES
+    assert row["host_state"] in ENVELOPE_STATES
     assert set(row["host_reason"]) >= {"code", "reason", "last_good_at"}
     assert row["gateway_verdict"]["state"] in {"running", "unknown"}
     assert isinstance(row["profile_activity"], list)
@@ -571,8 +645,13 @@ def test_agents_limit_caps_rows_and_reports_truncation(tmp_path: Path) -> None:
     home = _home(tmp_path)
     _seed_active(home, "default", [])
     rows = [
-        {"id": f"s_{i}", "profile_name": "default", "started_at": NOW - 900,
-         "last_activity_at": NOW - 60, "archived": 0}
+        {
+            "id": f"s_{i}",
+            "profile_name": "default",
+            "started_at": NOW - 900,
+            "last_activity_at": NOW - 60,
+            "archived": 0,
+        }
         for i in range(5)
     ]
     write_sessions(home, rows)

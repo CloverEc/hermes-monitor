@@ -190,8 +190,7 @@ def _gateway_view(gateway: dict[str, Any], read_at: int) -> dict[str, Any]:
         if pid is None and len(live) > 1:
             code = "E_GATEWAY_PID_AMBIGUOUS"
             reason = (
-                f"{len(live)} live gateway pids; a single pid is not attributable — "
-                "see per_gateway"
+                f"{len(live)} live gateway pids; a single pid is not attributable — see per_gateway"
             )
     else:
         code = "E_GATEWAY_UNKNOWN"
@@ -262,11 +261,7 @@ def _host_block(node: Any, read_at: int) -> dict[str, Any]:
     identity = identity if isinstance(identity, dict) else {}
     host = identity.get("hostname")
     host = host if isinstance(host, str) and host else "unknown"
-    states = [
-        str(env.get("state"))
-        for env in _envelopes(node)
-        if isinstance(env, dict)
-    ]
+    states = [str(env.get("state")) for env in _envelopes(node) if isinstance(env, dict)]
     host_state = _worst(states)
     count = len(states)
     if host_state == "unreachable":
@@ -889,8 +884,10 @@ def build_ops_view(
             if lp.get("session_id") is None
             and str(lp.get("status") or "").lower() in _ACTIVE_GOAL_STATUSES
         ]
-        if tasks or unattributed or (
-            not candidates and (profile_goal_rows or loops_by_profile.get(name))
+        if (
+            tasks
+            or unattributed
+            or (not candidates and (profile_goal_rows or loops_by_profile.get(name)))
         ):
             row_goals = [g for g in unattributed if "next_due_at" not in g]
             row_loops = [g for g in unattributed if "next_due_at" in g]
@@ -1007,8 +1004,7 @@ def _agent_row(
     loop = loops[0] if loops else None
     barrier: dict[str, Any] | None = None
     if goal is not None and any(
-        goal.get(key) is not None
-        for key in ("waiting_until", "waiting_on_pid", "waiting_reason")
+        goal.get(key) is not None for key in ("waiting_until", "waiting_on_pid", "waiting_reason")
     ):
         pid = _pid(goal.get("waiting_on_pid"))
         until = _float(goal.get("waiting_until"))
