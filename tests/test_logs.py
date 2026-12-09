@@ -7,7 +7,7 @@ from pathlib import Path
 
 from hermes_fleetwatch.core.config import Config
 from hermes_fleetwatch.core.logs import collect_logs
-from tests.fixtures import write_log
+from tests.fixtures import _fmt_ts, write_log
 
 
 def _cfg(home: Path) -> Config:
@@ -41,9 +41,12 @@ def test_groups_track_first_and_last_seen(home: Path) -> None:
 def test_identical_lines_dedupe_by_fingerprint(tmp_path: Path) -> None:
     home = tmp_path / "h"
     log = home / "logs" / "errors.log"
-    line = "2026-12-09 00:00:00,000 ERROR [s] hermes.auth: 401 token expired"
+    now = int(time.time())
+    # Date-relative on purpose: collect_logs drops records outside its 24h window, so a
+    # hard-coded stamp silently expires the day after it is written.
+    line = f"{_fmt_ts(now - 60)} ERROR [s] hermes.auth: 401 token expired"
     write_log(log, [line, line, line])
-    logs = collect_logs(home, _cfg(home), now=int(time.time()))
+    logs = collect_logs(home, _cfg(home), now=now)
     assert logs["anomalies"]["value"]["occurrence_count"] == 3
     assert len(logs["anomalies"]["value"]["groups"]) == 1
     assert logs["anomalies"]["value"]["groups"][0]["count"] == 3
@@ -99,8 +102,6 @@ def test_gateway_log_is_scanned(home: Path) -> None:
 
 def test_since_window_excludes_old_records(tmp_path: Path) -> None:
     home = tmp_path / "h"
-    from tests.fixtures import _fmt_ts
-
     now = int(time.time())
     write_log(
         home / "logs" / "errors.log",
