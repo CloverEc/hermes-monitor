@@ -7,7 +7,8 @@ is it, which profiles exist, and what is each agent doing?**
 Nothing here adds a probe, a signal, a write, a subprocess or a privileged read. Every
 field is a projection of `collect_gateway`, `collect_profiles`, `collect_state`,
 `collect_kanban`, `collect_logs`, `collect_sessions` and the per-profile
-`runtime/active_sessions.json` file.
+`runtime/active_sessions.json` file. The one exception is the agent-row activity/archived
+read, declared under *Direct-evidence exception* below.
 
 Row keys are additive over the pre-M3.1b set — `node`, `home`, `state`, `signals`,
 `boards`, `profiles`, `profiles_state`, `verdicts` keep their name, meaning and nesting:
@@ -41,6 +42,19 @@ An agent row exists for every session seen in the profile's `sessions` table ins
 at 0, and `waiting_until` is compared to the read clock numerically (raw float), never as a
 string.
 
+## Direct-evidence exception
+
+`state.db` is the single documented exception to envelopes-only aggregation. No collector
+publishes session activity — `NodeSnapshot` has no `sessions` section — so agent rows read
+`sessions.started_at`, `last_activity_at` and `archived` directly from each profile's
+`state.db` via `core.sqlite_ro.read_db`: **SELECT-only, opened `mode=ro`** on the §3.4
+ladder, with no write path in this module. It is the same
+`COALESCE(last_activity_at, started_at)` activity that `core/sessions.py:1225` already
+ships (and the same `archived` column it shapes at `:1230`), not a second query contract;
+`core/sessions.py` remains the full-history collector (pagination, messages, search) and is
+deliberately out of this path. Every other field on the row is a projection of an envelope
+the collectors already published, and an unreadable database is `unknown`, never `stopped`.
+
 ## State → required evidence
 
 | state | required evidence | code |
@@ -51,6 +65,15 @@ string.
 | `running` | R3: the session id is in `active_sessions.json` (mechanical), or an active goal's last turn is inside the stall window, or a loop tick is inside 3 × `loop_ticker_s`, or a live task worker pid | `null` |
 | `stopped` | R4: archived session, **or** every attached goal/loop is paused/terminal, **or** not in `active_sessions` + `last_activity_age_s` > `agent_stop_s` + no active work + no live pid — i.e. positive proof nothing should run | `E_ARCHIVED_SESSION`, `E_WORK_INACTIVE`, `E_REASON_STALE` |
 | `stopped`/`unknown` | R5 fallback `UNK_NO_RULE` — a spec bug; asserted absent for well-formed evidence in the test suite | `E_REASON_UNKNOWN` |
+
+Two cells the table compresses, spelled out so the contract matches the code:
+
+- **`archived` is checked before R1.** An archived session whose goal is also idle past
+  `agent_goal_stall_s` resolves `stopped`/`E_ARCHIVED_SESSION`, never `stalled`: the archive
+  is the stronger proof that nothing should run, and it precedes activity.
+- **`STOP_INACTIVE_WORK` is the third R4 path.** Every goal/loop attached to the session
+  being paused/terminal is positive proof on its own — it needs no `agent_stop_s` horizon and
+  no absence from `active_sessions`, and it outranks activity age.
 
 Rules are ordered R0 → R5; a row that matches no rule falls to R5 `unknown` with
 `E_REASON_UNKNOWN` rather than an invented verdict. `unknown` and `stopped` are never
@@ -74,9 +97,9 @@ without moving finding severity.
 
 ## Where it lives
 
-- Verdict machine and row assembly: `core/ops_view.py` — R0 at :449/:473, R1 at :500,
-  R2 at :569, R3 at :600, R4 at :654/:674, R5 at :690, `_backed_wait` at :411,
-  `_last_activity` at :963, `_agent_row` at :982, gateway projection at :159.
+- Verdict machine and row assembly: `core/ops_view.py` — R0 at :456/:480, R1 at :507,
+  R2 at :576, R3 at :607, R4 at :661/:681, R5 at :697, `_backed_wait` at :418,
+  `_last_activity` at :972, `_agent_row` at :991, gateway projection at :159.
 - Row wiring: `mcp_server/tools.py` — `build_ops_view` call at :316, new keys at :317-325.
 - Threshold defaults: `core/config.py` :143-147, `to_dict` at :170-172, allow-list at
   :459-464.
