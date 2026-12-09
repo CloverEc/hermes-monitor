@@ -25,6 +25,7 @@ from typing import Any, Final
 
 from .config import ThresholdsCfg
 from .evidence import join
+from .state import JOBS_LOCK_TTL_S
 
 __all__ = [
     "FINDING_SCHEMA_VERSION",
@@ -875,7 +876,208 @@ def detect_n2(
                     now=now,
                 )
             )
+
+    _detect_cron_verdicts(findings, node=node, cron=cron, thresholds=thresholds, now=now)
     return _dedupe(findings)
+
+
+def _detect_cron_verdicts(
+    findings: list[Finding],
+    *,
+    node: str,
+    cron: dict[str, Any],
+    thresholds: ThresholdsCfg,
+    now: int,
+) -> None:
+    """DESIGN §5.5 [RV-M2 M2-M2]: three independent per-profile cron verdicts."""
+
+    cron_value = _value(cron)
+    rows = (
+        cron_value.get("cron", [])
+        if cron_value is not None and isinstance(cron_value.get("cron"), list)
+        else []
+    )
+    if _unreadable(cron) or cron_value is None:
+        for rule in ("scheduler_alive", "scheduler_firing", "job_outcomes"):
+            findings.append(
+                _finding(
+                    detector="N2",
+                    rule=rule,
+                    severity="warning",
+                    state="insufficient_evidence",
+                    node=node,
+                    subject="cron",
+                    evidence=[("cron.state", cron.get("state"))],
+                    reason=f"cron state is unreachable/unknown: {rule} is not judged",
+                    now=now,
+                )
+            )
+        return
+
+    heartbeat_window = max(1, thresholds.cron_heartbeat_s)
+    for cron_index, row in enumerate(rows):
+        if not isinstance(row, dict) or row.get("exists") is False:
+            continue
+        profile = row.get("profile")
+        ticker = row.get("ticker_heartbeat")
+        hb_age = ticker.get("content_age_s") if isinstance(ticker, dict) else None
+        writer_pid = ticker.get("writer_pid") if isinstance(ticker, dict) else None
+        writer_alive = ticker.get("writer_alive") if isinstance(ticker, dict) else None
+        lock = (
+            row.get("locks", {}).get(".jobs.lock") if isinstance(row.get("locks"), dict) else None
+        )
+        lock_age = lock.get("age_s") if isinstance(lock, dict) else None
+        lock_stale = isinstance(lock_age, (int, float)) and lock_age > JOBS_LOCK_TTL_S
+
+        # scheduler_alive: heartbeat age <= heartbeat window AND the writer pid is alive.
+        if not isinstance(hb_age, int):
+            alive_state = "insufficient_evidence"
+            alive_reason = "ticker heartbeat age unreadable: scheduler liveness is not judged"
+        elif isinstance(writer_alive, bool) and writer_alive is False:
+            alive_state = "firing"
+            alive_reason = "ticker heartbeat writer pid is dead: the scheduler is not running"
+        elif writer_pid is None or writer_alive is None:
+            alive_state = "insufficient_evidence"
+            alive_reason = (
+                "ticker heartbeat carries no writer pid (E_PLATFORM_UNSUPPORTED): "
+                "writer liveness cannot be verified"
+            )
+        elif hb_age > heartbeat_window:
+            alive_state = "firing"
+            alive_reason = "ticker heartbeat is older than the cron heartbeat window"
+        elif lock_stale:
+            alive_state = "firing"
+            alive_reason = (
+                f".jobs.lock held for longer than the {JOBS_LOCK_TTL_S:g}s lock TTL: "
+                "the scheduler is stuck, not busy"
+            )
+        else:
+            alive_state, alive_reason = "ok", ""
+        findings.append(
+            _finding(
+                detector="N2",
+                rule="scheduler_alive",
+                severity="warning",
+                state=alive_state,
+                node=node,
+                profile=profile,
+                subject=f"profile:{profile or '<root>'}",
+                evidence=[
+                    (
+                        f"cron.value.cron[{cron_index}].ticker_heartbeat.content_age_s",
+                        hb_age,
+                    ),
+                    (
+                        f"cron.value.cron[{cron_index}].ticker_heartbeat.writer_pid",
+                        writer_pid,
+                    ),
+                    (
+                        f"cron.value.cron[{cron_index}].ticker_heartbeat.writer_alive",
+                        writer_alive,
+                    ),
+                    (f"cron.value.cron[{cron_index}].locks", lock),
+                ],
+                reason=alive_reason,
+                now=now,
+            )
+        )
+
+        # scheduler_firing: last success age <= window while at least one job is due.
+        jobs_raw = row.get("jobs")
+        jobs: dict[str, Any] = jobs_raw if isinstance(jobs_raw, dict) else {}
+        detail_raw = jobs.get("detail")
+        detail: list[Any] = detail_raw if isinstance(detail_raw, list) else []
+        due = [
+            (job_index, job)
+            for job_index, job in enumerate(detail)
+            if isinstance(job, dict)
+            and job.get("enabled") is not False
+            and isinstance(job.get("next_run_age_s"), int)
+        ]
+        last_success = row.get("ticker_last_success")
+        success_age = last_success.get("content_age_s") if isinstance(last_success, dict) else None
+        if not due:
+            firing_state, firing_reason = "ok", ""
+        elif not isinstance(success_age, int):
+            firing_state = "insufficient_evidence"
+            firing_reason = "no ticker_last_success marker while a job is due: firing is not judged"
+        elif success_age > heartbeat_window:
+            firing_state = "firing"
+            firing_reason = (
+                "jobs are due but the ticker has not recorded a success within the "
+                "cron heartbeat window"
+            )
+        else:
+            firing_state, firing_reason = "ok", ""
+        findings.append(
+            _finding(
+                detector="N2",
+                rule="scheduler_firing",
+                severity="warning",
+                state=firing_state,
+                node=node,
+                profile=profile,
+                subject=f"profile:{profile or '<root>'}",
+                evidence=[(f"cron.value.cron[{cron_index}].ticker_last_success", last_success)]
+                + [
+                    (f"cron.value.cron[{cron_index}].jobs.detail[{job_index}]", job)
+                    for job_index, job in due[:5]
+                ],
+                reason=firing_reason,
+                now=now,
+            )
+        )
+
+        # job_outcomes: execution statuses, plus missed expected occurrences.  A run is
+        # only labelled missed once the reclaim window has passed, so in-flight runs
+        # (claimed/running) are never mislabelled.
+        executions_raw = row.get("executions")
+        executions: dict[str, Any] = executions_raw if isinstance(executions_raw, dict) else {}
+        last_raw = executions.get("last_by_job")
+        last_by_job: dict[str, Any] = last_raw if isinstance(last_raw, dict) else {}
+        missed: list[tuple[int, dict[str, Any]]] = []
+        for job_index, job in due:
+            timeout = job.get("timeout_s")
+            timeout_s = timeout if isinstance(timeout, int) and not isinstance(timeout, bool) else 0
+            reclaim = max(3 * max(timeout_s, 0), 7200)
+            overdue = job.get("next_run_age_s")
+            if not isinstance(overdue, int) or overdue <= reclaim:
+                continue
+            last = last_by_job.get(str(job.get("id")))
+            if isinstance(last, dict):
+                if last.get("status") in {"claimed", "running"}:
+                    continue
+                age = last.get("age_s")
+                if isinstance(age, int) and age <= reclaim:
+                    continue
+            missed.append((job_index, job))
+        outcomes_state = "firing" if missed else "ok"
+        findings.append(
+            _finding(
+                detector="N2",
+                rule="job_outcomes",
+                severity="warning",
+                state=outcomes_state,
+                node=node,
+                profile=profile,
+                subject=f"profile:{profile or '<root>'}",
+                evidence=[
+                    (f"cron.value.cron[{cron_index}].executions.counts", executions.get("counts")),
+                    (f"cron.value.cron[{cron_index}].executions.total", executions.get("total")),
+                ]
+                + [
+                    (f"cron.value.cron[{cron_index}].jobs.detail[{job_index}]", job)
+                    for job_index, job in missed[:5]
+                ],
+                reason=(
+                    "scheduled jobs are past their reclaim window with no recorded run "
+                    "(missed executions)"
+                    if missed
+                    else ""
+                ),
+                now=now,
+            )
+        )
 
 
 # --- N3: dispatch guard -------------------------------------------------------------

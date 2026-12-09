@@ -12,6 +12,7 @@ from typing import Any
 
 from hermes_fleetwatch.core.config import ThresholdsCfg
 from hermes_fleetwatch.core.rules import Finding, detect_n1, detect_n2, detect_n3, detect_n4
+from hermes_fleetwatch.core.state import JOBS_LOCK_TTL_S
 
 NOW = 1_800_000_000
 TH = ThresholdsCfg()
@@ -154,10 +155,15 @@ def cron_row(**extra: Any) -> dict[str, Any]:
     row: dict[str, Any] = {
         "profile": "maint",
         "exists": True,
-        "jobs": {"exists": True},
-        "ticker_heartbeat": {"exists": True, "content_age_s": 10, "writer_alive": True},
-        "ticker_last_success": {"content_age_s": 10},
-        "executions": {"total": 0},
+        "jobs": {"exists": True, "count": 0, "detail": [], "error": None},
+        "ticker_heartbeat": {
+            "exists": True,
+            "content_age_s": 10,
+            "writer_pid": 4242,
+            "writer_alive": True,
+        },
+        "ticker_last_success": {"exists": True, "content_age_s": 10},
+        "executions": {"total": 0, "counts": {}, "last_by_job": {}},
         "locks": {},
     }
     row.update(extra)
@@ -1108,3 +1114,158 @@ def test_m2m5_ticker_silent_honours_ticker_silent_s() -> None:
     )
     assert by_rule(default, "ticker_silent")[0].state == "firing"
     assert by_rule(relaxed, "ticker_silent")[0].state == "ok"
+
+
+# --- M2-M2: cron verdicts (DESIGN §5.5 [RV-M2]) ---
+
+
+def job_detail(job_id: str = "job-1", **extra: Any) -> dict[str, Any]:
+    row: dict[str, Any] = {
+        "id": job_id,
+        "name": job_id,
+        "enabled": True,
+        "state": "scheduled",
+        "schedule": "0 3 * * *",
+        "next_run_at": NOW - 90_000,
+        "next_run_age_s": 90_000,
+        "last_run_at": None,
+        "last_run_age_s": None,
+        "last_status": "failed",
+        "failure_streak": 2,
+        "timeout_s": 300,
+    }
+    row.update(extra)
+    return row
+
+
+def cron_verdicts(row: dict[str, Any]) -> list[Finding]:
+    return detect_n2(
+        node="n1",
+        goals=goals([]),
+        loops=loops([]),
+        cron=cron([row]),
+        thresholds=TH,
+        now=NOW,
+    )
+
+
+def test_m2m2_jobs_lock_ttl_is_source_verified() -> None:
+    # DESIGN §5.5: upstream cron/jobs.py holds .jobs.lock for at most 30.0 s.
+    assert JOBS_LOCK_TTL_S == 30.0
+
+
+def test_m2m2_scheduler_alive_fires_when_writer_pid_dead() -> None:
+    row = cron_row(
+        ticker_heartbeat={
+            "exists": True,
+            "content_age_s": 10,
+            "writer_pid": 4242,
+            "writer_alive": False,
+        }
+    )
+    found = by_rule(cron_verdicts(row), "scheduler_alive")
+    assert [(item.state, item.severity) for item in found] == [("firing", "warning")]
+    assert "writer pid is dead" in found[0].reason
+
+
+def test_m2m2_scheduler_alive_is_insufficient_without_writer_pid() -> None:
+    row = cron_row(ticker_heartbeat={"exists": True, "content_age_s": 10, "writer_alive": None})
+    found = by_rule(cron_verdicts(row), "scheduler_alive")
+    assert found[0].state == "insufficient_evidence"
+    assert "E_PLATFORM_UNSUPPORTED" in found[0].reason
+
+
+def test_m2m2_scheduler_alive_fires_when_heartbeat_older_than_window() -> None:
+    row = cron_row(
+        ticker_heartbeat={
+            "exists": True,
+            "content_age_s": 900,
+            "writer_pid": 4242,
+            "writer_alive": True,
+        }
+    )
+    found = by_rule(cron_verdicts(row), "scheduler_alive")
+    assert found[0].state == "firing"
+
+
+def test_m2m2_scheduler_alive_fires_on_stale_jobs_lock() -> None:
+    row = cron_row(
+        locks={".jobs.lock": {"exists": True, "age_s": 31}},
+        ticker_heartbeat={
+            "exists": True,
+            "content_age_s": 5,
+            "writer_pid": 4242,
+            "writer_alive": True,
+        },
+    )
+    found = by_rule(cron_verdicts(row), "scheduler_alive")
+    assert found[0].state == "firing"
+    assert ".jobs.lock" in found[0].reason
+
+
+def test_m2m2_scheduler_firing_fires_when_due_job_and_stale_success() -> None:
+    row = cron_row(
+        jobs={"exists": True, "count": 1, "detail": [job_detail()], "error": None},
+        ticker_last_success={"exists": True, "content_age_s": 900},
+    )
+    found = by_rule(cron_verdicts(row), "scheduler_firing")
+    assert found[0].state == "firing"
+
+
+def test_m2m2_scheduler_firing_is_ok_without_due_jobs() -> None:
+    row = cron_row(
+        jobs={
+            "exists": True,
+            "count": 1,
+            "detail": [job_detail(next_run_age_s=None)],
+            "error": None,
+        },
+        ticker_last_success={"exists": True, "content_age_s": 99_999},
+    )
+    found = by_rule(cron_verdicts(row), "scheduler_firing")
+    assert found[0].state == "ok"
+
+
+def test_m2m2_job_outcomes_marks_missed_only_past_reclaim_window() -> None:
+    # timeout 300 => reclaim window max(3*300, 7200) = 7200 s.
+    missed = cron_row(
+        jobs={
+            "exists": True,
+            "count": 1,
+            "detail": [job_detail(next_run_age_s=8000)],
+            "error": None,
+        },
+        executions={"total": 0, "counts": {}, "last_by_job": {}},
+    )
+    in_flight = cron_row(
+        jobs={
+            "exists": True,
+            "count": 1,
+            "detail": [job_detail(next_run_age_s=8000)],
+            "error": None,
+        },
+        executions={
+            "total": 1,
+            "counts": {"running": 1},
+            "last_by_job": {"job-1": {"status": "running", "age_s": 60}},
+        },
+    )
+    assert by_rule(cron_verdicts(missed), "job_outcomes")[0].state == "firing"
+    assert by_rule(cron_verdicts(in_flight), "job_outcomes")[0].state == "ok"
+
+
+def test_m2m2_job_outcomes_does_not_call_a_fresh_run_missed() -> None:
+    row = cron_row(
+        jobs={
+            "exists": True,
+            "count": 1,
+            "detail": [job_detail(next_run_age_s=8000)],
+            "error": None,
+        },
+        executions={
+            "total": 1,
+            "counts": {"completed": 1},
+            "last_by_job": {"job-1": {"status": "completed", "age_s": 100}},
+        },
+    )
+    assert by_rule(cron_verdicts(row), "job_outcomes")[0].state == "ok"

@@ -145,7 +145,58 @@ def rich_document() -> dict[str, Any]:
                 {
                     "profile": "p1",
                     "exists": True,
-                    "ticker_heartbeat": {"exists": True, "content_age_s": 99_999},
+                    "jobs": {
+                        "exists": True,
+                        "count": 1,
+                        "error": None,
+                        "detail": [
+                            {
+                                "id": "job-1",
+                                "name": "nightly",
+                                "enabled": True,
+                                "state": "scheduled",
+                                "schedule": "0 3 * * *",
+                                "next_run_at": NOW - 90_000,
+                                "next_run_age_s": 90_000,
+                                "last_run_at": None,
+                                "last_run_age_s": None,
+                                "last_status": "failed",
+                                "failure_streak": 2,
+                                "timeout_s": 300,
+                            }
+                        ],
+                    },
+                    "ticker_heartbeat": {
+                        "exists": True,
+                        "age_s": 99_999,
+                        "content_age_s": 99_999,
+                        "writer_pid": 111,
+                        "writer_alive": False,
+                    },
+                    "ticker_last_success": {
+                        "exists": True,
+                        "age_s": 99_999,
+                        "content_age_s": 99_999,
+                        "error": None,
+                    },
+                    "executions": {
+                        "exists": True,
+                        "counts": {"completed": 4, "failed": 1, "missed": 0},
+                        "total": 5,
+                        "last_by_job": {
+                            "job-1": {
+                                "status": "failed",
+                                "started_at": NOW - 99_999,
+                                "age_s": 99_999,
+                            }
+                        },
+                        "code": None,
+                        "reason": None,
+                    },
+                    "locks": {
+                        ".jobs.lock": {"exists": True, "age_s": 1},
+                        ".tick.lock": {"exists": False, "age_s": None},
+                    },
                 }
             ]
         },
