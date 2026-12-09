@@ -27,6 +27,7 @@ from typing import Any
 import pytest
 from mcp.shared.memory import create_connected_server_and_client_session
 
+from hermes_fleetwatch import core as core_mod
 from hermes_fleetwatch.core.config import Config
 from hermes_fleetwatch.mcp_server import server as server_mod
 from hermes_fleetwatch.mcp_server.auth import (
@@ -371,10 +372,22 @@ def test_denied_profile_is_an_e_fobidden_result(cfg: Config, tmp_path: Path) -> 
     assert payload["source"] == ""
 
 
-def test_denied_and_unknown_profile_are_indistinguishable(cfg: Config, tmp_path: Path) -> None:
+def test_denied_and_unknown_profile_are_indistinguishable(
+    cfg: Config, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # ``read_at`` is the only wall-clock field in the envelope and is stamped from
+    # ``core.envelope``'s ``time.time()``. Two otherwise-identical denials read across a
+    # second boundary differ there alone — a timing artifact, not a profile leak. Freeze
+    # just that clock reference so the whole-envelope equality below stays a real
+    # assertion instead of a flaky one; no field is normalized or excluded.
+    frozen = 1_700_000_000
+    monkeypatch.setattr(core_mod, "time", types.SimpleNamespace(time=lambda: float(frozen)))
     denied = _call(cfg, "fleet_sessions", {"profile": "ghost"}, tmp_path)[1]
     absent = _call(cfg, "fleet_sessions", {"profile": "beta"}, tmp_path)[1]
     assert denied == absent
+    # The seam must not silently drop the field: both reads carry the frozen stamp.
+    assert denied["read_at"] == frozen
+    assert absent["read_at"] == frozen
 
 
 def test_redaction_survives_the_mcp_layer(cfg: Config, tmp_path: Path) -> None:
