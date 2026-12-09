@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Final
@@ -31,16 +31,24 @@ from .evidence import join
 
 __all__ = [
     "FINDING_SCHEMA_VERSION",
+    "LIFECYCLE_STATUSES",
+    "RULE_COVERAGE",
     "Finding",
+    "annotate_lifecycle",
     "detect_n1",
     "detect_n2",
     "detect_n3",
     "detect_n4",
     "evaluate_findings",
+    "observed_window",
     "suppress_duplicate_liveness",
 ]
 
-FINDING_SCHEMA_VERSION: Final = 1
+#: Version of the finding-record contract. ``2`` = the M3.1c lifecycle fields (``status``,
+#: ``first_observed_ts``, ``last_observed_ts``) are required members of the shape, so a
+#: consumer that sees 2 may depend on the ``state`` -> ``status`` mapping instead of
+#: probing for keys. This is *not* the envelope/snapshot ``SCHEMA_VERSION`` (still 1).
+FINDING_SCHEMA_VERSION: Final = 2
 
 CLAIMABLE_STATUSES: Final = frozenset({"triage", "todo", "scheduled", "ready"})
 ACTIVE_GOAL_STATUSES: Final = frozenset({"running", "active"})
@@ -52,6 +60,52 @@ TERMINAL_TASK_STATUSES: Final = frozenset(
 
 _SEVERITY_RANK: Final = {"info": 0, "warning": 1, "error": 2, "critical": 3}
 _STATE_RANK: Final = {"ok": 0, "insufficient_evidence": 1, "firing": 2}
+
+#: M3.1c (FM-31c) lifecycle vocabulary: is the condition true *now*, provably cleared,
+#: or unprovable? Derived per poll from the cited evidence only. There is deliberately no
+#: store: remembering a finding across polls would make the monitor write state.
+LIFECYCLE_STATUSES: Final = ("ongoing", "resolved", "indeterminate")
+
+#: Envelope states under which *absence of the condition* is trustworthy: the section was
+#: read and either had data (``ok``) or was demonstrably empty (``empty``). Any other state
+#: — or an envelope that is missing entirely — means coverage cannot be established.
+_TRUSTED_COVERAGE: Final = frozenset({"ok", "empty"})
+
+#: rule -> the collector signals whose coverage gates a ``resolved`` verdict (M3.1c).
+#: ``boards.<signal>`` means "the finding's own board"; bare names name a section envelope.
+#: A rule missing here never reports ``resolved``: without a declared contract an ``ok``
+#: verdict is only ``indeterminate``. ``tests/test_finding_lifecycle.py`` pins this table
+#: against every ``rule="..."`` literal in this module.
+RULE_COVERAGE: Final[dict[str, tuple[str, ...]]] = {
+    # N1
+    "worker_stalled": ("boards.tasks", "dispatch_guard.worker_processes"),
+    "claim_expired": ("boards.tasks",),
+    "claim_overdue": ("boards.tasks",),
+    "continuation_stalled": ("goals",),
+    # N2
+    "goal_stalled": ("goals",),
+    "wait_barrier_expired": ("goals",),
+    "goal_resume_failed": ("goals", "profiles"),
+    "loop_stalled": ("loops",),
+    "loop_exhausted": ("loops",),
+    "ticker_silent": ("cron",),
+    "scheduler_alive": ("cron",),
+    "scheduler_firing": ("cron",),
+    "job_outcomes": ("cron",),
+    # N3
+    "stuck_in_blocked": ("boards.tasks",),
+    "reclaim_storm": ("boards.events",),
+    "spawn_failed": ("boards.events",),
+    "unintended_worker": ("boards.tasks", "dispatch_guard.worker_processes"),
+    "unauthorized_claim": ("dispatch_guard.claim_without_assign",),
+    "auto_decompose_churn": ("dispatch_guard.auto_decompose",),
+    "config_drift": ("dispatch_guard.config_drift",),
+    # N4
+    "worktree_orphan": ("worktrees",),
+    "worktree_lost": ("worktrees",),
+    "worktree_abnormal_cleanup": ("worktrees",),
+    "worktree_registry_stale": ("worktrees",),
+}
 
 
 @dataclass(frozen=True)
@@ -71,6 +125,14 @@ class Finding:
     last_seen: int
     reason: str
     finding_id: str = ""
+    #: M3.1c lifecycle status: ``ongoing`` | ``resolved`` | ``indeterminate``. Defaults to
+    #: the conservative verdict so a Finding built outside :func:`evaluate_findings` never
+    #: claims to be current.
+    status: str = "indeterminate"
+    #: First/last instant **the cited evidence itself** carries, in epoch seconds. ``None``
+    #: when no cited field is a timestamp: the monitor never estimates one (M3.1c).
+    first_observed_ts: int | None = None
+    last_observed_ts: int | None = None
     #: Other verdicts about the same subject that this one overlaps with, as
     #: ``finding_id`` references (m2d-03: ``ticker_silent`` <-> ``scheduler_alive``).
     related_finding: tuple[str, ...] = ()
@@ -91,6 +153,9 @@ class Finding:
             "evidence": list(self.evidence),
             "first_seen": self.first_seen,
             "last_seen": self.last_seen,
+            "status": self.status,
+            "first_observed_ts": self.first_observed_ts,
+            "last_observed_ts": self.last_observed_ts,
             "reason": self.reason,
             "related_finding": list(self.related_finding),
         }
@@ -163,6 +228,9 @@ def _dedupe(findings: list[Finding]) -> list[Finding]:
             evidence=tuple(evidence),
             first_seen=min([current.first_seen, item.first_seen]),
             last_seen=max([current.last_seen, item.last_seen]),
+            status=keep.status,
+            first_observed_ts=_earliest([current.first_observed_ts, item.first_observed_ts]),
+            last_observed_ts=_latest([current.last_observed_ts, item.last_observed_ts]),
             reason=keep.reason,
             finding_id=keep.finding_id,
         )
@@ -225,6 +293,224 @@ def _int(value: Any) -> int:
     if isinstance(value, (int, float)) and not isinstance(value, bool):
         return max(0, int(value))
     return 0
+
+
+# --- M3.1c lifecycle derivation (FM-31c) ---------------------------------------------
+#
+# Everything below is derived *per poll* from the evidence a verdict already cites plus the
+# section envelopes the rules were handed. Nothing is remembered between polls: the monitor
+# stays read-only (no store under HERMES_HOME), so "history" here means the observation
+# window the cited collector rows themselves carry, never a diff against a previous run.
+
+#: Evidence keys that already hold an absolute epoch in seconds. Matched by *name* only: a
+#: bare number is never guessed to be a timestamp and unknown keys are ignored.
+_ABS_TS_KEYS: Final = frozenset(
+    {
+        "last_heartbeat_at",
+        "claim_expires",
+        "created_at",
+        "started_at",
+        "completed_at",
+        "ended_at",
+        "last_turn_at",
+        "last_tick_at",
+        "next_due_at",
+        "waiting_since",
+        "waiting_until",
+    }
+)
+
+#: Evidence keys that hold an age in seconds relative to the poll clock. ``now - age`` is
+#: arithmetic on collector data (``state.py`` precomputes every ``*_age_s`` field against
+#: its own clock), not an estimate.
+_AGE_TS_KEYS: Final = frozenset(
+    {
+        "content_age_s",
+        "last_turn_age_s",
+        "waiting_until_age_s",
+        "next_due_age_s",
+        "next_run_age_s",
+        "age_s",
+    }
+)
+
+#: Epochs before 2000-01-01 are sentinels/placeholders, not observations.
+_MIN_TS: Final = 946_684_800
+
+
+def _earliest(stamps: Sequence[int | None]) -> int | None:
+    present = [stamp for stamp in stamps if stamp is not None]
+    return min(present) if present else None
+
+
+def _latest(stamps: Sequence[int | None]) -> int | None:
+    present = [stamp for stamp in stamps if stamp is not None]
+    return max(present) if present else None
+
+
+def _stamp_of(key: str | None, value: Any, now: int) -> int | None:
+    """Absolute instant one evidence field denotes, or ``None`` when it is not a clock."""
+    if key is None or not isinstance(value, (int, float)) or isinstance(value, bool):
+        return None
+    if key in _ABS_TS_KEYS:
+        return int(value)
+    if key in _AGE_TS_KEYS:
+        return int(now - max(0.0, float(value)))
+    return None
+
+
+def _collect_stamps(
+    value: Any, now: int, out: set[int], key: str | None = None, depth: int = 0
+) -> None:
+    """Walk a cited evidence value for timestamp-carrying fields (bounded depth)."""
+    if depth > 4:
+        return
+    if isinstance(value, dict):
+        for child_key, child in value.items():
+            _collect_stamps(child, now, out, str(child_key), depth + 1)
+    elif isinstance(value, list):
+        for child in value[:20]:
+            _collect_stamps(child, now, out, None, depth + 1)
+    else:
+        stamp = _stamp_of(key, value, now)
+        if stamp is not None:
+            out.add(stamp)
+
+
+def _leaf_key(path: str) -> str:
+    return path.rpartition(".")[2].partition("[")[0]
+
+
+def observed_window(
+    evidence: Sequence[dict[str, Any]], *, now: int
+) -> tuple[int | None, int | None]:
+    """``(first, last)`` instant the cited evidence carries — ``(None, None)`` if unsourced.
+
+    Only fields the collectors already emit are read: log/kanban/goal/loop/cron rows and the
+    precomputed ``*_age_s`` ages. A deadline in the future is not an observation and a
+    sentinel epoch is not a clock, so both are dropped instead of clamped: when nothing
+    survives, the window stays null (never estimated).
+    """
+    stamps: set[int] = set()
+    for entry in evidence:
+        if not isinstance(entry, dict):
+            continue
+        path = entry.get("path")
+        value = entry.get("value")
+        stamp = _stamp_of(_leaf_key(path) if isinstance(path, str) else None, value, now)
+        if stamp is not None:
+            stamps.add(stamp)
+        _collect_stamps(value, now, stamps)
+    usable = sorted(stamp for stamp in stamps if _MIN_TS <= stamp <= now)
+    if not usable:
+        return None, None
+    return usable[0], usable[-1]
+
+
+def _coverage_envelopes(
+    rule: str, board: str | None, sections: Mapping[str, Any]
+) -> list[Any] | None:
+    """Envelopes a rule's coverage contract names, or ``None`` when unresolvable."""
+    refs = RULE_COVERAGE.get(rule)
+    if not refs:
+        return None
+    envelopes: list[Any] = []
+    for ref in refs:
+        section, _, signal = ref.partition(".")
+        if section == "boards":
+            known = sections.get("boards")
+            if not isinstance(known, dict):
+                return None
+            slugs = [board] if board is not None else sorted(known)
+            if not slugs:
+                return None
+            for slug in slugs:
+                node = known.get(slug)
+                if not isinstance(node, dict):
+                    return None
+                envelopes.append(node.get(signal or "tasks"))
+        elif signal:
+            parent = sections.get(section)
+            if not isinstance(parent, dict):
+                return None
+            envelopes.append(parent.get(signal))
+        else:
+            envelopes.append(sections.get(section))
+    return envelopes
+
+
+def _coverage_ok(finding: Finding, sections: Mapping[str, Any]) -> bool:
+    """True when every feeding signal reports ``ok``/``empty`` *and* read all its sources.
+
+    ``excluded_sources > 0`` means the collector returned a value over a subset of its
+    inputs (an unreadable ``state.db``, an unlistable cron dir). The state vocabulary is
+    unchanged — the envelope is still ``ok`` — but absence proved on a subset is not
+    absence, so the lifecycle gate treats that envelope as untrusted (F4, issue #11).
+    """
+    envelopes = _coverage_envelopes(finding.rule, finding.board, sections)
+    if not envelopes:
+        return False
+    return all(
+        isinstance(envelope, dict)
+        and envelope.get("state") in _TRUSTED_COVERAGE
+        and not envelope.get("excluded_sources")
+        for envelope in envelopes
+    )
+
+
+def annotate_lifecycle(
+    findings: Sequence[Finding],
+    *,
+    now: int,
+    boards: dict[str, dict[str, Any]] | None = None,
+    goals: dict[str, Any] | None = None,
+    loops: dict[str, Any] | None = None,
+    cron: dict[str, Any] | None = None,
+    dispatch_guard: dict[str, Any] | None = None,
+    worktrees: dict[str, Any] | None = None,
+    profiles: dict[str, Any] | None = None,
+) -> list[Finding]:
+    """Attach the M3.1c lifecycle status and evidence-derived observation window.
+
+    ``ongoing``      the rule's condition evaluates true now (a ``firing`` verdict).
+    ``resolved``     condition false now (``ok``) **and** every feeding signal reports
+                     ``ok``/``empty`` coverage without excluding any of its sources, so the
+                     absence is trustworthy.
+    ``indeterminate`` anything else: a feeding signal is ``unreachable``/``unknown``/stale or
+                     missing, it excluded an unreadable source (``excluded_sources``), the
+                     verdict itself is ``insufficient_evidence``, or the rule has no declared
+                     coverage contract (``RULE_COVERAGE``).
+
+    An ``ok`` verdict is therefore never upgraded to ``resolved`` on partial coverage, and
+    no verdict is ever dropped: resolved rows stay in the list.
+    """
+    sections: dict[str, Any] = {
+        "boards": boards or {},
+        "goals": goals,
+        "loops": loops,
+        "cron": cron,
+        "dispatch_guard": dispatch_guard,
+        "worktrees": worktrees,
+        "profiles": profiles,
+    }
+    annotated: list[Finding] = []
+    for finding in findings:
+        first_observed_ts, last_observed_ts = observed_window(finding.evidence, now=now)
+        if finding.state == "firing":
+            status = "ongoing"
+        elif finding.state == "ok" and _coverage_ok(finding, sections):
+            status = "resolved"
+        else:
+            status = "indeterminate"
+        annotated.append(
+            replace(
+                finding,
+                status=status,
+                first_observed_ts=first_observed_ts,
+                last_observed_ts=last_observed_ts,
+            )
+        )
+    return annotated
 
 
 #: DESIGN §4.1 aggressive matrix [RV-M2 M2-M5]: under ``thresholds.aggressive`` the
@@ -2066,7 +2352,21 @@ def evaluate_findings(
             config_retention_days=_kanban_retention_days(dispatch_guard),
         ),
     ]
-    return [finding.to_dict() for finding in link_related_findings(_dedupe(findings))]
+    merged = link_related_findings(_dedupe(findings))
+    # M3.1c: lifecycle status + evidence-derived observation window. Applied last, so the
+    # annotations describe the final set after dedupe/linking — no verdict is dropped here.
+    annotated = annotate_lifecycle(
+        merged,
+        now=now,
+        boards=boards,
+        goals=goals,
+        loops=loops,
+        cron=cron,
+        dispatch_guard=dispatch_guard,
+        worktrees=worktrees,
+        profiles=profiles,
+    )
+    return [finding.to_dict() for finding in annotated]
 
 
 # --- cross-rule metadata (m2d-03) ---------------------------------------------------
