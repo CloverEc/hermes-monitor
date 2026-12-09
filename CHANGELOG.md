@@ -274,10 +274,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **M3.1c (FM-31c) — findings carry a lifecycle status and an observation window.** Every
+  finding from `evaluate_findings` / `fleet_findings` now has `status`
+  (`ongoing` | `resolved` | `indeterminate`), `first_observed_ts` and `last_observed_ts`.
+  `ongoing` means the condition evaluates true now; `resolved` means it is false now *and*
+  every collector signal feeding that rule reports coverage `ok`/`empty`, so the absence is
+  trustworthy; `indeterminate` covers an unreachable/unknown/stale section, an errored
+  evaluation, or a rule with no declared coverage contract — it is never a silent "clear".
+  The window is probed from timestamps the cited evidence already carries
+  (`last_heartbeat_at`, `created_at`, `last_turn_at`, the precomputed `*_age_s` fields, …)
+  and stays `null` when unsourced: no estimate, and **no new state store** — the monitor
+  still writes nothing under `HERMES_HOME`. Resolved rows stay listed (no-evidence-deletion
+  rule) and are ordered last so a `limit` cap drops cleared history before a live problem.
+  Contract table + per-family evidence mapping: `docs/findings-lifecycle.md`; additive
+  schema in `schema/core/finding.schema.json`, `schema/fleet_findings.json`.
 - README status now reads "M1 complete pending review (core engine + collectors)".
 - README documents the MCP quickstart, the `http` config block and the read-only limits, and
   `docs/chatgpt-connect.md` replaces the M3c outline with the tunnel walkthrough.
-- **Tests: 726** (654 without the `mcp` extra).
+- **Tests: 781** (687 without the `mcp` extra).
 
 ### Fixed
 
