@@ -30,6 +30,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `hermes-fleetwatch snapshot --config PATH | --homes PATH | --home PATH [--out FILE] [--json]`,
   refusing to assume an implicit `HERMES_HOME`.
 
+- **M3a — session history (DESIGN §5.9).** Read-only transcript access, shared by the CLI
+  now and the M3b MCP tools later:
+  - `core.sessions` — `sessions_list`, `session_messages`, `session_search` and
+    `session_relations` over one allow-listed profile's `state.db`, using the §3.4 read-only
+    tier (never a write, no full-table scan: keyset pagination on
+    `(COALESCE(last_activity_at, started_at), id)` / `id`).
+  - Opaque base64url cursors `{v,k,p,s,a,d,f,q}` with a `+1` probe row; `has_more` and
+    `next_cursor` are anchored at the last delivered row, so concurrent appends cannot
+    duplicate or drop entries. Kind, profile, session, direction, filter and query
+    mismatches — and cursors whose anchor row vanished — return `E_CURSOR_INVALID` instead of
+    repositioning.
+  - `sessions.allow_profiles` is enforced before any database is opened; a denied or unknown
+    profile returns the same `E_FORBIDDEN` envelope with an empty `source` and no existence
+    leak. `limit` clamps to `max_limit` (30/100 by default) with `truncated`/`has_more`, a
+    `response_budget_bytes` trim keeps `next_cursor` valid, and message text is capped at
+    `max_message_chars`.
+  - Visibility is fixed in code: `system_prompt`, `model_config`, `origin_json`, `cwd` and
+    `git_*` are never selected; tool-role bodies stay withheld unless requested; tool calls
+    are summarized to `name`/`id`/capped `args`; every emitted string passes `core.redact`.
+    A missing required column (schema drift) yields `insufficient_evidence` naming the
+    columns instead of a partial answer.
+  - `core.config.SessionsCfg` (§6.4 defaults) and `hermes-fleetwatch sessions
+    list|messages|search|relations`, plus the `fleet_sessions`, `fleet_session_messages`,
+    `fleet_session_search` and `fleet_session_relations` JSON tool schemas.
+
 - **M1b — collectors.** Collection-only signals (rule evaluation, severity and verdicts stay
   in M2):
   - `core.proc` — the single injectable `run(argv)` / `pid_alive(pid)` seam. Only `ps`,

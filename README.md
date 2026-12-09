@@ -12,7 +12,7 @@ for remote ones such as ChatGPT). Distributed as the Python package `hermes-flee
 repository, `hermes-monitor`.
 
 - **License:** MIT
-- **Status:** M2c review-fix in progress (N1–N4 detection rules + `findings` CLI; §5.6 CPU/memory/disk-free/usage resource health; §5.5 cron, §5.7 dispatch, §5.8 worktrees)
+- **Status:** M3a session history landed (read-only `sessions` CLI group; §5.9 list/messages/search/relations with keyset cursors). The MCP server that exposes the same facade as tools is M3b.
 - **Python:** 3.10+ (stdlib only; no runtime dependencies)
 
 ## What it monitors
@@ -136,10 +136,48 @@ appear as payload values, never as invented evidence roots.
 
 `findings --json` prints compact JSON; without `--json` the same document is pretty-printed.
 
-## Quickstart — MCP server (arrives in M3)
+## Session history (M3a, read-only)
 
-Not yet available. M3 ships `hermes-fleetwatch-mcp` with stdio and StreamableHTTP transports;
-the configuration keys and tool list are already fixed by the design document.
+`core.sessions` (DESIGN §5.9) reads one profile's `state.db` transcript through the same
+read-only tier engine as everything else — `mode=ro` + `PRAGMA query_only`, a snapshot or a
+short-lived copy when a live writer is present, never a write, never a full-table scan.
+
+```bash
+# which profiles may be read at all is config, not a flag:
+#   {"sessions": {"allow_profiles": ["maint-lead"], "default_limit": 30, "max_limit": 100}}
+hermes-fleetwatch sessions list      --homes ~/.hermes --profile maint-lead [--limit 30] [--cursor C]
+hermes-fleetwatch sessions messages  --homes ~/.hermes --profile maint-lead --session SID [--role tool]
+hermes-fleetwatch sessions search    --homes ~/.hermes --profile maint-lead --query "flock timeout"
+hermes-fleetwatch sessions relations --homes ~/.hermes --profile maint-lead --session SID
+```
+
+Each command prints one §3.2 envelope (`state ok|empty|unreachable|unknown`) and exits `0`
+when the read succeeded (`ok`/`empty`), `3` otherwise, `4` on configuration errors. A profile
+that is not in `sessions.allow_profiles` is answered with `E_FORBIDDEN` and an empty
+`source`, whether or not its directory exists — the allowlist is checked before any file is
+opened. `sessions.cursor`/`next_cursor` are opaque base64url tokens over a keyset anchor
+(`(COALESCE(last_activity_at, started_at), id)` for sessions, `id` for messages and search),
+so a page cannot duplicate or drop rows when new messages land between pages; a cursor that
+no longer matches its kind, scope, filters or anchor row is rejected with
+`E_CURSOR_INVALID` instead of silently repositioning. `limit` is clamped to
+`sessions.max_limit` (hard ceiling 100) and the response echoes the effective `limit` with
+`truncated`/`has_more`; a per-response byte budget trims the tail of a page and keeps
+`next_cursor` pointing at the last delivered row.
+
+Visibility is fixed by the module, not by options: `system_prompt`, `model_config`,
+`origin_json`, `cwd` and `git_*` are never selected, tool-role bodies are withheld unless
+`--tools results` asks for them, tool calls are reduced to `name`/`id`/capped `args`, message
+text is capped at `sessions.max_message_chars`, and every emitted string goes through
+`core.redact`. `relations` reports only what the database records (`parent_session_id`,
+`async_delegations`, `resumable_subagents`, `worker_executions`) and never infers a link.
+Transcript text is untrusted data: it is quoted, never interpreted as instructions.
+
+## Quickstart — MCP server (arrives in M3b)
+
+Not yet available. The M3a core facade (`core.sessions.SessionsApi`, CLI `sessions` group) is
+what the server will call; M3b adds `hermes-fleetwatch-mcp` with stdio and StreamableHTTP
+transports and the `fleet_sessions`/`fleet_session_messages`/`fleet_session_search`/
+`fleet_session_relations` tool schemas already shipped in `src/hermes_fleetwatch/schema/`.
 
 ## Quickstart — native plugin (arrives in M4)
 
