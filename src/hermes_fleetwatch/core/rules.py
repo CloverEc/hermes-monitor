@@ -1466,7 +1466,9 @@ def _detect_dispatch_events(
                 detector="N3",
                 rule="reclaim_storm",
                 severity="warning",
-                state="firing" if len(recent) >= storm_limit else "ok",
+                # DESIGN §5.7: fires on MORE THAN ``reclaim_storm_per_10min`` reclaims in
+                # the window (default 5 ⇒ 5 is ok, 6 fires), not at-or-above.
+                state="firing" if len(recent) > storm_limit else "ok",
                 node=node,
                 board=slug,
                 subject=f"board:{slug}",
@@ -1476,8 +1478,8 @@ def _detect_dispatch_events(
                 or [(f"boards.{slug}.events.value.total", env_value.get("total"))],
                 reason=(
                     f"{len(recent)} reclaimed/stale events in the last "
-                    f"{RECLAIM_STORM_WINDOW_S}s (threshold {storm_limit})"
-                    if len(recent) >= storm_limit
+                    f"{RECLAIM_STORM_WINDOW_S}s (threshold: more than {storm_limit})"
+                    if len(recent) > storm_limit
                     else ""
                 ),
                 now=now,

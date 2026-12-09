@@ -1397,8 +1397,21 @@ def events(*kinds: str, base: int | None = None) -> list[dict[str, Any]]:
     ]
 
 
-def test_m2m3_reclaim_storm_fires_at_threshold() -> None:
+def test_m2m3_reclaim_storm_ok_at_exact_threshold() -> None:
+    # DESIGN §5.7 fires on *more than* 5/10min: exactly 5 is still ok.
     rows = events(*["reclaimed"] * 5)
+    found = detect_n3(
+        node="n1",
+        boards={"b1": board([], events=rows)},
+        dispatch_guard=dispatch([]),
+        thresholds=TH,
+        now=NOW,
+    )
+    assert by_rule(found, "reclaim_storm")[0].state == "ok"
+
+
+def test_m2m3_reclaim_storm_fires_above_threshold() -> None:
+    rows = events(*["reclaimed"] * 6)
     found = detect_n3(
         node="n1",
         boards={"b1": board([], events=rows)},
@@ -1408,7 +1421,8 @@ def test_m2m3_reclaim_storm_fires_at_threshold() -> None:
     )
     storm = by_rule(found, "reclaim_storm")[0]
     assert storm.state == "firing"
-    assert "threshold 5" in storm.reason
+    assert "6 reclaimed/stale events" in storm.reason
+    assert "more than 5" in storm.reason
 
 
 def test_m2m3_reclaim_storm_ignores_events_outside_window() -> None:
