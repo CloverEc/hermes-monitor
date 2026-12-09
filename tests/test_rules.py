@@ -1315,6 +1315,34 @@ def test_m2m5_loop_stalled_honours_three_loop_ticks() -> None:
     assert by_rule(relaxed, "loop_stalled")[0].state == "firing"
 
 
+def test_m2d02_loop_stalled_fires_at_exactly_three_ticks() -> None:
+    """§5.4 says "≥ 3 ticks without progress", so the boundary itself fires (m2d-02).
+
+    A strict ``>`` mutant passes the 601/599 pair above and only dies on the exact
+    boundary, which is what this test pins in both directions.
+    """
+
+    def judge(age: int, *, ticker: int = 200) -> Finding:
+        found = detect_n2(
+            node="n1",
+            goals=goals([]),
+            loops=loops([loop(next_due_age_s=age)]),
+            cron=cron([]),
+            thresholds=replace(TH, loop_ticker_s=ticker),
+            now=NOW,
+        )
+        return by_rule(found, "loop_stalled")[0]
+
+    at_boundary = judge(600)
+    assert at_boundary.state == "firing", "overdue == 3 x ticker must fire"
+    assert ">= 3 x loop_ticker_s" in at_boundary.reason
+    assert judge(599).state == "ok", "one second under the boundary must not fire"
+
+    # same discriminator at a different tick length, so the constant is derived
+    assert judge(90, ticker=30).state == "firing"
+    assert judge(89, ticker=30).state == "ok"
+
+
 # --- M2-M2: cron verdicts (DESIGN §5.5 [RV-M2]) ---
 
 

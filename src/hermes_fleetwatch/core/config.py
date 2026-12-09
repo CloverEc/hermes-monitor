@@ -104,8 +104,8 @@ class ThresholdsCfg:
     claim_stale_s: int = 14_400
     #: DESIGN §5.4: active goal/loop with no turn for longer than this is stalled.
     goal_stall_s: int = 900
-    #: DESIGN §5.4/§6.4: loop ticker bound. A `/loop` more than three ticks overdue is
-    #: stalled ([RV-M2 M2-M5] wired; was an unconsumed key).
+    #: DESIGN §5.4/§6.4: loop ticker bound. A `/loop` at least three ticks overdue is
+    #: stalled ([RV-M2 M2-M5] wired; was an unconsumed key). m2d-02: boundary is >=.
     loop_ticker_s: int = 200
     #: DESIGN §5.5/§6.4: cron ticker heartbeat silence bound (`ticker_silent`).
     cron_heartbeat_s: int = 200

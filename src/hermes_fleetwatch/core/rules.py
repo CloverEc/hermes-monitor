@@ -745,10 +745,10 @@ def detect_n2(
             if not isinstance(age, int):
                 state = "insufficient_evidence"
                 reason = "next_due_at missing: overdue cannot be judged"
-            elif age > 3 * thresholds.loop_ticker_s:
+            elif age >= 3 * thresholds.loop_ticker_s:
                 state, reason = (
                     "firing",
-                    "loop is more than three ticker periods overdue (3 x loop_ticker_s)",
+                    "loop is at least three ticker periods overdue (>= 3 x loop_ticker_s)",
                 )
             else:
                 state, reason = "ok", ""
