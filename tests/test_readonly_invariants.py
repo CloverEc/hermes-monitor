@@ -81,10 +81,10 @@ WRITE_MODE_CHARS = set("wax+")
 WRITE_OPEN_FLAGS = {"O_WRONLY", "O_RDWR", "O_CREAT", "O_TRUNC", "O_APPEND"}
 
 
-def _modules() -> list[tuple[str, ast.Module]]:
+def _modules(root: Path = SRC) -> list[tuple[str, ast.Module]]:
     out: list[tuple[str, ast.Module]] = []
-    for path in sorted(SRC.rglob("*.py")):
-        rel = path.relative_to(SRC).as_posix()
+    for path in sorted(root.rglob("*.py")):
+        rel = path.relative_to(root).as_posix()
         out.append((rel, ast.parse(path.read_text(encoding="utf-8"), filename=rel)))
     return out
 
@@ -173,36 +173,249 @@ def test_no_writes_outside_main() -> None:
     assert not offenders, f"write outside allowlist: {offenders}"
 
 
-def _const_mode(node: ast.Call, index: int) -> str | None:
+#: Names whose value the guard cannot see become this placeholder inside renders.
+_PLACEHOLDER = "\x00"
+
+
+def _render(node: ast.expr | None, env: dict[str, str | None]) -> str:
+    """Render a string-valued expression to text, ``\x00`` for unknown pieces.
+
+    Best-effort, one level deep: string constants, names bound in scope, ``+``
+    concatenation, and f-strings whose parts are themselves renderable. An unbound
+    ``FormattedValue`` renders as the placeholder, so ``f"file:{db}?mode=rw"`` still
+    exposes the literal ``mode=rw`` suffix the guard cares about.
+    """
+
+    if node is None:
+        return _PLACEHOLDER
+    if isinstance(node, ast.Constant):
+        return node.value if isinstance(node.value, str) else _PLACEHOLDER
+    if isinstance(node, ast.Name):
+        value = env.get(node.id)
+        return _PLACEHOLDER if value is None else value
+    if isinstance(node, ast.JoinedStr):
+        out: list[str] = []
+        for part in node.values:
+            if isinstance(part, ast.Constant):
+                out.append(str(part.value))
+            elif isinstance(part, ast.FormattedValue):
+                out.append(_render(part.value, env))
+            else:  # pragma: no cover - defensive
+                out.append(_PLACEHOLDER)
+        return "".join(out)
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        return _render(node.left, env) + _render(node.right, env)
+    return _PLACEHOLDER
+
+
+def _poisoned_names(stmt: ast.stmt) -> set[str]:
+    """Names assigned anywhere inside a compound statement: value now unknowable."""
+    names: set[str] = set()
+    for inner in ast.walk(stmt):
+        if isinstance(inner, ast.Assign):
+            names.update(t.id for t in inner.targets if isinstance(t, ast.Name))
+        elif isinstance(inner, ast.AnnAssign) and isinstance(inner.target, ast.Name):
+            names.add(inner.target.id)
+    return names
+
+
+def _scope_env(stmts: list[ast.stmt]) -> dict[str, str | None]:
+    """Constant-propagate ``NAME = <renderable string>`` through one statement list.
+
+    Statements run top to bottom, so the last assignment wins. A compound block
+    (``if``/``try``/``with``/``for``) may or may not run, so names it assigns are
+    poisoned to ``None`` (unknown) for the rest of the scope.
+
+    Deliberate limits (m2d-05, best-effort): intra-scope only — no inter-procedural
+    flow, no mutable containers or attributes, no loop fixpoint, nothing through
+    ``.format``/``%``/``"".join``. Anything unproven renders as unknown rather than
+    guessing, so the guard can only miss, never slander.
+    """
+
+    env: dict[str, str | None] = {}
+    for stmt in stmts:
+        if isinstance(stmt, ast.Assign):
+            rendered = _render(stmt.value, env)
+            for target in stmt.targets:
+                if isinstance(target, ast.Name):
+                    env[target.id] = None if _PLACEHOLDER in rendered else rendered
+        elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+            rendered = _render(stmt.value, env) if stmt.value is not None else _PLACEHOLDER
+            env[stmt.target.id] = None if _PLACEHOLDER in rendered else rendered
+        elif not isinstance(stmt, ast.Expr):
+            for name in _poisoned_names(stmt):
+                env[name] = None
+    return env
+
+
+def _call_envs(tree: ast.Module) -> dict[int, dict[str, str | None]]:
+    """Map ``id(call)`` to the constants visible at that call site.
+
+    Module constants are visible inside functions; a function's own assignments
+    shadow them; nested functions inherit their parent's then shadow again. One pass
+    over the tree, so the sweep stays cheap on the whole package.
+    """
+
+    module_env = _scope_env(tree.body)
+    envs: dict[int, dict[str, str | None]] = {}
+
+    def walk(node: ast.AST, env: dict[str, str | None]) -> None:
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, ast.FunctionDef | ast.AsyncFunctionDef):
+                inner = dict(env)
+                inner.update(_scope_env(child.body))
+                walk(child, inner)
+            else:
+                if isinstance(child, ast.Call):
+                    envs[id(child)] = env
+                walk(child, env)
+
+    walk(tree, module_env)
+    return envs
+
+
+def _mode_arg(node: ast.Call, index: int) -> ast.expr | None:
     mode: ast.expr | None = node.args[index] if len(node.args) > index else None
     for keyword in node.keywords:
         if keyword.arg == "mode":
             mode = keyword.value
-    if isinstance(mode, ast.Constant) and isinstance(mode.value, str):
-        return mode.value
-    return None
+    return mode
 
 
-def test_no_open_for_writing_outside_main() -> None:
-    """Builtin ``open`` and ``Path.open`` must not request a write mode outside __main__."""
+def _scan_write_opens(root: Path) -> list[str]:
+    """Offenders for builtin ``open`` / ``Path.open`` requesting a write mode."""
     offenders: list[str] = []
-    for rel, tree in _modules():
+    for rel, tree in _modules(root):
         if rel in WRITE_ALLOWLIST:
             continue
+        envs = _call_envs(tree)
         for node in ast.walk(tree):
             if not isinstance(node, ast.Call):
                 continue
             name = _call_name(node) or ""
-            mode: str | None = None
             if name == "open":
-                mode = _const_mode(node, 1)
+                mode_node = _mode_arg(node, 1)
             elif name.endswith(".open"):
-                mode = _const_mode(node, 0)
+                mode_node = _mode_arg(node, 0)
             else:
                 continue
-            if mode and WRITE_MODE_CHARS & set(mode):
-                offenders.append(f"{rel}:{node.lineno} {name}(mode={mode!r})")
+            rendered = _render(mode_node, envs.get(id(node), {}))
+            # Placeholder is not a mode character, so unknown modes cannot accuse.
+            if WRITE_MODE_CHARS & set(rendered.replace(_PLACEHOLDER, "")):
+                offenders.append(f"{rel}:{node.lineno} {name}(mode={rendered!r})")
+    return offenders
+
+
+def _scan_sqlite_modes(root: Path) -> list[str]:
+    """Offenders for sqlite connections whose URI does not pin ``mode=ro``.
+
+    ``core/sqlite_ro.py`` is the one module allowed read-write handles: it makes
+    disposable scratch copies and opens those. Every other module must go through it
+    (or pin ``mode=ro`` explicitly). ``:memory:`` is exempt.
+
+    Fails closed: an argument the guard cannot resolve counts as an offender, because
+    the sqlite3 default is a read-write open. A false positive is a one-line
+    allowlist entry; a false negative is a silent write handle.
+    """
+    offenders: list[str] = []
+    for rel, tree in _modules(root):
+        if rel == "core/sqlite_ro.py":
+            continue
+        envs = _call_envs(tree)
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            if (_call_name(node) or "") not in {"sqlite3.connect", "connect"}:
+                continue
+            uri_node = node.args[0] if node.args else None
+            rendered = _render(uri_node, envs.get(id(node), {}))
+            if rendered.startswith(":memory:"):
+                continue
+            match = re.search(r"[?&]mode=([A-Za-z]+)", rendered)
+            if match is None or match.group(1) != "ro":
+                offenders.append(f"{rel}:{node.lineno} connect(uri={rendered!r})")
+    return offenders
+
+
+def test_no_open_for_writing_outside_main() -> None:
+    """``open``/``Path.open`` must not request a write mode outside the allowlist.
+
+    The mode argument is resolved through module- and function-scope constants, ``+``
+    and one-level f-strings (m2d-05), so ``MODE = "w"; open(p, MODE)`` is caught just
+    like the literal. See ``_scope_env`` for the deliberate limits.
+    """
+    offenders = _scan_write_opens(SRC)
     assert not offenders, f"write-mode open outside allowlist: {offenders}"
+
+
+def test_sqlite_connections_pin_read_only_mode() -> None:
+    """Every sqlite handle outside the scratch-copy seam must be ``mode=ro`` (m2d-05)."""
+    offenders = _scan_sqlite_modes(SRC)
+    assert not offenders, f"sqlite connection without mode=ro: {offenders}"
+
+
+def test_value_flow_guard_catches_planted_constant_and_fstring_modes(tmp_path: Path) -> None:
+    """The guard must die on the shapes a literal-only scan cannot see (m2d-05).
+
+    Reviewer case: ``MODE = "mode=rw"`` at module scope, then a call that assembles
+    the URI with an f-string. Neither token appears as a literal argument.
+    """
+    pkg = tmp_path / "planted"
+    pkg.mkdir()
+    (pkg / "bad.py").write_text(
+        'MODE = "w"\n'
+        'FLAGS = "a"\n'
+        'URI_SUFFIX = "mode=rw"\n'
+        "def sink(path, db):\n"
+        "    handle = open(path, MODE)\n"
+        "    return open(f'{path}.log', FLAGS + MODE), handle\n"
+        "def conn(db):\n"
+        "    return sqlite3.connect(f'file:{db}?{URI_SUFFIX}', uri=True)\n",
+        encoding="utf-8",
+    )
+    offenders = _scan_write_opens(pkg)
+    assert len(offenders) == 2, offenders
+    assert all("open(mode=" in item for item in offenders), offenders
+    sqlite_offenders = _scan_sqlite_modes(pkg)
+    assert len(sqlite_offenders) == 1, sqlite_offenders
+    assert "mode=rw" in sqlite_offenders[0]
+
+
+def test_value_flow_guard_accepts_read_only_shapes(tmp_path: Path) -> None:
+    pkg = tmp_path / "clean"
+    pkg.mkdir()
+    (pkg / "good.py").write_text(
+        'MODE = "r"\n'
+        "def sink(path, db):\n"
+        "    open(path, MODE)\n"
+        "    return sqlite3.connect(f'file:{db}?mode=ro', uri=True)\n",
+        encoding="utf-8",
+    )
+    assert _scan_write_opens(pkg) == []
+    assert _scan_sqlite_modes(pkg) == []
+
+
+def test_value_flow_guard_stops_at_unknowns(tmp_path: Path) -> None:
+    """An unknown file mode is not guessed; an unknown sqlite URI fails closed.
+
+    ``open`` defaults to read, so an unresolvable mode is not evidence of a write.
+    ``sqlite3.connect`` defaults to read-write, so an unresolvable URI IS reported —
+    the guard may be annoying, never permissive.
+    """
+    pkg = tmp_path / "unknown"
+    pkg.mkdir()
+    (pkg / "fuzzy.py").write_text(
+        "import os\n"
+        "def sink(path, mode, flag):\n"
+        "    if flag:\n"
+        "        mode = 'w'\n"
+        "    open(path, mode)\n"
+        "    return sqlite3.connect(os.environ['DB_URI'], uri=True)\n",
+        encoding="utf-8",
+    )
+    assert _scan_write_opens(pkg) == []
+    offenders = _scan_sqlite_modes(pkg)
+    assert len(offenders) == 1 and "fuzzy.py:6" in offenders[0], offenders
 
 
 def test_no_os_open_write_flags_outside_main() -> None:
