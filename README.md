@@ -198,7 +198,10 @@ Transcript text is untrusted data: it is quoted, never interpreted as instructio
 
 `hermes-fleetwatch-mcp` serves the same read-only core to any MCP client (Claude Desktop,
 ChatGPT connectors, your own agent) over stdio or StreamableHTTP. It is an **optional
-extra** — the base install stays stdlib-only:
+extra** — the base install stays stdlib-only. The commands below run **from the checkout
+root** (`uv sync` needs the project); a client that launches the server from its own working
+directory needs `uv run --directory /path/to/repo …`, see
+[docs/chatgpt-connect.md](docs/chatgpt-connect.md):
 
 ```bash
 uv sync --extra mcp                 # or: pip install 'hermes-fleetwatch[mcp]'

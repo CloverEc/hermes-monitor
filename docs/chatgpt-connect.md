@@ -9,6 +9,20 @@ on 2026-12-09. Anything marked **UNVERIFIED** has not been run against a live Ch
 workspace by the author of this repo — the owner will, and should fix the note if reality
 differs.
 
+**Every command below works from any directory.** They tell `uv` where the project is with
+`--directory`, so a terminal in `$HOME`, a tunnel client's working directory, and a desktop
+MCP client that spawns the process from `/` all behave the same. Set the checkout path once,
+in the shell or in the client's environment:
+
+```bash
+export FLEETWATCH_REPO=/absolute/path/to/hermes-monitor/repo   # the git checkout
+```
+
+`--directory` is a global `uv` flag (uv 0.4+; `uv run --help | grep -- --directory` confirms
+your build has it). Without it, `uv run --extra mcp hermes-fleetwatch-mcp …` only resolves inside
+the checkout and fails with `error: Failed to spawn: hermes-fleetwatch-mcp` anywhere else — the
+mistake this guide used to make.
+
 ## 1. What the connector gets
 
 Seven read-only tools, each answering with one DESIGN §3.2 envelope:
@@ -24,10 +38,12 @@ Seven read-only tools, each answering with one DESIGN §3.2 envelope:
 | `fleet_session_relations` | parent/child and delegation edges the database actually records |
 
 There is no write path, no shell, no process control, and no file access. Every tool also
-declares the MCP `readOnlyHint` annotation, which matters on ChatGPT: **VERIFIED** — OpenAI
-only treats a tool as read-only when the server sets `readOnlyHint`, and prompts for
-confirmation on every call otherwise
+declares the MCP `readOnlyHint` annotation, which matters on ChatGPT: **VERIFIED** — "Read-only
+detection: We respect the `readOnlyHint` tool annotation… Tools without this hint are treated as
+write actions", and write actions require confirmation (the approval can be remembered for a
+conversation)
 ([custom MCP server docs](https://developers.openai.com/api/docs/guides/custom-mcp-server.md)).
+So the seven tools are not treated as writes at all; a tool that lacked the hint would be.
 
 ## 2. The authentication reality check (read this before anything else)
 
@@ -82,7 +98,7 @@ send. Start the tunnel-bound listener from a shell where the variable is not set
 
 ```bash
 unset HERMES_FLEETWATCH_TOKEN   # a token present in the environment is enforced regardless
-uv run --extra mcp hermes-fleetwatch-mcp \
+uv run --directory "$FLEETWATCH_REPO" --extra mcp hermes-fleetwatch-mcp \
   --transport http --host 127.0.0.1 --port 8765 --insecure \
   --homes "$HOME/.hermes"
 # stderr: hermes-fleetwatch-mcp: listening on http://127.0.0.1:8765/mcp (no auth, loopback only)
@@ -91,7 +107,7 @@ uv run --extra mcp hermes-fleetwatch-mcp \
 `--check` prints the resolved plan and exits; use it first if anything looks wrong:
 
 ```bash
-uv run --extra mcp hermes-fleetwatch-mcp --transport http --host 127.0.0.1 --port 8765 \
+uv run --directory "$FLEETWATCH_REPO" --extra mcp hermes-fleetwatch-mcp --transport http --host 127.0.0.1 --port 8765 \
   --insecure --homes "$HOME/.hermes" --check
 ```
 
@@ -106,7 +122,7 @@ Install `tunnel-client` from Platform tunnel settings or the latest release of
 (**VERIFIED** commands, with this server substituted):
 
 ```bash
-export CONTROL_PLANE_API_KEY="sk-..."   # tunnel-client's runtime key, not fleetwatch's
+export CONTROL_PLANE_API_KEY="sk-..."   # tunnel-client's key; fleetwatch never reads it
 
 # variant A — talk to the HTTP listener from §3.1
 tunnel-client init \
@@ -124,7 +140,8 @@ tunnel-client init \
   --sample sample_mcp_stdio_local \
   --profile fleetwatch \
   --tunnel-id tunnel_0123456789abcdef0123456789abcdef \
-  --mcp-command "uv run --extra mcp hermes-fleetwatch-mcp --stdio --homes $HOME/.hermes"
+  --mcp-command "uv run --directory /absolute/path/to/hermes-monitor/repo --extra mcp \
+    hermes-fleetwatch-mcp --stdio --homes $HOME/.hermes"
 tunnel-client doctor --profile fleetwatch --explain
 tunnel-client run --profile fleetwatch
 ```
@@ -147,13 +164,17 @@ build ships.
 3. Enter a name (`fleetwatch`) and a description.
 4. Under **Connection**, select **Tunnel**, then the tunnel you associated with this workspace
    (or paste its `tunnel_id`).
-5. **Authentication: No authentication** — truthful here, because the tunnel is the whole
-   transport and the listener is loopback-only (§2).
-6. Tick **I understand and want to continue**, then **Create as a plugin**.
-7. Review the discovered tools (all seven, each flagged read-only), then install the plugin.
+5. **Configure authentication** → **No authentication** — truthful here, because the tunnel is
+   the whole transport and the listener is loopback-only (§2).
+6. Review the risk warning, tick **I understand and want to continue**, then select
+   **Create as a plugin**.
+7. Review the discovered tools and metadata (all seven, each flagged read-only). Only
+   admins/owners can **Publish** the plugin for the workspace — Admin Console → **Plugins** →
+   **Drafts** → **Publish**; Enterprise/Edu testers can use it before it is published.
 
-Older workspaces may still show the legacy flow (**Workspace settings → Apps → Create**, then
-**Scan Tools**); it ends in the same place.
+Older workspaces may still show the legacy flow (Admin Console → **Plugins** → **Manage Legacy
+Apps** → **Drafts** → **Publish**, with **Configure tools** / **Refresh** for the tool list); it
+ends in the same place.
 
 The ChatGPT UI described in the M3c brief — "Settings → Connectors, developer mode" — is the
 older path; **VERIFIED** current documentation routes through **Plugins**
@@ -164,14 +185,15 @@ Where a workspace still exposes developer mode, the connector list is the equiva
 
 ```bash
 # 1. the server agrees with itself: transport, tools, exit 0
-uv run --extra mcp hermes-fleetwatch-mcp --transport http --port 8765 --insecure \
+uv run --directory "$FLEETWATCH_REPO" --extra mcp hermes-fleetwatch-mcp --transport http --port 8765 --insecure \
   --homes "$HOME/.hermes" --check
 
 # 2. the same over stdio; --check proves the transport and the tool list without a client
-uv run --extra mcp hermes-fleetwatch-mcp --stdio --homes "$HOME/.hermes" --check
+uv run --directory "$FLEETWATCH_REPO" --extra mcp hermes-fleetwatch-mcp --stdio --homes "$HOME/.hermes" --check
 ```
 
-In ChatGPT, after installing the plugin:
+In ChatGPT, once the plugin exists — and, if you are not an admin/owner, once it has been
+published — start a conversation and:
 
 1. Type `@` in the prompt box, pick **fleetwatch**, and ask *"Call fleet_status and summarise
    which nodes are unhealthy."*
@@ -207,16 +229,26 @@ listener and no token are needed — the client owns the process:
   "mcpServers": {
     "fleetwatch": {
       "command": "uv",
-      "args": ["run", "--extra", "mcp", "hermes-fleetwatch-mcp",
-               "--stdio", "--homes", "/Users/you/.hermes"],
-      "env": {"HERMES_FLEETWATCH_CONFIG": "/Users/you/.hermes/fleetwatch.json"}
+      "args": ["run", "--directory", "/absolute/path/to/hermes-monitor/repo",
+               "--extra", "mcp", "hermes-fleetwatch-mcp",
+               "--stdio", "--homes", "/Users/you/.hermes"]
     }
   }
 }
 ```
 
-`--homes` accepts several paths; the `env` entry is optional and only needed if your config is
-not `~/.hermes/fleetwatch.json`.
+`--directory` is not optional here: the client launches the process with **its own** working
+directory, which is rarely the checkout, and without the flag `uv` cannot see the project's
+virtualenv (`error: Failed to spawn: hermes-fleetwatch-mcp`). The path must be absolute — a
+client does not inherit your shell's `FLEETWATCH_REPO`.
+
+**Configuration precedence (this is the whole rule):** the server never guesses a config path.
+It reads, in order, `--config PATH`, then `HERMES_FLEETWATCH_CONFIG`, then `--homes`; with none
+of those it refuses with `rc 5` (`refusing to guess a HERMES_HOME`). `--config` and `--homes`
+together are an error. A config file named by the environment wins over `--homes` silently, so
+put the source of truth in one place: either pass `--homes`, or put
+`"env": {"HERMES_FLEETWATCH_CONFIG": "/absolute/path/to/fleetwatch.json"}` in the client block
+and drop `--homes` from `args`.
 
 ## 5. Troubleshooting
 
@@ -237,11 +269,17 @@ not `~/.hermes/fleetwatch.json`.
   the database is opened: an unlisted profile gets `E_FORBIDDEN`, identical in shape to an
   unknown one, so the connector cannot even probe which profiles exist.
 - **Redaction at the boundary.** Every emitted string passes the redaction rules
-  (`core/redact.py`) — API keys, bearer tokens, `password=`-style assignments. Tool-result
-  bodies are omitted unless `include_tool_results` is set, and tool calls are summarised.
-- **No secrets on disk are read.** The server never opens `auth.json`, `.env`, or the agent's
-  model configuration; the AST guard in `tests/test_readonly_invariants.py` and the `-wal`/`-shm`
-  mtime check in `scripts/wal-control.py` prove there is no write path at all.
+  (`src/hermes_fleetwatch/core/redact.py`) — API keys, bearer tokens, `password=`-style
+  assignments. Tool-result bodies are withheld by default: a `tool` row is summarised as the
+  tool name, its call id and its arguments up to the character cap. Include the bodies
+  explicitly with the `tools` selector — `tools: ["results"]` on `fleet_session_messages` or
+  `fleet_session_search`, `--tools results` on the CLI — knowing they are the leakiest text in
+  the database.
+- **No secrets on disk are read.** The server never opens the agent's `auth.json` or `.env`, nor
+  its model configuration. The static AST guard in `tests/test_readonly_invariants.py` (no
+  write-mode `open`, every sqlite handle `mode=ro`, no process spawning) and
+  `tests/test_sqlite_ro.py` (a read-only sweep leaves no `-wal`/`-shm` behind) are the proof;
+  `tests/test_sessions.py` runs the same sweep over a synthetic database.
 - **Untrusted text stays data.** Transcript content is returned as data; nothing in this server
   interprets a message as an instruction, and the server's MCP `instructions` say exactly that
   to the model.

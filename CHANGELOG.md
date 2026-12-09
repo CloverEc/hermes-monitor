@@ -219,6 +219,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     and `board`/`limit` on `fleet_status` (both echoed in `value.filters`). `fleet_status`
     declares no `since`: it reads the present, so a window would be a lie, and DESIGN §3.2 has
     no code for "your snapshot is too old".
+  - **The guide's commands run from any directory.** Every documented invocation now says
+    `uv run --directory "$FLEETWATCH_REPO" --extra mcp …`, with `FLEETWATCH_REPO` exported once,
+    so a terminal in `$HOME`, a tunnel client and a desktop MCP client that spawns servers from
+    its own cwd all work; the parser test runs each documented command from two foreign working
+    directories through `bash`, and a path test fails on any `src/`/`tests/`/`docs/`/`schema/`/
+    `scripts/` citation that does not exist.
+  - **The AST guard follows local copies of a constant.** `MODE = "w"; m = MODE; open(p, m)`
+    used to render as unknown — `_scope_env` started from an empty scope — and the guard went
+    quiet on a real write. Enclosing constants now seed rendering (and function parameters
+    shadow them), pinned by `test_value_flow_guard_follows_local_copies`.
+  - **`readOnlyHint` is asserted, not assumed.** An in-memory `tools/list` test checks all
+    seven tools advertise `readOnlyHint: true` / `openWorldHint: false` — the annotation ChatGPT
+    relies on to treat them as reads.
   - **`--check` reports a refused listener instead of failing on it.** The dry run validates
     configuration and the tool inventory and binds nothing, so a missing bearer token or an
     unacknowledged public bind is printed as `"would_start": false` with the refusal text and
