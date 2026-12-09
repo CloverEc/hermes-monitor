@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
 import sqlite3
 from pathlib import Path
 from typing import Any
@@ -32,6 +33,7 @@ from hermes_fleetwatch.core.rules import (
     observed_window,
 )
 from hermes_fleetwatch.core.snapshot import NodeSnapshot, collect_local
+from hermes_fleetwatch.core.state import collect_cron
 from hermes_fleetwatch.mcp_server import tools as tools_module
 from hermes_fleetwatch.mcp_server.tools import findings_document
 from tests.fixtures import build_hermes_home
@@ -469,3 +471,86 @@ def test_limit_cap_bounds_the_response_payload(lifecycle_doc: Config) -> None:
     # The budget knob trims the payload without inventing or reordering rows.
     assert capped["value"]["findings"] == full["value"]["findings"][:2]
     assert len(json.dumps(capped)) < len(json.dumps(full))
+
+
+# --- partial coverage must not report resolved (F4, issue #10) --------------------------
+
+
+def test_unreadable_state_db_turns_resolved_into_indeterminate(tmp_path: Path) -> None:
+    """A goal that cleared is *not* resolved while a state.db went unread.
+
+    The goals envelope stays ``ok`` — root and ``maint`` were read fine — but it carries
+    ``excluded_sources``, so the absence of the stalled goal is unproven for the excluded
+    profile. Reporting ``resolved`` there is the false-resolved leak from issue #10.
+    """
+    now = NOW
+    home = build_hermes_home(tmp_path, now=now)
+    cfg = _cfg(home)
+    tmp_root = tmp_path / "tmp"
+
+    # Full coverage: the goal advanced, so the stalled-condition finding resolves.
+    _set_goal_last_turn(home, now - 10)
+    node = _single_node(collect_local(cfg, home=home, now=now, tmp_root=tmp_root))
+    assert node.goals["state"] == "ok"
+    assert "excluded_sources" not in node.goals
+    [cleared] = _goal_findings(node.findings, "ok")
+    assert cleared["status"] == "resolved"
+
+    # One more profile state.db appears and cannot be read: still ``ok``, but partial.
+    hidden = home / "profiles" / "zealot"
+    hidden.mkdir(parents=True, exist_ok=True)
+    shutil.copy(home / "state.db", hidden / "state.db")
+    (hidden / "state.db").chmod(0o000)
+    try:
+        later = now + 60
+        node = _single_node(collect_local(cfg, home=home, now=later, tmp_root=tmp_root))
+        document = findings_document(cfg, tmp_root=tmp_root, now=later)
+    finally:
+        (hidden / "state.db").chmod(0o644)
+
+    assert node.goals["state"] == "ok", "the vocabulary must not change: rows were still read"
+    assert node.goals["excluded_sources"] == 1
+    assert "unreachable and excluded" in node.goals["reason"]
+    rows = _goal_findings(document["value"]["findings"], "ok")
+    assert rows, "the cleared goal is still reported, just not as resolved"
+    assert all(row["status"] == "indeterminate" for row in rows)
+    assert all(row["first_observed_ts"] is not None for row in rows)
+
+
+def test_full_coverage_still_resolves(tmp_path: Path) -> None:
+    """The guard must not weaken the normal case: a complete read still clears."""
+    home = build_hermes_home(tmp_path, now=NOW)
+    cfg = _cfg(home)
+
+    _set_goal_last_turn(home, NOW - 10)
+    node = _single_node(collect_local(cfg, home=home, now=NOW, tmp_root=tmp_path / "tmp"))
+    goals = node.goals
+    assert goals["state"] == "ok"
+    assert goals.get("excluded_sources", 0) == 0
+    [cleared] = _goal_findings(node.findings, "ok")
+    assert cleared["status"] == "resolved"
+
+
+def test_unreadable_cron_dir_is_an_excluded_source(tmp_path: Path) -> None:
+    """``Path.is_dir`` cannot tell "not installed" from "permission denied" — we can."""
+    home = build_hermes_home(tmp_path, now=NOW)
+    cron_dir = home / "profiles" / "maint" / "cron"
+    assert cron_dir.is_dir()
+    cron_dir.chmod(0o000)
+    try:
+        cron = collect_cron(
+            home,
+            _cfg(home),
+            now=NOW,
+            tmp_root=tmp_path / "tmp",
+            copy_small_max_bytes=1 << 20,
+            pid_alive=lambda _pid: False,
+        )
+    finally:
+        cron_dir.chmod(0o755)
+    row = next(item for item in cron["value"]["cron"] if item["profile"] == "maint")
+    assert row["unreadable"] is True
+    # Unreadable is not absent: "no cron jobs" would be a claim we cannot make.
+    assert "maint" not in cron["value"]["absent"]
+    assert cron["value"]["excluded"] == ["maint"]
+    assert cron["excluded_sources"] == 1

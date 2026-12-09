@@ -211,8 +211,9 @@ def findings_document(
     Every row is returned, ordered ``ongoing`` → ``indeterminate`` → ``resolved``. The three
     statuses are three different reasons to look: ``ongoing`` is a live problem,
     ``indeterminate`` is a blind spot (the rule evaluated ``ok``, or errored, while at least
-    one feeding signal was unreadable — e.g. ``worker_stalled`` with ``boards.tasks``
-    unreachable — so "nothing visible" is not "nothing wrong"), and ``resolved`` is evidence
+    one feeding signal was unreadable or had to exclude a source — e.g. ``worker_stalled``
+    with ``boards.tasks`` unreachable, or a ``state.db`` excluded from an otherwise ``ok``
+    goals read — so "nothing visible" is not "nothing wrong"), and ``resolved`` is evidence
     that the anomaly happened and has since been cleared. Dropping any of them would hide
     either a problem or the evidence it existed, so the default view is the full view and
     ``all_findings`` is kept for wire compatibility without changing the row set.

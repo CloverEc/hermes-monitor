@@ -440,12 +440,20 @@ def _coverage_envelopes(
 
 
 def _coverage_ok(finding: Finding, sections: Mapping[str, Any]) -> bool:
-    """True when every feeding signal reports ``ok``/``empty`` (absence is trustworthy)."""
+    """True when every feeding signal reports ``ok``/``empty`` *and* read all its sources.
+
+    ``excluded_sources > 0`` means the collector returned a value over a subset of its
+    inputs (an unreadable ``state.db``, an unlistable cron dir). The state vocabulary is
+    unchanged — the envelope is still ``ok`` — but absence proved on a subset is not
+    absence, so the lifecycle gate treats that envelope as untrusted (F4, issue #10).
+    """
     envelopes = _coverage_envelopes(finding.rule, finding.board, sections)
     if not envelopes:
         return False
     return all(
-        isinstance(envelope, dict) and envelope.get("state") in _TRUSTED_COVERAGE
+        isinstance(envelope, dict)
+        and envelope.get("state") in _TRUSTED_COVERAGE
+        and not envelope.get("excluded_sources")
         for envelope in envelopes
     )
 
@@ -466,10 +474,12 @@ def annotate_lifecycle(
 
     ``ongoing``      the rule's condition evaluates true now (a ``firing`` verdict).
     ``resolved``     condition false now (``ok``) **and** every feeding signal reports
-                     ``ok``/``empty`` coverage, so the absence is trustworthy.
+                     ``ok``/``empty`` coverage without excluding any of its sources, so the
+                     absence is trustworthy.
     ``indeterminate`` anything else: a feeding signal is ``unreachable``/``unknown``/stale or
-                     missing, the verdict itself is ``insufficient_evidence``, or the rule has
-                     no declared coverage contract (``RULE_COVERAGE``).
+                     missing, it excluded an unreadable source (``excluded_sources``), the
+                     verdict itself is ``insufficient_evidence``, or the rule has no declared
+                     coverage contract (``RULE_COVERAGE``).
 
     An ``ok`` verdict is therefore never upgraded to ``resolved`` on partial coverage, and
     no verdict is ever dropped: resolved rows stay in the list.

@@ -102,6 +102,7 @@ def envelope(
     schema_version: int = SCHEMA_VERSION,
     read_at: int | None = None,
     staleness_s: int = 0,
+    excluded_sources: int = 0,
 ) -> dict[str, Any]:
     """Build a DESIGN §3.2 envelope.
 
@@ -115,6 +116,12 @@ def envelope(
         schema_version: Envelope schema version.
         read_at: Epoch seconds of the read; defaults to now (injectable for tests).
         staleness_s: Age of the underlying data in seconds.
+        excluded_sources: How many inputs the collector had to skip while still returning
+            a partial value (M3.1c F4). ``0`` omits the key entirely. This is *not* a
+            state: the envelope vocabulary stays ``ok``/``empty``/``stale``/
+            ``unreachable``/``unknown``. It exists so a consumer can tell a
+            complete ``ok`` read from an ``ok`` read over a subset — absence proved on a
+            subset does not prove absence overall (issue #10).
 
     Raises:
         ValueError: If ``state`` is unknown, ``code`` is not part of the published
@@ -140,7 +147,7 @@ def envelope(
             f"state 'empty' must carry code None (successful zero-row read); got {code!r}"
         )
 
-    return {
+    built: dict[str, Any] = {
         "signal": signal,
         "value": value,
         "source": source,
@@ -151,3 +158,8 @@ def envelope(
         "reason": reason,
         "code": code,
     }
+    if excluded_sources:
+        # Additive, omission-default: an envelope that skipped inputs says so, and one that
+        # read everything keeps the shape it always had.
+        built["excluded_sources"] = int(excluded_sources)
+    return built

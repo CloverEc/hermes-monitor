@@ -22,14 +22,24 @@ estimated, smoothed, or extrapolated.
 | `status` | when | meaning for a consumer |
 | --- | --- | --- |
 | `ongoing` | the rule's condition evaluates true now (verdict `firing`) | act on it |
-| `resolved` | condition false now (`ok`) **and** every collector signal feeding that rule reports coverage `ok` or `empty` | the anomaly is gone and its absence is trustworthy |
-| `indeterminate` | any feeding signal is `unreachable` / `unknown` / stale or missing, the verdict is `insufficient_evidence`, or the rule has no declared coverage contract | do **not** read this as "clear" |
+| `resolved` | condition false now (`ok`) **and** every collector signal feeding that rule reports coverage `ok` or `empty` **and** read every one of its sources (`excluded_sources` absent or `0`) | the anomaly is gone and its absence is trustworthy |
+| `indeterminate` | any feeding signal is `unreachable` / `unknown` / stale or missing, excluded an unreadable source (`excluded_sources > 0`), the verdict is `insufficient_evidence`, or the rule has no declared coverage contract | do **not** read this as "clear" |
 
 The coverage half of the rule matters: an `ok` verdict is only as trustworthy as the sections
 it was computed from. `claim_expired` reporting `ok` while `boards.main.tasks` is
 `unreachable` means "no expired claim was *visible*", not "there is no expired claim", and it
 is therefore reported as `indeterminate`. The same `ok` verdict with `tasks` in state `ok` or
 `empty` is reported as `resolved`.
+
+Coverage has a second, quieter failure mode: a collector can return `ok` after **skipping**
+an input. `collect_state` reports `ok` when at least one `state.db` was readable, with
+`1 state.db file(s) unreachable and excluded` in its reason; `collect_cron` reports nothing at
+all about a `cron/` directory it could not list, because `Path.is_dir` cannot distinguish
+"not installed" from "permission denied". Absence proved on a subset is not absence, so those
+envelopes now carry `excluded_sources` (an additive envelope field; the state vocabulary is
+unchanged) and the lifecycle gate treats them as untrusted: the verdict stays `ok`, the
+`status` becomes `indeterminate`. This is the lifecycle-side guard for issue #10; making the
+*envelopes themselves* degrade (`stale`/`unreachable` on a partial read) remains open there.
 
 The feeding-signal contract per rule lives in `core.rules.RULE_COVERAGE`, and the shape is
 enforced by `schema/core/finding.schema.json` (`firing` ⇒ `ongoing`, `ok` ⇒ `resolved` or
