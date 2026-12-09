@@ -22,7 +22,9 @@
     "reason"
   ],
   "properties": {
-    "schema_version": {"const": 1},
+    "schema_version": {
+      "const": 1
+    },
     "finding_id": {
       "type": "string",
       "minLength": 16,
@@ -30,40 +32,116 @@
       "pattern": "^[0-9a-f]{16}$",
       "description": "Stable hash of (detector, rule, node, board, profile, subject); identical across polls for the same condition."
     },
-    "detector": {"enum": ["N1", "N2", "N3", "N4"]},
+    "detector": {
+      "enum": [
+        "N1",
+        "N2",
+        "N3",
+        "N4"
+      ]
+    },
     "rule": {
       "type": "string",
       "minLength": 1,
       "maxLength": 64,
       "pattern": "^[a-z][a-z0-9_]*$"
     },
-    "severity": {"enum": ["info", "warning", "error", "critical"]},
-    "state": {"enum": ["firing", "ok", "insufficient_evidence"]},
-    "node": {"type": "string", "minLength": 1},
-    "board": {"type": ["string", "null"]},
-    "profile": {"type": ["string", "null"]},
-    "subject": {"type": "string", "minLength": 1},
+    "severity": {
+      "enum": [
+        "info",
+        "warning",
+        "error",
+        "critical"
+      ]
+    },
+    "state": {
+      "enum": [
+        "firing",
+        "ok",
+        "insufficient_evidence"
+      ]
+    },
+    "node": {
+      "type": "string",
+      "minLength": 1
+    },
+    "board": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "profile": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "subject": {
+      "type": "string",
+      "minLength": 1
+    },
     "evidence": {
       "type": "array",
       "minItems": 1,
       "items": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["path", "value"],
+        "required": [
+          "path",
+          "value"
+        ],
         "properties": {
-          "path": {"type": "string", "minLength": 1},
+          "path": {
+            "type": "string",
+            "minLength": 1
+          },
           "value": {}
         }
       }
     },
-    "first_seen": {"type": "integer", "minimum": 0},
-    "last_seen": {"type": "integer", "minimum": 0},
-    "reason": {"type": "string"}
+    "first_seen": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "last_seen": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "reason": {
+      "type": "string"
+    },
+    "related_finding": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^[0-9a-f]{16}$"
+      },
+      "maxItems": 8,
+      "description": "finding_id references to other verdicts about the same subject that overlap with this one (m2d-03: ticker_silent <-> scheduler_alive for one profile). Rules stay separate because their evidence differs; consumers may collapse the pair with --no-suppressed."
+    }
   },
   "allOf": [
     {
-      "if": {"properties": {"state": {"enum": ["insufficient_evidence"]}}, "required": ["state"]},
-      "then": {"properties": {"reason": {"minLength": 1}}}
+      "if": {
+        "properties": {
+          "state": {
+            "enum": [
+              "insufficient_evidence"
+            ]
+          }
+        },
+        "required": [
+          "state"
+        ]
+      },
+      "then": {
+        "properties": {
+          "reason": {
+            "minLength": 1
+          }
+        }
+      }
     }
   ]
 }

@@ -1,0 +1,68 @@
+{
+ "name": "fleet_sessions",
+ "description": "Read-only session index for one allow-listed profile: newest activity first, stable keyset cursor, bounded page.",
+ "inputSchema": {
+  "type": "object",
+  "properties": {
+   "profile": {
+    "type": "string",
+    "description": "HERMES profile name; must appear in sessions.allow_profiles."
+   },
+   "node": {
+    "type": "string",
+    "description": "Node name from config. Session tools read exactly one HERMES_HOME, so a node that does not name that local home is refused with a coded envelope."
+   },
+   "limit": {
+    "type": "integer",
+    "minimum": 1,
+    "maximum": 100,
+    "description": "Maximum sessions per page (default 30, clamped at 100)."
+   },
+   "cursor": {
+    "type": "string",
+    "description": "Opaque next_cursor from a previous page of the same query."
+   },
+   "order": {
+    "type": "string",
+    "enum": [
+     "asc",
+     "desc"
+    ],
+    "description": "Activity order; default desc."
+   },
+   "since": {
+    "type": "string",
+    "description": "ISO-8601 timestamp or duration (e.g. 24h); activity window start."
+   },
+   "until": {
+    "type": "string",
+    "description": "ISO-8601 timestamp or duration; activity window end."
+   },
+   "include_archived": {
+    "type": "boolean",
+    "description": "Include archived sessions (default false)."
+   }
+  },
+  "required": [
+   "profile"
+  ],
+  "additionalProperties": false
+ },
+ "outputSchema": {
+  "$ref": "core/envelope.schema.json"
+ },
+ "x-payload-keys": [
+  "node",
+  "profile",
+  "limit",
+  "limit_requested",
+  "order",
+  "revision",
+  "filters",
+  "count",
+  "has_more",
+  "truncated",
+  "next_cursor",
+  "sessions"
+ ]
+}

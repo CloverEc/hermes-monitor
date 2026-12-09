@@ -1,0 +1,35 @@
+{
+  "name": "fleet_snapshot",
+  "description": "Whole-fleet snapshot document (DESIGN \u00a73.2, \u00a76.3) for every configured HERMES_HOME: node identity, boards, gateway, profiles, goals, loops, cron, dispatch guard, worktrees, logs, resources and M2a findings.",
+  "inputSchema": {
+    "type": "object",
+    "properties": {
+      "all_findings": {
+        "type": "boolean",
+        "description": "Include findings whose verdict is ok (default false; they are audit noise in a live document)."
+      },
+      "node": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "description": "Node name from config; omitted means every enabled node."
+      }
+    },
+    "required": [],
+    "additionalProperties": false
+  },
+  "outputSchema": {
+    "$ref": "core/envelope.schema.json"
+  },
+  "x-payload-keys": [
+    "schema_version",
+    "read_at",
+    "homes",
+    "config_echo"
+  ]
+}

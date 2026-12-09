@@ -25,17 +25,19 @@ classifiers = [
   "Topic :: System :: Monitoring",
   "Typing :: Typed",
 ]
-# Runtime core is standard-library only. No third-party runtime dependency is allowed here;
-# the `mcp` SDK (mcp>=1.9.0,<2) is intentionally NOT added until M3, when the MCP server
-# adapter is implemented — adding it earlier would imply a dependency the code does not use.
+# Runtime core is standard-library only — `hermes_fleetwatch.core`, the CLI and the plugin
+# adapter must keep importing nothing outside the stdlib. The `mcp` SDK lives in the optional
+# ``mcp`` extra (DESIGN §6.2, catalog rule 10: mcp>=1.9.0,<2) and is imported only by
+# ``hermes_fleetwatch.mcp_server``.
 dependencies = []
 
 [project.optional-dependencies]
 dev = ["pytest>=8", "mypy>=1.10", "ruff>=0.5"]
+mcp = ["mcp>=1.9.0,<2"]
 
 [project.scripts]
 hermes-fleetwatch = "hermes_fleetwatch.__main__:main"
-hermes-fleetwatch-mcp = "hermes_fleetwatch.mcp_server.cli:main_stub"
+hermes-fleetwatch-mcp = "hermes_fleetwatch.mcp_server:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/hermes_fleetwatch"]

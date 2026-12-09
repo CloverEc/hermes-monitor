@@ -20,7 +20,8 @@ from __future__ import annotations
 
 import hashlib
 import json
-from dataclasses import dataclass
+from collections.abc import Sequence
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Final
 
@@ -36,6 +37,7 @@ __all__ = [
     "detect_n3",
     "detect_n4",
     "evaluate_findings",
+    "suppress_duplicate_liveness",
 ]
 
 FINDING_SCHEMA_VERSION: Final = 1
@@ -69,6 +71,9 @@ class Finding:
     last_seen: int
     reason: str
     finding_id: str = ""
+    #: Other verdicts about the same subject that this one overlaps with, as
+    #: ``finding_id`` references (m2d-03: ``ticker_silent`` <-> ``scheduler_alive``).
+    related_finding: tuple[str, ...] = ()
     schema_version: int = FINDING_SCHEMA_VERSION
 
     def to_dict(self) -> dict[str, Any]:
@@ -87,6 +92,7 @@ class Finding:
             "first_seen": self.first_seen,
             "last_seen": self.last_seen,
             "reason": self.reason,
+            "related_finding": list(self.related_finding),
         }
 
 
@@ -745,10 +751,10 @@ def detect_n2(
             if not isinstance(age, int):
                 state = "insufficient_evidence"
                 reason = "next_due_at missing: overdue cannot be judged"
-            elif age > 3 * thresholds.loop_ticker_s:
+            elif age >= 3 * thresholds.loop_ticker_s:
                 state, reason = (
                     "firing",
-                    "loop is more than three ticker periods overdue (3 x loop_ticker_s)",
+                    "loop is at least three ticker periods overdue (>= 3 x loop_ticker_s)",
                 )
             else:
                 state, reason = "ok", ""
@@ -891,7 +897,9 @@ def detect_n2(
             )
 
     _detect_cron_verdicts(findings, node=node, cron=cron, thresholds=thresholds, now=now)
-    return _dedupe(findings)
+    # m2d-03: link the two liveness verdicts here, at their only producer, so every
+    # consumer (snapshot, findings CLI, MCP) sees the same references.
+    return link_related_findings(_dedupe(findings))
 
 
 def _tw_source_rows(source: Any) -> list[Any]:
@@ -2058,4 +2066,76 @@ def evaluate_findings(
             config_retention_days=_kanban_retention_days(dispatch_guard),
         ),
     ]
-    return [finding.to_dict() for finding in _dedupe(findings)]
+    return [finding.to_dict() for finding in link_related_findings(_dedupe(findings))]
+
+
+# --- cross-rule metadata (m2d-03) ---------------------------------------------------
+
+#: The two per-profile liveness verdicts that overlap on one dead scheduler.
+_LIVENESS_RULES: Final = ("ticker_silent", "scheduler_alive")
+
+
+def link_related_findings(items: list[Finding]) -> list[Finding]:
+    """Point overlapping per-profile liveness verdicts at each other (m2d-03).
+
+    ``ticker_silent`` judges the cron heartbeat age, ``scheduler_alive`` judges the
+    heartbeat writer pid as well as the age. A dead scheduler fails both, which used
+    to look like two independent incidents per profile. Both rules stay — their
+    evidence differs, and one can fire without the other (a stopped writer pid still
+    carries a fresh heartbeat) — but each verdict now names its counterpart in
+    ``related_finding`` so a consumer can collapse or suppress them.
+    """
+    pairs: dict[tuple[str, str | None], dict[str, Finding]] = {}
+    for item in items:
+        if item.rule in _LIVENESS_RULES:
+            pairs.setdefault((item.node, item.profile), {})[item.rule] = item
+
+    linked: dict[str, Finding] = {}
+    for pair in pairs.values():
+        ticker = pair.get("ticker_silent")
+        alive = pair.get("scheduler_alive")
+        if ticker is None or alive is None or ticker.finding_id == alive.finding_id:
+            continue
+        if ticker.state == "ok" and alive.state == "ok":
+            # Both healthy is not an overlap worth flagging; the reference describes a
+            # duplicated *incident*, so it appears only once one side is not ok.
+            continue
+        linked[ticker.finding_id] = replace(ticker, related_finding=(alive.finding_id,))
+        linked[alive.finding_id] = replace(alive, related_finding=(ticker.finding_id,))
+    if not linked:
+        return items
+    return [linked.get(item.finding_id, item) for item in items]
+
+
+def suppress_duplicate_liveness(
+    findings: Sequence[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Split findings into ``(kept, suppressed)`` for ``--no-suppressed`` (m2d-03).
+
+    Only the narrow ``ticker_silent`` firing row is dropped, and only when its
+    ``related_finding`` names a ``scheduler_alive`` row that is itself firing: that
+    verdict already covers the same cron row with strictly more evidence (writer pid
+    plus heartbeat age). Everything else — ok rows, ``insufficient_evidence`` rows,
+    and every other rule — passes through untouched, so the unfiltered behaviour is
+    exactly what the caller handed in.
+
+    Returns the suppressed rows as well, so a renderer can keep the suppression
+    auditable instead of silently shrinking the document.
+    """
+    firing_alive = {
+        str(item.get("finding_id"))
+        for item in findings
+        if item.get("rule") == "scheduler_alive" and item.get("state") == "firing"
+    }
+    kept: list[dict[str, Any]] = []
+    suppressed: list[dict[str, Any]] = []
+    for item in findings:
+        related = item.get("related_finding") or []
+        duplicate = (
+            item.get("rule") == "ticker_silent"
+            and item.get("state") == "firing"
+            and bool(firing_alive)
+            and any(str(ref) in firing_alive for ref in related)
+        )
+        (suppressed if duplicate else kept).append(item)
+    return kept, suppressed

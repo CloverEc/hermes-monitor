@@ -1,0 +1,489 @@
+"""Tool implementations for the hermes-fleetwatch MCP server (DESIGN §6.2/§6.3).
+
+This module is the *whole* behaviour of the MCP surface, expressed as plain functions that
+take a :class:`hermes_fleetwatch.core.config.Config` and return a §3.2 envelope as a dict.
+It imports **nothing outside the standard library and ``hermes_fleetwatch.core``** so the
+tool semantics can be tested without the ``mcp`` extra installed; only
+:mod:`hermes_fleetwatch.mcp_server.server` touches the SDK.
+
+Design notes:
+
+* No subprocesses and no shell. ``fleet_snapshot``/``fleet_findings``/``fleet_status`` call
+  the same core collectors the CLI calls (:func:`core.snapshot.collect_local`,
+  :mod:`core.rules`), and the four session tools call :class:`core.sessions.SessionsApi`.
+  There is exactly one implementation of each read.
+* Everything returned is redacted again at this boundary. The session facade already
+  redacts, but snapshot/findings text (log tails, config echoes, task titles) does not pass
+  through it upstream, so the MCP layer must not be the place where a secret escapes.
+* A coded envelope (``E_FORBIDDEN``, ``insufficient_evidence``, a firing verdict) is a
+  **result**, not a transport failure: it is returned as data with ``isError`` false by
+  the server. Only an unexpected internal exception becomes a protocol-level error.
+"""
+
+from __future__ import annotations
+
+import functools
+import re
+from collections.abc import Callable, Sequence
+from pathlib import Path
+from typing import Any, Final
+
+from hermes_fleetwatch.core import envelope
+from hermes_fleetwatch.core.config import Config
+from hermes_fleetwatch.core.redact import REDACTED, redact_obj, redact_text
+from hermes_fleetwatch.core.sessions import SessionsApi
+from hermes_fleetwatch.core.snapshot import (
+    LocalFleetSnapshot,
+    NodeSnapshot,
+    Snapshot,
+    collect_local,
+    iter_envelopes,
+)
+
+__all__ = [
+    "TOOL_NAMES",
+    "guard_internal_errors",
+    "findings_document",
+    "session_messages_document",
+    "session_relations_document",
+    "session_search_document",
+    "sessions_list_document",
+    "snapshot_document",
+    "status_document",
+]
+
+#: Tool names in registration order; ``tests/test_mcp_server.py`` asserts this equals the
+#: advertised tool list *and* the schema files under ``hermes_fleetwatch/schema``.
+TOOL_NAMES: Final[tuple[str, ...]] = (
+    "fleet_snapshot",
+    "fleet_findings",
+    "fleet_status",
+    "fleet_sessions",
+    "fleet_session_messages",
+    "fleet_session_search",
+    "fleet_session_relations",
+)
+
+#: States that make a whole-document read "not clean" even when the document is returned.
+_BAD_ORDER: Final[tuple[str, ...]] = ("unreachable", "unknown", "stale")
+
+
+# --- redaction ---------------------------------------------------------------------
+
+
+class _BoundaryRedactor:
+    """Built-in redaction plus ``redaction.extra_patterns`` from the config."""
+
+    def __init__(self, patterns: Sequence[str] = ()) -> None:
+        compiled: list[re.Pattern[str]] = []
+        for pattern in patterns:
+            try:
+                compiled.append(re.compile(pattern))
+            except re.error:
+                # Bad patterns are a config defect; they must never disable the built-ins.
+                continue
+        self._patterns = compiled
+
+    def __call__(self, obj: Any) -> Any:
+        out = redact_obj(obj)
+        if not self._patterns:
+            return out
+        return _apply(out, self._patterns)
+
+
+def _apply(obj: Any, patterns: Sequence[re.Pattern[str]]) -> Any:
+    if isinstance(obj, str):
+        text = redact_text(obj)
+        for pattern in patterns:
+            text = pattern.sub(REDACTED, text)
+        return text
+    if isinstance(obj, dict):
+        return {key: _apply(value, patterns) for key, value in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_apply(item, patterns) for item in obj]
+    return obj
+
+
+def _redactor(cfg: Config) -> _BoundaryRedactor:
+    return _BoundaryRedactor(cfg.redaction.extra_patterns)
+
+
+def guard_internal_errors(fn: Callable[..., Any], cfg: Config) -> Callable[..., Any]:
+    """Redact an unexpected exception before the SDK turns it into ``isError`` text (M3b-m2).
+
+    Every normal result already passes through :func:`_redactor`; the raised-exception path
+    did not, so ``str(exc)`` — a driver message, a path, a DSN — reached the client verbatim.
+    The re-raised ``RuntimeError`` carries the redacted, length-bounded text; the original is
+    dropped (``from None``) so it cannot reappear in a chained traceback on the wire.
+    """
+    redactor = _redactor(cfg)
+
+    @functools.wraps(fn)
+    def guarded(*args: Any, **kwargs: Any) -> Any:
+        try:
+            return fn(*args, **kwargs)
+        except Exception as exc:  # noqa: BLE001 - the boundary must convert everything
+            masked = redactor(str(exc))
+            text = masked if isinstance(masked, str) else str(masked)
+            message = text.replace("\n", " ")[:400]
+            raise RuntimeError(f"internal error in {fn.__name__}: {message}") from None
+
+    return guarded
+
+
+# --- snapshot / findings / status ---------------------------------------------------
+
+
+def _nodes(snapshot: Snapshot) -> list[NodeSnapshot]:
+    if isinstance(snapshot, LocalFleetSnapshot):
+        return list(snapshot.nodes)
+    return [snapshot]
+
+
+def _source_label(snapshot: Snapshot) -> str:
+    nodes = _nodes(snapshot)
+    if len(nodes) == 1:
+        return str(nodes[0].home)
+    return f"{len(nodes)} homes"
+
+
+def _aggregate(snapshot: Snapshot) -> tuple[str, str | None, str | None]:
+    """Collapse per-signal states into one envelope state/code/reason."""
+    envs = list(iter_envelopes(snapshot))
+    if not envs:
+        return "empty", None, ""
+    states = {str(item.get("state")) for item in envs}
+    for bad in _BAD_ORDER:
+        if bad in states:
+            count = sum(1 for item in envs if item.get("state") == bad)
+            return bad, "E_PARTIAL_NODE", f"{count} of {len(envs)} signals are {bad}"
+    return "ok", None, None
+
+
+def _collect(cfg: Config, *, tmp_root: Path | None, now: int | None) -> Snapshot:
+    return collect_local(cfg, tmp_root=tmp_root, now=now)
+
+
+def snapshot_document(
+    cfg: Config,
+    *,
+    all_findings: bool = False,
+    node: str | None = None,
+    tmp_root: Path | None = None,
+    now: int | None = None,
+) -> dict[str, Any]:
+    """Whole-fleet snapshot document wrapped in an envelope (``fleet_snapshot``)."""
+    scoped, reason = _scope_home(cfg, node)
+    if scoped is None:
+        return _refused("fleet.snapshot", reason or "no home selected")
+    snapshot = _collect(scoped, tmp_root=tmp_root, now=now)
+    state, code, why = _aggregate(snapshot)
+    # One document shape regardless of how many homes are configured: a single-home run is
+    # wrapped in ``homes`` so a client never has to branch on the top-level keys.
+    if isinstance(snapshot, LocalFleetSnapshot):
+        payload = snapshot.to_dict(all_findings=all_findings)
+    else:
+        payload = LocalFleetSnapshot(
+            nodes=[snapshot], config_echo=snapshot.config_echo, read_at=snapshot.read_at
+        ).to_dict(all_findings=all_findings)
+    return envelope(
+        "fleet.snapshot",
+        value=_redactor(cfg)(payload),
+        state=state,
+        code=code,
+        reason=why or "",
+        source=_source_label(snapshot),
+        read_at=int(payload.get("read_at", 0)) or None,
+    )
+
+
+def findings_document(
+    cfg: Config,
+    *,
+    all_findings: bool = False,
+    node: str | None = None,
+    limit: int | None = None,
+    tmp_root: Path | None = None,
+    now: int | None = None,
+) -> dict[str, Any]:
+    """M2a rule verdicts (firing + insufficient by default) as an envelope."""
+    scoped, reason = _scope_home(cfg, node)
+    if scoped is None:
+        return _refused("fleet.findings", reason or "no home selected")
+    snapshot = _collect(scoped, tmp_root=tmp_root, now=now)
+    records: list[dict[str, Any]] = []
+    for item in _nodes(snapshot):
+        for finding in item.findings:
+            if not all_findings and finding.get("state") == "ok":
+                continue
+            records.append(dict(finding))
+    counts = {"firing": 0, "insufficient_evidence": 0, "ok": 0}
+    for record in records:
+        key = str(record.get("state", "ok"))
+        counts[key] = counts.get(key, 0) + 1
+    truncated = False
+    if limit is not None and 0 < int(limit) < len(records):
+        records = records[: int(limit)]
+        truncated = True
+    state, code, why = _aggregate(snapshot)
+    read_at = int(snapshot.read_at)
+    return envelope(
+        "fleet.findings",
+        value=_redactor(cfg)(
+            {
+                "findings": records,
+                "counts": counts,
+                "total": len(records),
+                "truncated": truncated,
+                "all_findings": all_findings,
+            }
+        ),
+        state=state,
+        code=code,
+        reason=why or "",
+        source=_source_label(snapshot),
+        read_at=read_at,
+    )
+
+
+def status_document(
+    cfg: Config,
+    *,
+    node: str | None = None,
+    board: str | None = None,
+    limit: int | None = None,
+    tmp_root: Path | None = None,
+    now: int | None = None,
+) -> dict[str, Any]:
+    """Per-node topology/verdict summary (``fleet_status``, DESIGN §6.3).
+
+    ``board`` narrows each row's inventory to that slug and ``limit`` caps the rows; both are
+    echoed in ``value.filters``. There is deliberately no ``since`` here: status reads the
+    present, so a time window is meaningless — history belongs to ``fleet_findings`` and the
+    session tools, and a freshness floor would need an error code DESIGN §3.2 never defines.
+    """
+    scoped, reason = _scope_home(cfg, node)
+    if scoped is None:
+        return _refused("fleet.status", reason or "no home selected")
+    snapshot = _collect(scoped, tmp_root=tmp_root, now=now)
+    rows: list[dict[str, Any]] = []
+    for item in _nodes(snapshot):
+        envs = list(iter_envelopes(item))
+        states = [str(env.get("state")) for env in envs]
+        node_id = str(item.node.get("value", {}).get("node_id") or item.home)
+        row: dict[str, Any] = {
+            "node": node_id,
+            "home": item.home,
+            "state": _worst(states),
+            "signals": len(states),
+            "unreachable": states.count("unreachable"),
+            "unknown": states.count("unknown"),
+            "stale": states.count("stale"),
+            "boards": sorted(slug for slug in item.boards if board is None or slug == board),
+            "profiles": sorted(
+                str(profile.get("name"))
+                for profile in _value_of(item.profiles, "profiles", []).get("items", [])
+                if isinstance(profile, dict)
+            ),
+            "verdicts": {
+                "firing": sum(1 for f in item.findings if f.get("state") == "firing"),
+                "insufficient_evidence": sum(
+                    1 for f in item.findings if f.get("state") == "insufficient_evidence"
+                ),
+                "ok": sum(1 for f in item.findings if f.get("state") == "ok"),
+            },
+        }
+        rows.append(row)
+    effective_limit = max(1, min(int(limit), 1000)) if limit is not None else None
+    truncated = effective_limit is not None and len(rows) > effective_limit
+    if effective_limit is not None:
+        rows = rows[:effective_limit]
+    state, code, why = _aggregate(snapshot)
+    return envelope(
+        "fleet.status",
+        value=_redactor(cfg)(
+            {
+                "nodes": rows,
+                "count": len(rows),
+                "filters": {
+                    "node": node,
+                    "board": board,
+                    "limit": effective_limit,
+                    "truncated": truncated,
+                },
+            }
+        ),
+        state=state,
+        code=code,
+        reason=why or "",
+        source=_source_label(snapshot),
+        read_at=int(snapshot.read_at),
+    )
+
+
+def _value_of(section: Any, key: str, default: Any) -> Any:
+    if isinstance(section, dict):
+        value = section.get("value", section)
+        if isinstance(value, dict):
+            return value.get(key, default)
+    return default
+
+
+def _worst(states: Sequence[str]) -> str:
+    for bad in _BAD_ORDER:
+        if bad in states:
+            return bad
+    return "ok" if states else "empty"
+
+
+def _scope_home(cfg: Config, node: str | None) -> tuple[Config | None, str | None]:
+    """Resolve the node filter to a single-home config, or explain why we cannot."""
+    homes = list(cfg.homes)
+    if node is not None:
+        wanted = node.strip()
+        for configured in cfg.nodes:
+            if configured.name != wanted:
+                continue
+            if not configured.enabled:
+                return None, f"node {wanted!r} is disabled in config"
+            if len(homes) == 1:
+                return cfg, None
+            return None, f"node {wanted!r} names a remote node; only local homes are readable"
+        if wanted not in {path.expanduser().name for path in homes}:
+            return None, f"unknown node {wanted!r}; local homes are {sorted(p.name for p in homes)}"
+    return cfg, None
+
+
+def _refused(signal: str, reason: str) -> dict[str, Any]:
+    """``insufficient_evidence`` for a request the server cannot honour at all."""
+    return envelope(
+        signal,
+        value={"items": [], "reason": reason},
+        state="unknown",
+        code="E_SCHEMA_MISMATCH",
+        reason=reason,
+        source="",
+    )
+
+
+# --- session tools ------------------------------------------------------------------
+
+
+def _sessions_api(cfg: Config, node: str | None = None) -> tuple[SessionsApi | None, str | None]:
+    """The session surface reads exactly one home; anything else is refused explicitly.
+
+    ``node`` (DESIGN §6.3) narrows to that node's home. Session reads need a local home, so
+    a remote or unknown node name is a coded refusal rather than an empty page.
+    """
+    scoped, reason = _scope_home(cfg, node)
+    if scoped is None:
+        return None, reason
+    homes = list(scoped.homes)
+    if len(homes) != 1:
+        return None, (
+            "session tools read exactly one HERMES_HOME; this server is configured with "
+            f"{len(homes)}. Use a single-home config."
+        )
+    return SessionsApi(homes[0].expanduser(), cfg.sessions, redaction=cfg.redaction), None
+
+
+def sessions_list_document(
+    cfg: Config,
+    profile: str,
+    *,
+    node: str | None = None,
+    limit: int | None = None,
+    cursor: str | None = None,
+    order: str = "desc",
+    since: str | None = None,
+    until: str | None = None,
+    include_archived: bool = False,
+) -> dict[str, Any]:
+    api, reason = _sessions_api(cfg, node)
+    if api is None:
+        return _refused("fleet.sessions", reason or "no home")
+    return api.list(
+        profile,
+        limit=limit,
+        cursor=cursor,
+        order=order,
+        since=since,
+        until=until,
+        include_archived=include_archived,
+    )
+
+
+def session_messages_document(
+    cfg: Config,
+    profile: str,
+    session: str,
+    *,
+    limit: int | None = None,
+    cursor: str | None = None,
+    order: str = "asc",
+    role: str | None = None,
+    since: str | None = None,
+    until: str | None = None,
+    tools: str | None = None,
+    max_chars: int | None = None,
+    include_inactive: bool = False,
+) -> dict[str, Any]:
+    api, reason = _sessions_api(cfg)
+    if api is None:
+        return _refused("fleet.session.messages", reason or "no home")
+    return api.messages(
+        profile,
+        session,
+        limit=limit,
+        cursor=cursor,
+        order=order,
+        role=role,
+        since=since,
+        until=until,
+        tools=tools,
+        max_chars=max_chars,
+        include_inactive=include_inactive,
+    )
+
+
+def session_search_document(
+    cfg: Config,
+    profile: str,
+    query: str,
+    *,
+    limit: int | None = None,
+    cursor: str | None = None,
+    order: str = "desc",
+    session: str | None = None,
+    role: str | None = None,
+    since: str | None = None,
+    until: str | None = None,
+    node: str | None = None,
+    tools: str | None = None,
+    max_chars: int | None = None,
+    include_inactive: bool = False,
+) -> dict[str, Any]:
+    api, reason = _sessions_api(cfg, node)
+    if api is None:
+        return _refused("fleet.session.search", reason or "no home")
+    return api.search(
+        profile,
+        query,
+        limit=limit,
+        cursor=cursor,
+        order=order,
+        session=session,
+        role=role,
+        since=since,
+        until=until,
+        tools=tools,
+        max_chars=max_chars,
+        include_inactive=include_inactive,
+    )
+
+
+def session_relations_document(cfg: Config, profile: str, session: str) -> dict[str, Any]:
+    api, reason = _sessions_api(cfg)
+    if api is None:
+        return _refused("fleet.session.relations", reason or "no home")
+    return api.relations(profile, session)

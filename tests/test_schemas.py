@@ -22,20 +22,42 @@ TOOLS = (
     "fleet_worktrees",
 )
 
+#: M3b whole-document tools exposed by the MCP server (§6.2). They read the fleet as one
+#: document, so they take no node/board/since/limit quartet.
+MCP_DOC_TOOLS = (
+    "fleet_snapshot",
+    "fleet_findings",
+)
+
+#: M3a session-history tools (DESIGN §5.9). They are profile-scoped rather than
+#: node/board-scoped, so they declare their own required parameters.
+SESSION_TOOLS = (
+    "fleet_sessions",
+    "fleet_session_messages",
+    "fleet_session_search",
+    "fleet_session_relations",
+)
+
 
 def _load(name: str) -> dict:
     return json.loads((SCHEMA_DIR / f"{name}.json").read_text(encoding="utf-8"))
 
 
+#: Not a tool descriptor: the config reference schema (docs/config.md, m2d-06).
+CONFIG_SCHEMA = "fleetwatch-config.schema"
+
+
 def test_exactly_the_tool_list_exists() -> None:
-    assert {path.stem for path in SCHEMA_DIR.glob("*.json")} == set(TOOLS)
+    assert {path.stem for path in SCHEMA_DIR.glob("*.json")} == (
+        set(TOOLS) | set(SESSION_TOOLS) | set(MCP_DOC_TOOLS) | {CONFIG_SCHEMA}
+    )
 
 
 def test_envelope_schema_exists() -> None:
     assert (SCHEMA_DIR / "core" / "envelope.schema.json").is_file()
 
 
-@pytest.mark.parametrize("name", TOOLS)
+@pytest.mark.parametrize("name", TOOLS + SESSION_TOOLS + MCP_DOC_TOOLS)
 def test_tool_schema_parses(name: str) -> None:
     doc = _load(name)
     assert doc["name"] == name
@@ -43,19 +65,30 @@ def test_tool_schema_parses(name: str) -> None:
     assert doc["inputSchema"]["type"] == "object"
 
 
-@pytest.mark.parametrize("name", TOOLS)
+#: ``fleet_status`` reads the present, so a ``since`` window would be a lie: it declares the
+#: scope filters it can honour (node/board/limit) and nothing else. Every other tool is
+#: history-shaped and must accept all four.
+HISTORY_TOOLS = [name for name in TOOLS if name != "fleet_status"]
+
+
+@pytest.mark.parametrize("name", HISTORY_TOOLS)
 def test_tool_schema_declares_common_params(name: str) -> None:
     props = _load(name)["inputSchema"]["properties"]
     for param in ("node", "board", "since", "limit"):
         assert param in props
 
 
-@pytest.mark.parametrize("name", TOOLS)
+def test_status_schema_declares_only_what_it_honours() -> None:
+    props = _load("fleet_status")["inputSchema"]["properties"]
+    assert set(props) == {"node", "board", "limit"}
+
+
+@pytest.mark.parametrize("name", TOOLS + SESSION_TOOLS + MCP_DOC_TOOLS)
 def test_tool_output_schema_refs_envelope(name: str) -> None:
     assert _load(name)["outputSchema"] == {"$ref": "core/envelope.schema.json"}
 
 
-@pytest.mark.parametrize("name", TOOLS)
+@pytest.mark.parametrize("name", TOOLS + SESSION_TOOLS + MCP_DOC_TOOLS)
 def test_tool_payload_keys_documented(name: str) -> None:
     doc = _load(name)
     assert doc["x-payload-keys"]
@@ -128,3 +161,36 @@ def test_envelope_schema_is_valid_json_schema() -> None:
 def test_non_ok_states_require_code() -> None:
     doc = json.loads((SCHEMA_DIR / "core" / "envelope.schema.json").read_text(encoding="utf-8"))
     assert doc["allOf"][0]["then"]["required"] == ["code"]
+
+
+@pytest.mark.parametrize("name", SESSION_TOOLS)
+def test_session_tools_require_profile(name: str) -> None:
+    schema = _load(name)["inputSchema"]
+    assert schema["properties"]["profile"]["type"] == "string"
+    assert "profile" in schema["required"]
+    assert schema["additionalProperties"] is False
+
+
+@pytest.mark.parametrize(
+    "name", ("fleet_sessions", "fleet_session_messages", "fleet_session_search")
+)
+def test_session_tools_cap_limit_at_100(name: str) -> None:
+    # §5.9 rule 1 fixes the hard ceiling; a schema must not advertise more.
+    assert _load(name)["inputSchema"]["properties"]["limit"]["maximum"] == 100
+
+
+def test_session_messages_requires_session_and_documents_tools() -> None:
+    schema = _load("fleet_session_messages")["inputSchema"]
+    assert set(schema["required"]) == {"profile", "session"}
+    assert "tools" in schema["properties"]
+
+
+def test_session_search_requires_query() -> None:
+    schema = _load("fleet_session_search")["inputSchema"]
+    assert set(schema["required"]) == {"profile", "query"}
+
+
+def test_session_relations_is_minimal() -> None:
+    schema = _load("fleet_session_relations")["inputSchema"]
+    assert set(schema["required"]) == {"profile", "session"}
+    assert set(schema["properties"]) == {"profile", "session"}

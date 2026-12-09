@@ -1,0 +1,35 @@
+{
+  "name": "fleet_session_relations",
+  "description": "Recorded-only relations for one session: parent, children, delegations, subagents and worker executions as stored, never inferred.",
+  "inputSchema": {
+    "type": "object",
+    "properties": {
+      "profile": {
+        "type": "string",
+        "description": "HERMES profile name; must appear in sessions.allow_profiles."
+      },
+      "session": {
+        "type": "string",
+        "description": "Session id from fleet_sessions."
+      }
+    },
+    "required": ["profile", "session"],
+    "additionalProperties": false
+  },
+  "outputSchema": {
+    "$ref": "core/envelope.schema.json"
+  },
+  "x-payload-keys": [
+    "profile",
+    "session",
+    "parent",
+    "children",
+    "delegations",
+    "subagents",
+    "workers",
+    "sources",
+    "counts",
+    "truncated",
+    "revision"
+  ]
+}

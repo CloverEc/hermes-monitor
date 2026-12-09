@@ -11,7 +11,14 @@ from dataclasses import replace
 from typing import Any
 
 from hermes_fleetwatch.core.config import ThresholdsCfg
-from hermes_fleetwatch.core.rules import Finding, detect_n1, detect_n2, detect_n3, detect_n4
+from hermes_fleetwatch.core.rules import (
+    Finding,
+    detect_n1,
+    detect_n2,
+    detect_n3,
+    detect_n4,
+    suppress_duplicate_liveness,
+)
 from hermes_fleetwatch.core.state import JOBS_LOCK_ACQUIRE_TIMEOUT_S
 
 NOW = 1_800_000_000
@@ -1315,6 +1322,34 @@ def test_m2m5_loop_stalled_honours_three_loop_ticks() -> None:
     assert by_rule(relaxed, "loop_stalled")[0].state == "firing"
 
 
+def test_m2d02_loop_stalled_fires_at_exactly_three_ticks() -> None:
+    """§5.4 says "≥ 3 ticks without progress", so the boundary itself fires (m2d-02).
+
+    A strict ``>`` mutant passes the 601/599 pair above and only dies on the exact
+    boundary, which is what this test pins in both directions.
+    """
+
+    def judge(age: int, *, ticker: int = 200) -> Finding:
+        found = detect_n2(
+            node="n1",
+            goals=goals([]),
+            loops=loops([loop(next_due_age_s=age)]),
+            cron=cron([]),
+            thresholds=replace(TH, loop_ticker_s=ticker),
+            now=NOW,
+        )
+        return by_rule(found, "loop_stalled")[0]
+
+    at_boundary = judge(600)
+    assert at_boundary.state == "firing", "overdue == 3 x ticker must fire"
+    assert ">= 3 x loop_ticker_s" in at_boundary.reason
+    assert judge(599).state == "ok", "one second under the boundary must not fire"
+
+    # same discriminator at a different tick length, so the constant is derived
+    assert judge(90, ticker=30).state == "firing"
+    assert judge(89, ticker=30).state == "ok"
+
+
 # --- M2-M2: cron verdicts (DESIGN §5.5 [RV-M2]) ---
 
 
@@ -1796,3 +1831,132 @@ def test_m2m7_auto_decompose_churn_is_ok_when_every_child_is_exempt() -> None:
     assert [item.state for item in churn] == ["ok"]
     paths = [item["path"] for item in churn[0].evidence]
     assert "dispatch_guard.auto_decompose.value.exempted" in paths
+
+
+# --- m2d-03: the two per-profile liveness verdicts -----------------------------------
+
+
+def _both_liveness_firing() -> list[dict[str, Any]]:
+    """One cron row that fails both liveness rules: stale heartbeat + dead writer."""
+    row = cron_row(
+        ticker_heartbeat={
+            "exists": True,
+            "content_age_s": 900,
+            "writer_pid": 4242,
+            "writer_alive": False,
+        }
+    )
+    return [finding.to_dict() for finding in cron_verdicts(row)]
+
+
+def test_m2d03_liveness_pair_names_its_counterpart() -> None:
+    items = _both_liveness_firing()
+    ticker = next(item for item in items if item["rule"] == "ticker_silent")
+    alive = next(item for item in items if item["rule"] == "scheduler_alive")
+    assert ticker["state"] == alive["state"] == "firing"
+    assert ticker["related_finding"] == [alive["finding_id"]]
+    assert alive["related_finding"] == [ticker["finding_id"]]
+
+
+def test_m2d03_related_finding_stays_empty_without_a_pair() -> None:
+    # A fresh heartbeat with a live writer fires neither rule; the pair must not be
+    # invented, and an unpaired verdict must not gain a dangling reference.
+    healthy = cron_row(
+        ticker_heartbeat={
+            "exists": True,
+            "content_age_s": 5,
+            "writer_pid": 4242,
+            "writer_alive": True,
+        }
+    )
+    items = [finding.to_dict() for finding in cron_verdicts(healthy)]
+    assert {item["rule"] for item in items} >= {"ticker_silent", "scheduler_alive"}
+    assert all(item["related_finding"] == [] for item in items)
+
+
+def test_m2d03_related_finding_never_crosses_profiles() -> None:
+    # Two rows: prof_a fails both, prof_b is healthy. Linking must key on the profile,
+    # so prof_a's pair cannot borrow prof_b's finding_id.
+    bad = cron_row(
+        ticker_heartbeat={
+            "exists": True,
+            "content_age_s": 900,
+            "writer_pid": 4242,
+            "writer_alive": False,
+        }
+    )
+    good = cron_row(
+        ticker_heartbeat={
+            "exists": True,
+            "content_age_s": 5,
+            "writer_pid": 4343,
+            "writer_alive": True,
+        }
+    )
+    bad["profile"] = "prof_a"
+    good["profile"] = "prof_b"
+    items = [
+        finding.to_dict()
+        for finding in detect_n2(
+            node="n1",
+            goals=goals([]),
+            loops=loops([]),
+            cron=cron([bad, good]),
+            thresholds=TH,
+            now=NOW,
+        )
+    ]
+    bad_ids = {item["finding_id"] for item in items if item["profile"] == "prof_a"}
+    for item in items:
+        assert set(item["related_finding"]) <= bad_ids
+
+
+def test_m2d03_suppression_drops_only_the_narrow_firing_row() -> None:
+    items = _both_liveness_firing()
+    kept, suppressed = suppress_duplicate_liveness(items)
+    assert [item["rule"] for item in suppressed] == ["ticker_silent"]
+    assert "ticker_silent" not in {item["rule"] for item in kept}
+    # The surviving verdict keeps its back-reference, so the collapse is reversible.
+    alive = next(item for item in kept if item["rule"] == "scheduler_alive")
+    assert alive["related_finding"] == [suppressed[0]["finding_id"]]
+
+
+def test_m2d03_suppression_keeps_the_pair_when_either_side_is_not_firing() -> None:
+    healthy = cron_row(
+        ticker_heartbeat={
+            "exists": True,
+            "content_age_s": 5,
+            "writer_pid": 4242,
+            "writer_alive": False,
+        }
+    )
+    items = [finding.to_dict() for finding in cron_verdicts(healthy)]
+    kept, suppressed = suppress_duplicate_liveness(items)
+    assert suppressed == []
+    assert {item["rule"] for item in kept} >= {"ticker_silent", "scheduler_alive"}
+
+
+def test_m2d03_default_rendering_is_unchanged() -> None:
+    """Without the opt-in the document keeps every row and no suppression key."""
+    from hermes_fleetwatch.core.snapshot import NodeSnapshot
+
+    items = _both_liveness_firing()
+    node = NodeSnapshot(
+        node="n1",
+        home="/tmp/h",
+        read_at=NOW,
+        boards={},
+        gateway={},
+        profiles={},
+        config_echo={},
+        findings=items,
+    )
+    plain = node.to_dict()
+    assert "findings_suppressed" not in plain
+    assert {item["rule"] for item in plain["findings"]} >= {"ticker_silent", "scheduler_alive"}
+
+    filtered = node.to_dict(no_suppressed=True)
+    assert [item["rule"] for item in filtered["findings_suppressed"]] == ["ticker_silent"]
+    assert "ticker_silent" not in {item["rule"] for item in filtered["findings"]}
+    # Same key set as every other document apart from the one suppression key.
+    assert set(filtered) - set(plain) == {"findings_suppressed"}

@@ -30,6 +30,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `hermes-fleetwatch snapshot --config PATH | --homes PATH | --home PATH [--out FILE] [--json]`,
   refusing to assume an implicit `HERMES_HOME`.
 
+- **M3a — session history (DESIGN §5.9).** Read-only transcript access, shared by the CLI
+  now and the M3b MCP tools later:
+  - `core.sessions` — `sessions_list`, `session_messages`, `session_search` and
+    `session_relations` over one allow-listed profile's `state.db`, using the §3.4 read-only
+    tier (never a write, no full-table scan: keyset pagination on
+    `(COALESCE(last_activity_at, started_at), id)` / `id`).
+  - Opaque base64url cursors `{v,k,p,s,a,d,f,q,w}` with a `+1` probe row; `has_more` and
+    `next_cursor` are anchored at the last delivered row, so concurrent appends cannot
+    duplicate or drop entries. Kind, profile, session, direction, filter and query
+    mismatches — and cursors whose anchor row vanished — return `E_CURSOR_INVALID` instead of
+    repositioning. A relative `--since`/`--until` (`24h`, `7d`, …) is resolved once and its
+    window is carried in `w`, so page 2 uses page 1's bounds instead of re-resolving against
+    a later wall clock; the fingerprint hashes the requested *spec*, not the resolved epoch.
+  - `sessions.allow_profiles` is enforced before any database is opened; a denied or unknown
+    profile returns the same `E_FORBIDDEN` envelope with an empty `source` and no existence
+    leak. `limit` clamps to `max_limit` (30/100 by default) with `truncated`/`has_more`, a
+    `response_budget_bytes` trim keeps `next_cursor` valid, and message text is capped at
+    `max_message_chars`.
+  - Visibility is fixed in code: `system_prompt`, `model_config`, `origin_json`, `cwd` and
+    `git_*` are never selected; tool-role bodies stay withheld unless requested; tool calls
+    are summarized to `name`/`id`/capped `args`; every emitted string passes `core.redact`.
+    A missing required column (schema drift) yields `insufficient_evidence` naming the
+    columns instead of a partial answer.
+  - `core.config.SessionsCfg` (§6.4 defaults) and `hermes-fleetwatch sessions
+    list|messages|search|relations`, plus the `fleet_sessions`, `fleet_session_messages`,
+    `fleet_session_search` and `fleet_session_relations` JSON tool schemas.
+
 - **M1b — collectors.** Collection-only signals (rule evaluation, severity and verdicts stay
   in M2):
   - `core.proc` — the single injectable `run(argv)` / `pid_alive(pid)` seam. Only `ps`,
@@ -150,9 +177,104 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     doubles, the entry-budget cap, symlink-loop and FIFO safety, unreadable-dir `partial`,
     in-memory cache TTL behaviour, config rejection, and the `sysctl` AST confinement.
 
+- **M3b — MCP server (DESIGN §6.2/§6.3).** The same read-only core behind a standard MCP
+  surface; the `mcp` SDK (>=1.9,<2) is an optional `[mcp]` extra, never a base dependency.
+  - `hermes_fleetwatch.mcp_server` — `hermes-fleetwatch-mcp` and
+    `python -m hermes_fleetwatch.mcp_server`. Without the extra the entry point exits `4`
+    with an install hint; `import hermes_fleetwatch.mcp_server` and every `core.*`/`plugin`
+    import stay SDK-free (CI runs the base matrix without the extra).
+  - 7 tools: `fleet_snapshot`, `fleet_findings`, `fleet_status` (existing collectors,
+    in-process, no subprocess) and `fleet_sessions`, `fleet_session_messages`,
+    `fleet_session_search`, `fleet_session_relations` (the M3a façade).
+  - Replies are the §3.2 envelope as JSON text content. Domain outcomes — `E_FORBIDDEN`,
+    `E_CURSOR_INVALID`, `insufficient_evidence`, firing verdicts — are results with the code
+    visible; `isError` is reserved for internal failures. Every emitted string is re-redacted
+    at the boundary (`core.redact`), because snapshot/findings text does not pass through the
+    session façade.
+  - Transports: stdio by default; StreamableHTTP via `--transport streamable-http` (`--http`),
+    `--host`/`--port` (default `127.0.0.1:8765`) and `--auth-env` (default
+    `HERMES_FLEETWATCH_TOKEN`). Bearer tokens compare with `hmac.compare_digest`; missing or
+    wrong → `401`. A non-loopback bind requires the token plus `--i-know-this-is-public`; an
+    unauthenticated listener is only possible on loopback with `--insecure`. `auth.json` is
+    never read and no write path is added.
+  - `core.config.HttpCfg` gains `enabled` (serve HTTP without a flag) and `auth_env`;
+    `--check` prints the resolved transport and the 7 tool names, exit `0`.
+  - `schema/fleet_snapshot.json` and `schema/fleet_findings.json` publish the two
+    whole-document tools; `fleet_snapshot` always emits one document shape (a single home is
+    wrapped in `nodes`).
+  - Tests: in-memory transport handshake (`mcp.shared.memory`) with no sockets, schema sync,
+    deny-as-result, redaction through the layer, limit-clamp echo, transport selection, the
+    HTTP auth matrix, and the base-env exit-4 guard. CI grows an `mcp` job.
+
+- **M3c — review fixes, and the ChatGPT connection guide.** Everything the M2 and M3b
+  independent reviews asked for, plus the operator-facing tunnel walkthrough:
+  - **Descriptor drift is now structural, not a review habit.** `mcp_server.server` builds each
+    tool from `schema/<name>.json` (`tool_document`) and exposes `descriptor_drift` /
+    `signature_drift`; the suite asserts both are empty and a mutation test (dropping a
+    description, a bound and a property in a copied schema tree) proves the check fires. Eight
+    documented parameters that were advertised but not implemented now reach the facade:
+    `node` on `fleet_sessions`/`fleet_session_search` (a name that is not this server's home is
+    refused, never silently ignored), `include_inactive`/`max_chars` on
+    `fleet_session_messages`, `include_inactive`/`max_chars`/`tools` on `fleet_session_search`,
+    and `board`/`limit` on `fleet_status` (both echoed in `value.filters`). `fleet_status`
+    declares no `since`: it reads the present, so a window would be a lie, and DESIGN §3.2 has
+    no code for "your snapshot is too old".
+  - **The guide's commands run from any directory.** Every documented invocation now says
+    `uv run --directory "$FLEETWATCH_REPO" --extra mcp …`, with `FLEETWATCH_REPO` exported once,
+    so a terminal in `$HOME`, a tunnel client and a desktop MCP client that spawns servers from
+    its own cwd all work; the parser test runs each documented command from two foreign working
+    directories through `bash`, and a path test fails on any `src/`/`tests/`/`docs/`/`schema/`/
+    `scripts/` citation that does not exist.
+  - **The AST guard follows local copies of a constant.** `MODE = "w"; m = MODE; open(p, m)`
+    used to render as unknown — `_scope_env` started from an empty scope — and the guard went
+    quiet on a real write. Enclosing constants now seed rendering (and function parameters
+    shadow them), pinned by `test_value_flow_guard_follows_local_copies`.
+  - **`readOnlyHint` is asserted, not assumed.** An in-memory `tools/list` test checks all
+    seven tools advertise `readOnlyHint: true` / `openWorldHint: false` — the annotation ChatGPT
+    relies on to treat them as reads.
+  - **`--check` reports a refused listener instead of failing on it.** The dry run validates
+    configuration and the tool inventory and binds nothing, so a missing bearer token or an
+    unacknowledged public bind is printed as `"would_start": false` with the refusal text and
+    exit `0`; only starting refuses (`EXIT_CONFIG`). That is also what made the documented
+    commands fail on CI while passing on a developer machine: the test inherited a shell that
+    exported the token, and `~/.hermes` existed locally but not on the runner. The launcher now
+    takes an explicit `environ` mapping and the doc-command test pins `HOME`, the token and the
+    documented home paths, so it is the same on every OS.
+  - **Every documented command is executed by the test suite.** The parser accepts `--stdio`,
+    `--transport {stdio,http,streamable-http}` (with `http` as the §6.2 spelling of
+    `streamable-http`) and keeps `--http`; a parametrised test lifts every
+    `uv run ... hermes-fleetwatch-mcp` block from `README.md` and `docs/*.md`, joins
+    continuations, reproduces the block's exported token, appends `--check` and requires exit
+    `0`. A loopback `--insecure` listener still enforces a token that happens to be exported —
+    documented, because a tunnel client cannot send a header.
+  - **Launcher exit codes split:** `4` is "install the `[mcp]` extra", `5` (`EXIT_CONFIG`) is a
+    configuration or listener refusal. README has the table.
+  - `serverInfo` reports this package's version (FastMCP passes none down, so `_pin_version`
+    sets it on the low-level server), and every tool carries `readOnlyHint=True` /
+    `openWorldHint=False`, which ChatGPT needs before it will treat a call as read-only.
+    Internal failures re-raise through `guard_internal_errors`, so the `isError` text is redacted
+    and length-bounded like every other emitted string.
+  - **Docs:** `docs/chatgpt-connect.md` replaces the outline with the live procedure — Secure
+    MCP Tunnel (`tunnel-client`, an outbound-only tunnel, *not* Cloudflare), the ChatGPT
+    Business/Enterprise/Edu plugin flow, the stdio config for other clients, a verification
+    walkthrough with a real `next_cursor` page, a troubleshooting table, and an explicit
+    statement that ChatGPT offers only OAuth / none, so the bearer-token listener cannot be
+    reached publicly without an OAuth proxy. Response-budget scope and the archived-session
+    default are documented in README and at the trim site.
+  - M2 review follow-ups carried here: `loop_stalled` fires at exactly `>= 3` ticks, the two
+    liveness rules keep their distinct evidence with opt-in suppression
+    (`--no-suppressed`, `related_finding`), evidence paths from every rule round-trip through
+    `resolve()` (the `join("")` leading-bracket defect is gone), the read-only AST guard
+    propagates constants and one level of f-string, and `docs/config.md` +
+    `schema/fleetwatch-config.schema.json` document every config section, validated by a
+    stdlib-only test.
+
 ### Changed
 
 - README status now reads "M1 complete pending review (core engine + collectors)".
+- README documents the MCP quickstart, the `http` config block and the read-only limits, and
+  `docs/chatgpt-connect.md` replaces the M3c outline with the tunnel walkthrough.
+- **Tests: 726** (654 without the `mcp` extra).
 
 ## [0.0.1] - 2026-12-09
 

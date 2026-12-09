@@ -1,0 +1,985 @@
+"""MCP server surface (DESIGN §6.2, §6.3): tools, envelopes, redaction, transports, auth.
+
+These tests need the optional ``mcp`` extra, so CI runs them in the dedicated MCP job
+(``uv sync --extra dev --extra mcp``) and the base matrix ignores this file — the base
+install must keep working with no SDK present (see
+``tests/test_smoke.py::test_mcp_console_script_fails_actionably_without_the_extra``).
+
+Transport is the SDK's in-memory client/server pair
+(``mcp.shared.memory.create_connected_server_and_client_session``): a real MCP handshake and
+real ``call_tool`` round-trip over memory streams, no sockets, no subprocess.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import types
+from pathlib import Path
+from typing import Any
+
+import pytest
+from mcp.shared.memory import create_connected_server_and_client_session
+
+from hermes_fleetwatch.core.config import Config
+from hermes_fleetwatch.mcp_server import server as server_mod
+from hermes_fleetwatch.mcp_server.auth import (
+    BearerAuthMiddleware,
+    HttpAuthError,
+    is_loopback,
+    resolve_http_auth,
+)
+from hermes_fleetwatch.mcp_server.tools import TOOL_NAMES
+from tests.test_sessions import BASE, Home
+
+SCHEMA_DIR = Path(server_mod.__file__).resolve().parents[1] / "schema"
+ALPHA_SECRET = "sk-proj-AbCdEf0123456789UvWx"
+GITHUB_SECRET = "ghp_abcdefghijklmnopqrstuvwxyz0123456789"
+
+
+# --- fixtures -----------------------------------------------------------------------
+
+
+@pytest.fixture()
+def home(tmp_path: Path) -> Home:
+    holder = Home(tmp_path / "home")
+    con = holder.build()
+    holder.add_session(con, "s1", started=BASE, last=BASE + 10, title="alpha session")
+    holder.add_session(con, "s2", started=BASE + 20, last=BASE + 30, parent="s1")
+    holder.add_session(con, "s3", started=BASE + 40, last=BASE + 50)
+    holder.add_message(con, "s1", "user", "hello alpha", ts=BASE)
+    holder.add_message(con, "s1", "assistant", f"key {ALPHA_SECRET} leaked", ts=BASE + 1)
+    holder.add_message(
+        con,
+        "s1",
+        "tool",
+        f"TOOL BODY {GITHUB_SECRET} password=hunter2",
+        ts=BASE + 2,
+        tool_name="terminal",
+    )
+    return holder
+
+
+@pytest.fixture()
+def cfg(home: Home) -> Config:
+    return Config.from_mapping(
+        {"homes": [str(home.root)], "sessions": {"allow_profiles": ["alpha"]}}
+    )
+
+
+def _run(server: Any, name: str, arguments: dict[str, Any]) -> tuple[bool, dict[str, Any], str]:
+    """One MCP call over the in-memory transport; returns (isError, envelope, raw text)."""
+
+    async def go() -> tuple[bool, dict[str, Any], str]:
+        async with create_connected_server_and_client_session(server._mcp_server) as session:
+            result = await session.call_tool(name, arguments)
+            text = "".join(getattr(item, "text", "") or "" for item in result.content)
+            try:
+                payload = json.loads(text) if text else {}
+            except json.JSONDecodeError:  # an isError result carries free text, not an envelope
+                payload = {}
+            if result.structuredContent is not None:
+                assert result.structuredContent == payload
+            return bool(result.isError), payload, text
+
+    return asyncio.run(go())
+
+
+def _call(cfg: Config, name: str, arguments: dict[str, Any], tmp_path: Path) -> Any:
+    server = server_mod.build_server(cfg, tmp_root=tmp_path / "scratch")
+    return _run(server, name, arguments)
+
+
+def _list_tools(cfg: Config) -> list[Any]:
+    server = server_mod.build_server(cfg)
+
+    async def go() -> list[Any]:
+        async with create_connected_server_and_client_session(server._mcp_server) as session:
+            listed = await session.list_tools()
+            return list(listed.tools)
+
+    return asyncio.run(go())
+
+
+# --- tool list and schema sync ------------------------------------------------------
+
+
+def test_advertises_exactly_the_seven_tools(cfg: Config) -> None:
+    assert [tool.name for tool in _list_tools(cfg)] == list(TOOL_NAMES)
+
+
+def test_every_tool_advertises_read_only_hints(cfg: Config) -> None:
+    """The wire form, not the constant: a client must see ``readOnlyHint: true`` (m3f-M6).
+
+    ChatGPT treats a tool *without* the hint as a write action and asks for confirmation
+    ("Tools without this hint are treated as write actions"), which is why docs/chatgpt-connect.md
+    tells readers the seven tools are not treated as writes. The annotations were set at
+    construction and never asserted to survive the handshake — this closes that gap for every
+    tool, and pins ``openWorldHint: false`` so no tool claims to reach the open world.
+    """
+    tools = _list_tools(cfg)
+    assert len(tools) == len(TOOL_NAMES)
+    for tool in tools:
+        annotations = tool.annotations
+        assert annotations is not None, tool.name
+        assert annotations.readOnlyHint is True, tool.name
+        assert annotations.openWorldHint is False, tool.name
+        assert annotations.destructiveHint is not True, tool.name
+
+
+def test_every_tool_has_a_published_schema_file() -> None:
+    published = {path.stem for path in SCHEMA_DIR.glob("*.json")}
+    assert set(TOOL_NAMES) <= published
+    for name in TOOL_NAMES:
+        assert (SCHEMA_DIR / f"{name}.json").is_file(), name
+
+
+def test_advertised_descriptors_equal_the_published_schemas(cfg: Config) -> None:
+    """Deep equality, not a subset: the descriptor a client sees IS the schema file (M3b-M2).
+
+    Name, description and the whole ``inputSchema`` — per-parameter descriptions, bounds,
+    enums, ``additionalProperties: false`` — are compared byte-for-byte after a JSON round
+    trip. A lossy projection used to pass the old subset test; now it cannot.
+    """
+    for tool in _list_tools(cfg):
+        published = json.loads((SCHEMA_DIR / f"{tool.name}.json").read_text(encoding="utf-8"))
+        assert tool.name == published["name"]
+        assert tool.description == published["description"], tool.name
+        assert tool.inputSchema == published["inputSchema"], tool.name
+
+
+def test_the_server_reports_no_schema_drift(cfg: Config) -> None:
+    server = server_mod.build_server(cfg)
+    assert server_mod.descriptor_drift(server) == []
+    assert server_mod.signature_drift(server) == []
+
+
+def test_drift_check_catches_a_mutated_schema(cfg: Config, tmp_path: Path) -> None:
+    """Drop a description, a bound and a property in a copy of the schemas; all must be caught."""
+    mutated = tmp_path / "schema"
+    mutated.mkdir()
+    for path in SCHEMA_DIR.glob("*.json"):
+        (mutated / path.name).write_text(path.read_text(encoding="utf-8"), encoding="utf-8")
+
+    target = mutated / "fleet_sessions.json"
+    document = json.loads(target.read_text(encoding="utf-8"))
+    del document["inputSchema"]["properties"]["limit"]["description"]
+    document["inputSchema"]["properties"]["limit"].pop("maximum")
+    document["inputSchema"]["properties"].pop("include_archived")
+    target.write_text(json.dumps(document), encoding="utf-8")
+
+    server = server_mod.build_server(cfg)
+    assert server_mod.descriptor_drift(server, schema_dir=mutated) == [
+        "fleet_sessions: inputSchema differs from fleet_sessions.json"
+    ]
+    problems = server_mod.signature_drift(server, schema_dir=mutated)
+    assert any("include_archived" in problem for problem in problems), problems
+
+
+def test_drift_check_catches_a_mutated_description(cfg: Config, tmp_path: Path) -> None:
+    mutated = tmp_path / "schema"
+    mutated.mkdir()
+    for path in SCHEMA_DIR.glob("*.json"):
+        (mutated / path.name).write_text(path.read_text(encoding="utf-8"), encoding="utf-8")
+    target = mutated / "fleet_status.json"
+    document = json.loads(target.read_text(encoding="utf-8"))
+    document["description"] = "something else"
+    target.write_text(json.dumps(document), encoding="utf-8")
+
+    server = server_mod.build_server(cfg)
+    assert server_mod.descriptor_drift(server, schema_dir=mutated) == [
+        "fleet_status: description differs from fleet_status.json"
+    ]
+
+
+def test_descriptions_are_present_for_every_tool(cfg: Config) -> None:
+    for tool in _list_tools(cfg):
+        assert tool.description and len(tool.description) > 40, tool.name
+
+
+# --- snapshot / findings / status ---------------------------------------------------
+
+
+def test_snapshot_returns_an_envelope(cfg: Config, tmp_path: Path) -> None:
+    is_error, payload, _ = _call(cfg, "fleet_snapshot", {}, tmp_path)
+    assert is_error is False
+    assert payload["signal"] == "fleet.snapshot"
+    assert payload["state"] in {"ok", "stale", "unreachable", "empty", "unknown"}
+    assert "homes" in payload["value"]
+    assert payload["schema_version"]
+
+
+def test_status_reports_the_home(cfg: Config, tmp_path: Path) -> None:
+    is_error, payload, _ = _call(cfg, "fleet_status", {}, tmp_path)
+    assert is_error is False
+    assert payload["signal"] == "fleet.status"
+    assert payload["value"]["count"] >= 1
+
+
+def test_findings_document_shape(cfg: Config, tmp_path: Path) -> None:
+    is_error, payload, _ = _call(cfg, "fleet_findings", {"all_findings": True}, tmp_path)
+    assert is_error is False
+    assert payload["signal"] == "fleet.findings"
+    value = payload["value"]
+    assert set(value) == {"findings", "counts", "total", "truncated", "all_findings"}
+    assert isinstance(value["findings"], list)
+
+
+def test_status_applies_and_echoes_board_since_and_limit(cfg: Config, tmp_path: Path) -> None:
+    """§6.3 common params: board/since/limit are answered, and the answer says so."""
+    _, payload, _ = _call(cfg, "fleet_status", {"board": "kanban-x", "limit": 1}, tmp_path)
+    assert payload["signal"] == "fleet.status"
+    value = payload["value"]
+    assert value["filters"] == {
+        "node": None,
+        "board": "kanban-x",
+        "limit": 1,
+        "truncated": False,
+    }
+    assert all(row["boards"] == [] for row in value["nodes"])
+
+
+def test_status_does_not_offer_a_history_window(cfg: Config) -> None:
+    """Status reads the present; ``since`` is history and lives in findings/sessions."""
+    props = json.loads((SCHEMA_DIR / "fleet_status.json").read_text(encoding="utf-8"))
+    assert "since" not in props["inputSchema"]["properties"]
+
+
+def test_status_limit_truncates_rows(home: Home, tmp_path: Path) -> None:
+    second = Home(tmp_path / "home2")
+    con2 = second.build()
+    second.add_session(con2, "t1", started=BASE, last=BASE)
+    many = Config.from_mapping(
+        {
+            "homes": [str(home.root), str(second.root)],
+            "sessions": {"allow_profiles": ["alpha"]},
+        }
+    )
+    _, payload, _ = _call(many, "fleet_status", {"limit": 1}, tmp_path)
+    assert payload["value"]["count"] == 1
+    assert payload["value"]["filters"]["truncated"] is True
+    assert payload["value"]["filters"]["limit"] == 1
+
+
+def test_unknown_node_is_a_coded_result_not_an_exception(cfg: Config, tmp_path: Path) -> None:
+    is_error, payload, _ = _call(cfg, "fleet_status", {"node": "ghost"}, tmp_path)
+    assert is_error is False
+    assert payload["state"] == "unknown"
+    assert payload["code"] == "E_SCHEMA_MISMATCH"
+
+
+# --- session tools ------------------------------------------------------------------
+
+
+def test_sessions_list_passes_the_envelope_through(cfg: Config, tmp_path: Path) -> None:
+    is_error, payload, _ = _call(cfg, "fleet_sessions", {"profile": "alpha"}, tmp_path)
+    assert is_error is False
+    assert payload["signal"] == "sessions.list"
+    assert payload["state"] == "ok"
+    assert [row["id"] for row in payload["value"]["sessions"]] == ["s3", "s2", "s1"]
+
+
+def test_sessions_node_must_name_the_single_home(cfg: Config, tmp_path: Path) -> None:
+    """§6.3 ``node``: a name that is not this server's home is refused, never silently ignored."""
+    is_error, payload, _ = _call(
+        cfg, "fleet_sessions", {"profile": "alpha", "node": "ghost"}, tmp_path
+    )
+    assert is_error is False
+    assert payload["state"] == "unknown"
+    assert payload["value"]["items"] == []
+
+
+def test_session_messages_honours_max_chars(cfg: Config, tmp_path: Path) -> None:
+    _, wide, wide_text = _call(
+        cfg, "fleet_session_messages", {"profile": "alpha", "session": "s1"}, tmp_path
+    )
+    _, narrow, narrow_text = _call(
+        cfg,
+        "fleet_session_messages",
+        {"profile": "alpha", "session": "s1", "max_chars": 4},
+        tmp_path,
+    )
+    assert narrow["state"] == "ok"
+    assert len(narrow_text) < len(wide_text)
+    first = narrow["value"]["messages"][0]["content"]
+    assert len(first) <= 4 and first != wide["value"]["messages"][0]["content"]
+    assert wide["value"]["count"] == narrow["value"]["count"]
+
+
+def test_session_messages_include_inactive_requires_the_flag(
+    home: Home, cfg: Config, tmp_path: Path
+) -> None:
+    home.add_message(home.con, "s1", "user", "rotated away", ts=BASE + 3, active=0)
+    _, default, _ = _call(
+        cfg, "fleet_session_messages", {"profile": "alpha", "session": "s1"}, tmp_path
+    )
+    _, widened, _ = _call(
+        cfg,
+        "fleet_session_messages",
+        {"profile": "alpha", "session": "s1", "include_inactive": True},
+        tmp_path,
+    )
+    assert widened["value"]["count"] == default["value"]["count"] + 1
+
+
+def test_denied_profile_is_an_e_fobidden_result(cfg: Config, tmp_path: Path) -> None:
+    is_error, payload, _ = _call(cfg, "fleet_sessions", {"profile": "ghost"}, tmp_path)
+    assert is_error is False, "a policy denial must not become a protocol error"
+    assert payload["code"] == "E_FORBIDDEN"
+    assert payload["state"] == "unreachable"
+    assert payload["value"] is None
+    assert payload["source"] == ""
+
+
+def test_denied_and_unknown_profile_are_indistinguishable(cfg: Config, tmp_path: Path) -> None:
+    denied = _call(cfg, "fleet_sessions", {"profile": "ghost"}, tmp_path)[1]
+    absent = _call(cfg, "fleet_sessions", {"profile": "beta"}, tmp_path)[1]
+    assert denied == absent
+
+
+def test_redaction_survives_the_mcp_layer(cfg: Config, tmp_path: Path) -> None:
+    _, payload, text = _call(
+        cfg,
+        "fleet_session_messages",
+        {"profile": "alpha", "session": "s1", "tools": "results"},
+        tmp_path,
+    )
+    assert ALPHA_SECRET not in text
+    assert GITHUB_SECRET not in text
+    assert "hunter2" not in text
+    assert "REDACTED" in text
+    assert payload["state"] == "ok"
+
+
+def test_tool_result_bodies_stay_withheld_by_default(cfg: Config, tmp_path: Path) -> None:
+    _, payload, text = _call(
+        cfg, "fleet_session_messages", {"profile": "alpha", "session": "s1"}, tmp_path
+    )
+    assert "TOOL BODY" not in text
+    roles = [row["role"] for row in payload["value"]["messages"]]
+    assert roles == ["user", "assistant", "tool"]
+
+
+def test_limit_is_clamped_and_echoed(cfg: Config, tmp_path: Path) -> None:
+    _, payload, _ = _call(
+        cfg, "fleet_session_messages", {"profile": "alpha", "session": "s1", "limit": 500}, tmp_path
+    )
+    assert payload["value"]["limit"] == 100
+    assert payload["value"]["limit_requested"] == 500
+
+
+def test_search_returns_hits(cfg: Config, tmp_path: Path) -> None:
+    _, payload, _ = _call(
+        cfg, "fleet_session_search", {"profile": "alpha", "query": "hello"}, tmp_path
+    )
+    assert payload["signal"] == "sessions.search"
+    assert payload["state"] == "ok"
+
+
+def test_search_with_broken_fts_syntax_still_answers(cfg: Config, tmp_path: Path) -> None:
+    is_error, payload, _ = _call(
+        cfg, "fleet_session_search", {"profile": "alpha", "query": 'a AND "unterminated'}, tmp_path
+    )
+    assert is_error is False
+    assert payload["state"] in {"ok", "empty", "unknown"}
+
+
+def test_relations_are_recorded_only(cfg: Config, tmp_path: Path) -> None:
+    _, payload, _ = _call(
+        cfg, "fleet_session_relations", {"profile": "alpha", "session": "s2"}, tmp_path
+    )
+    assert payload["signal"] == "sessions.relations"
+    assert payload["state"] == "ok"
+
+
+def test_multi_home_config_refuses_session_reads(tmp_path: Path, home: Home) -> None:
+    other = tmp_path / "other"
+    other.mkdir()
+    cfg = Config.from_mapping(
+        {"homes": [str(home.root), str(other)], "sessions": {"allow_profiles": ["alpha"]}}
+    )
+    is_error, payload, _ = _call(cfg, "fleet_sessions", {"profile": "alpha"}, tmp_path)
+    assert is_error is False
+    assert payload["state"] == "unknown"
+    assert "exactly one HERMES_HOME" in payload["reason"]
+
+
+def test_serverinfo_reports_the_fleetwatch_version(cfg: Config) -> None:
+    """M3b-m3: serverInfo.version used to be the SDK's (1.30.0), not this package's."""
+    from hermes_fleetwatch import __version__
+
+    server = server_mod.build_server(cfg)
+    options = server._mcp_server.create_initialization_options()  # noqa: SLF001
+    assert options.server_name == "hermes-fleetwatch"
+    assert options.server_version == __version__
+    assert options.server_version != "1.30.0"
+
+
+def test_internal_errors_arrive_redacted(
+    cfg: Config, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """M3b-m2: the isError path carried ``str(exc)`` verbatim, bypassing redaction."""
+    secret = "sk-proj-" + "A" * 40
+
+    def boom(*args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError(f"driver exploded while opening /tmp/x with key {secret}")
+
+    monkeypatch.setattr(server_mod.tool_impl, "collect_local", boom)
+    is_error, payload, text = _call(cfg, "fleet_snapshot", {}, tmp_path)
+    assert is_error is True
+    assert secret not in text
+    assert "REDACTED" in text
+    assert "driver exploded" in text  # the useful part survives
+    assert payload == {}
+
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+DOC_PATHS = [
+    Path(__file__).resolve().parents[1] / "README.md",
+    *sorted((Path(__file__).resolve().parents[1] / "docs").glob("*.md")),
+]
+
+#: A shell line that exports the token arms the HTTP examples in the block below it.
+_TOKEN_EXPORT = "HERMES_FLEETWATCH_TOKEN"
+
+
+def _documented_launch_lines() -> list[tuple[str, str, bool]]:
+    """Every documented ``uv run ... hermes-fleetwatch-mcp`` invocation, per doc page.
+
+    Each entry is ``(page, command, token_exported)``. ``token_exported`` tracks the ``export``
+    line that precedes the command *inside the same fenced block*, because a README example is
+    copied as a block: a command that only works after its neighbouring ``export`` is fine, a
+    command that fails on its own is the thing this test is looking for. Backslash continuations
+    are joined; ``$(...)`` substitutions and ``<placeholder>`` tokens are skipped because only a
+    reader can fill them in.
+    """
+    found: list[tuple[str, str, bool]] = []
+    for path in DOC_PATHS:
+        exported = False
+        lines = path.read_text(encoding="utf-8").splitlines()
+        index = 0
+        while index < len(lines):
+            raw = lines[index]
+            index += 1
+            line = raw.strip()
+            while line.endswith("\\") and index < len(lines):
+                line = line[:-1].rstrip() + " " + lines[index].strip()
+                index += 1
+            if line.startswith("```"):
+                exported = False
+                continue
+            if line.startswith("export ") and _TOKEN_EXPORT in line:
+                exported = True
+                continue
+            if not line.startswith("uv run") or "hermes-fleetwatch-mcp" not in line:
+                continue
+            if "<" in line or "$(" in line:
+                continue
+            found.append((path.name, line, exported))
+    return found
+
+
+def test_docs_document_at_least_a_few_launch_commands() -> None:
+    assert len(_documented_launch_lines()) >= 5
+
+
+@pytest.mark.parametrize(
+    ("page", "line", "token_exported"),
+    _documented_launch_lines(),
+    ids=lambda value: str(value)[:44],
+)
+def test_every_documented_launch_command_parses(
+    page: str,
+    line: str,
+    token_exported: bool,
+    home: Home,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """M3b-M1: no documented command may be rejected.
+
+    ``--check`` is appended so the documented lifetime (a foreground server) is never entered;
+    every flag, in the documented order, on whichever page the reader is looking at, is what a
+    copy-paste would run. The environment mirrors the block: the token is present when the
+    block exports one, absent otherwise — which is also what makes the loopback/``--insecure``
+    examples behave as docs/chatgpt-connect.md describes.
+    """
+    env = _documented_env(home.root, token_exported)
+    tokens = shlex.split(line)
+    argv = tokens[tokens.index("hermes-fleetwatch-mcp") + 1 :]
+    argv = [_shell_expand(item, home.root) for item in argv]
+    assert page
+    assert server_mod.main([*argv, "--check"], environ=env) == 0
+    capsys.readouterr()
+
+
+def _documented_env(home_root: Path, token_exported: bool) -> dict[str, str]:
+    """The environment a reader's shell would hand the process — and nothing else.
+
+    Pinned rather than inherited: a developer's exported token must not make a token-less
+    example pass, and a runner's ``HOME`` must not change what a home path resolves to.
+    """
+    env: dict[str, str] = {"PATH": _documented_path(), "HOME": str(home_root)}
+    if token_exported:
+        env[_TOKEN_EXPORT] = "documented-token"
+    return env
+
+
+def _documented_path() -> str:
+    """A PATH with ``uv`` and the system — and deliberately **not** this checkout's ``.venv/bin``.
+
+    The test process runs inside ``uv run``, which puts the project's ``.venv/bin`` on ``PATH``.
+    Inheriting that would let a documented command find ``hermes-fleetwatch-mcp`` by name and
+    hide exactly the bug this pins (m3f-M1: ``Failed to spawn`` outside the checkout).
+    """
+    uv = shutil.which("uv")
+    assert uv is not None, "uv must be on PATH to run the documented commands"
+    return os.pathsep.join([str(Path(uv).parent), "/usr/bin", "/bin", "/usr/sbin", "/sbin"])
+
+
+def _shell_expand(token: str, home_root: Path) -> str:
+    """Expand the tokens a shell would expand before the process saw ``argv``.
+
+    ``shlex`` does not do tilde or variable expansion, and the docs deliberately use
+    ``$FLEETWATCH_REPO`` and ``$HOME`` so they work from any directory. Point them at the
+    checkout and the fixture home the way a reader's shell would.
+    """
+    documented_homes = {
+        "~/.hermes",
+        "$HOME/.hermes",
+        "${HOME}/.hermes",
+        "/Users/you/.hermes",
+        str(Path("~/.hermes").expanduser()),
+    }
+    if token in documented_homes:
+        return str(home_root)
+    if token in {"$FLEETWATCH_REPO", "${FLEETWATCH_REPO}", "/absolute/path/to/hermes-monitor/repo"}:
+        return str(REPO_ROOT)
+    return token
+
+
+@pytest.mark.parametrize(
+    ("page", "line", "token_exported"),
+    _documented_launch_lines(),
+    ids=lambda value: str(value)[:44],
+)
+@pytest.mark.parametrize("cwd_kind", ["home", "scratch"])
+def test_every_documented_launch_command_runs_from_any_directory(
+    page: str, line: str, token_exported: bool, cwd_kind: str, tmp_path: Path
+) -> None:
+    """m3f-M1: the docs used to fail outside the checkout (``Failed to spawn``).
+
+    This runs the documented text through ``bash``, with the documented ``FLEETWATCH_REPO``
+    exported, from a directory that is **not** the repo: a tunnel client or desktop MCP client
+    launches servers from its own cwd, and a shell can sit anywhere. Without
+    ``uv run --directory`` this fails with ``error: Failed to spawn`` — the bug this pins.
+    """
+    fake_home = tmp_path / "fake-home"
+    (fake_home / ".hermes").mkdir(parents=True)  # a reader's home exists; the DB need not
+    scratch = tmp_path / "elsewhere"
+    scratch.mkdir()
+    # README commands are written "from the checkout" (the sync step needs a project); the
+    # guide's are written to run anywhere, including from a client's own working directory.
+    cwd = REPO_ROOT if page == "README.md" else (fake_home if cwd_kind == "home" else scratch)
+    if page == "README.md":
+        assert cwd == REPO_ROOT  # the page's stated contract: run from the checkout
+    else:
+        assert REPO_ROOT != cwd and REPO_ROOT not in cwd.parents
+
+    script = ["set -euo pipefail"]
+    if token_exported:
+        script.append(f"export {_TOKEN_EXPORT}=documented-token")
+    script.append(f"{line} --check")
+    env = {
+        "PATH": _documented_path(),
+        "HOME": str(fake_home),
+        "FLEETWATCH_REPO": str(REPO_ROOT),
+        # Reuse the cache this test is already running out of: no network, no re-download.
+        "UV_CACHE_DIR": os.environ.get("UV_CACHE_DIR", str(Path.home() / ".cache" / "uv")),
+        "UV_PYTHON_DOWNLOADS": "never",
+    }
+    result = subprocess.run(
+        ["bash", "-c", "\n".join(script)], cwd=cwd, env=env, capture_output=True, text=True
+    )
+    assert result.returncode == 0, (
+        page,
+        line,
+        cwd_kind,
+        result.stdout[-2000:],
+        result.stderr[-2000:],
+    )
+    summary = json.loads(result.stdout)
+    assert summary["server"] == "hermes-fleetwatch"
+    assert "Failed to spawn" not in result.stderr
+
+
+def test_documented_repo_paths_exist() -> None:
+    """No fictional files in the docs: every repo-relative path a page cites must exist."""
+    # Only repo-rooted citations count: a bare filename may legitimately name agent state
+    # (``auth.json``, ``cron/jobs.json``) that lives in a HERMES_HOME, not in this repo.
+    repo_roots = ("src/", "tests/", "docs/", "schema/", "scripts/")
+    missing: list[str] = []
+    for path in DOC_PATHS:
+        text = path.read_text(encoding="utf-8")
+        for cited in re.findall(r"`([A-Za-z0-9_./-]+\.(?:py|json|md|toml|sh))`", text):
+            if "<" in cited or not cited.startswith(repo_roots):
+                continue
+            candidates = [path.parent / cited, REPO_ROOT / cited]
+            candidates.append(REPO_ROOT / "src" / "hermes_fleetwatch" / cited)
+            if not any(candidate.exists() for candidate in candidates):
+                missing.append(f"{path.name}: {cited}")
+    assert not missing, f"documented paths that do not exist: {missing}"
+
+
+# --- launcher -----------------------------------------------------------------------
+
+
+def test_check_mode_prints_a_summary_without_serving(
+    cfg: Config, home: Home, capsys: pytest.CaptureFixture[str]
+) -> None:
+    before = sorted(path.name for path in home.root.rglob("*"))
+    code = server_mod.main(["--check", "--homes", str(home.root), "--transport", "stdio"])
+    assert code == 0
+    summary = json.loads(capsys.readouterr().out)
+    assert summary["transport"] == "stdio"
+    assert summary["tools"] == list(TOOL_NAMES)
+    assert sorted(path.name for path in home.root.rglob("*")) == before
+
+
+def test_check_resolves_the_listener_policy_before_serving(
+    home: Home, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """``--check`` reports the listener policy; serving is what enforces it.
+
+    ``--check`` opens no socket, so a missing token or an unacknowledged public bind is a fact
+    about how a later start would behave (``would_start: false`` plus the refusal text), not a
+    reason for the dry run to fail. Enforcement stays on the serving path — asserted below —
+    because that is where a listener would actually exist.
+    """
+    monkeypatch.setenv("HERMES_FLEETWATCH_TOKEN", "s3cret")
+    base = ["--check", "--homes", str(home.root), "--transport", "streamable-http"]
+
+    assert server_mod.main([*base, "--host", "0.0.0.0"]) == 0
+    plan = json.loads(capsys.readouterr().out)["http"]
+    assert plan["would_start"] is False
+    assert "i-know-this-is-public" in plan["refusal"]
+
+    assert server_mod.main([*base, "--host", "0.0.0.0", "--i-know-this-is-public"]) == 0
+    plan = json.loads(capsys.readouterr().out)["http"]
+    assert plan == {
+        "host": "0.0.0.0",
+        "port": 8765,
+        "auth": "HERMES_FLEETWATCH_TOKEN",
+        "would_start": True,
+    }
+
+    monkeypatch.delenv("HERMES_FLEETWATCH_TOKEN")
+    assert server_mod.main([*base, "--insecure"]) == 0
+    assert json.loads(capsys.readouterr().out)["http"]["auth"] == "none"
+    assert server_mod.main([*base, "--insecure", "--host", "0.0.0.0"]) == 0
+    plan = json.loads(capsys.readouterr().out)["http"]
+    assert plan["would_start"] is False
+    assert "without a bearer token" in plan["refusal"]
+
+    # stdio needs no listener policy at all
+    assert server_mod.main(["--check", "--homes", str(home.root), "--transport", "stdio"]) == 0
+    assert "http" not in json.loads(capsys.readouterr().out)
+
+
+def test_a_refused_listener_still_fails_the_start_path(
+    home: Home, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The dry run reports; starting refuses — the exit code is the wrapper's contract."""
+    monkeypatch.setenv("HERMES_FLEETWATCH_TOKEN", "s3cret")
+    started: list[str] = []
+    monkeypatch.setattr(server_mod, "_serve_http", lambda *a, **k: started.append("http"))
+    argv = ["--homes", str(home.root), "--transport", "http", "--host", "0.0.0.0"]
+    assert server_mod.main(argv) == server_mod.EXIT_CONFIG
+    assert "i-know-this-is-public" in capsys.readouterr().err
+    assert started == []
+
+
+def test_check_is_hermetic_against_the_ambient_environment(
+    home: Home, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """CI parity: the launcher reads the environment it is given, not the runner's.
+
+    A token in the developer's shell must not make a token-less documented command pass, and a
+    ``HOME`` that does not exist must not make a valid command fail. ``environ`` pins both.
+    """
+    monkeypatch.setenv("HERMES_FLEETWATCH_TOKEN", "ambient-shell-token")
+    monkeypatch.setenv("HERMES_FLEETWATCH_CONFIG", "/nonexistent/config.json")
+    code = server_mod.main(
+        ["--check", "--homes", str(home.root), "--transport", "http", "--port", "8765"],
+        environ={"HOME": str(home.root), "PATH": "/usr/bin"},
+    )
+    assert code == 0
+    plan = json.loads(capsys.readouterr().out)["http"]
+    assert plan["would_start"] is False
+    assert "without a bearer token" in plan["refusal"]
+
+
+def test_http_from_config_dispatches_to_the_http_path(
+    home: Home, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``http.enabled: true`` in the config file serves HTTP without any flag (DESIGN §6.4)."""
+    monkeypatch.setenv("TOK", "s3cret")
+    config_path = tmp_path / "config.json"
+    config_path.write_text(
+        json.dumps(
+            {
+                "homes": [str(home.root)],
+                "sessions": {"allow_profiles": ["alpha"]},
+                "http": {"enabled": True, "host": "127.0.0.1", "port": 8765, "auth_env": "TOK"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    served: list[bool] = []
+    monkeypatch.setattr(server_mod, "_serve_http", lambda *a, **kw: served.append(True))
+    assert server_mod.main(["--config", str(config_path)]) == 0
+    assert served == [True]
+
+
+def test_stdio_transport_is_the_default(cfg: Config, monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: list[str | None] = []
+    monkeypatch.setattr(
+        server_mod.FastMCP, "run", lambda self, transport=None, **kw: seen.append(transport)
+    )
+    server_mod.run_stdio(cfg)
+    assert seen == ["stdio"]
+
+
+def test_http_serving_wraps_the_app_in_the_bearer_gate(
+    cfg: Config, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    captured: dict[str, Any] = {}
+
+    fake = types.SimpleNamespace(run=lambda app, **kw: captured.update(app=app, kw=kw))
+    monkeypatch.setitem(sys.modules, "uvicorn", fake)
+    server_mod._serve_http(
+        cfg,
+        resolve_http_auth("127.0.0.1", "TOK", environ={"TOK": "s3cret"}),
+        types.SimpleNamespace(host=None, port=None),
+        tmp_root=None,
+    )
+    assert isinstance(captured["app"], BearerAuthMiddleware)
+    assert captured["kw"]["host"] == "127.0.0.1"
+
+
+def test_config_errors_and_missing_extra_have_distinct_codes() -> None:
+    """M3b-m1: rc 4 means "install the extra", rc 5 means "fix the config", never both."""
+    from hermes_fleetwatch import mcp_server
+
+    assert mcp_server.EXIT_MISSING_EXTRA == 4
+    assert server_mod.EXIT_CONFIG == 5
+
+
+def test_documented_stdio_flag_is_accepted(home: Home, capsys: pytest.CaptureFixture[str]) -> None:
+    """README quickstart passes ``--stdio``; it must be a real flag, not rc 2 (M3b-M1)."""
+    assert server_mod.main(["--check", "--homes", str(home.root), "--stdio"]) == 0
+    assert json.loads(capsys.readouterr().out)["transport"] == "stdio"
+
+
+@pytest.mark.parametrize("spelling", ["http", "streamable-http"])
+def test_transport_accepts_both_http_spellings(
+    spelling: str, home: Home, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """DESIGN §6.2 says ``--transport http``; the SDK spelling is streamable-http (M3b-M1)."""
+    monkeypatch.setenv("HERMES_FLEETWATCH_TOKEN", "s3cret")
+    code = server_mod.main(
+        ["--check", "--homes", str(home.root), "--transport", spelling, "--port", "8799"]
+    )
+    assert code == 0
+    summary = json.loads(capsys.readouterr().out)
+    assert summary["transport"] == "streamable-http"
+    assert summary["http"]["port"] == 8799
+
+
+def test_stdio_and_http_flags_conflict(home: Home) -> None:
+    with pytest.raises(SystemExit) as info:
+        server_mod.main(["--check", "--homes", str(home.root), "--stdio", "--http"])
+    assert info.value.code == 2
+
+
+def test_public_bind_attempt_reaches_uvicorn_only_with_the_acknowledgement(
+    home: Home, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """M3b-m6: exercise the non-loopback path end to end without opening a socket.
+
+    A real ``0.0.0.0`` bind in CI is a firewall/port-contention hazard on a shared runner, so
+    the bind attempt is checked at the seam where the resolved address is handed to uvicorn
+    (uvicorn is replaced with a recorder) — the refusal path is proven by ``EXIT_CONFIG`` and
+    the absence of any call. The auth-layer rules are unit-tested separately.
+    """
+    monkeypatch.setenv("HERMES_FLEETWATCH_TOKEN", "s3cret")
+    binds: list[dict[str, Any]] = []
+    fake = types.SimpleNamespace(run=lambda app, **kw: binds.append(kw))
+    monkeypatch.setitem(sys.modules, "uvicorn", fake)
+
+    argv = ["--homes", str(home.root), "--transport", "http", "--host", "0.0.0.0", "--port", "8798"]
+    assert server_mod.main(argv) == server_mod.EXIT_CONFIG
+    assert binds == []
+    assert "i-know-this-is-public" in capsys.readouterr().err
+
+    assert server_mod.main([*argv, "--i-know-this-is-public"]) == 0
+    assert len(binds) == 1
+    assert binds[0]["host"] == "0.0.0.0"
+    assert binds[0]["port"] == 8798
+
+
+def test_config_is_required(capsys: pytest.CaptureFixture[str]) -> None:
+    assert server_mod.main([]) == server_mod.EXIT_CONFIG
+    assert "refusing to guess" in capsys.readouterr().err
+
+
+# --- auth ---------------------------------------------------------------------------
+
+
+def _scope(headers: list[tuple[bytes, bytes]]) -> dict[str, Any]:
+    return {"type": "http", "headers": headers, "method": "POST", "path": "/mcp"}
+
+
+class _Recorder:
+    def __init__(self) -> None:
+        self.status: int | None = None
+        self.passed = False
+
+    async def app(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        self.passed = True
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"{}"})
+
+    async def send(self, message: dict[str, Any]) -> None:
+        if message["type"] == "http.response.start":
+            self.status = int(message["status"])
+
+
+async def _receive() -> dict[str, Any]:  # pragma: no cover - never awaited by the middleware
+    return {"type": "http.request", "body": b"", "more_body": False}
+
+
+def _dispatch(headers: list[tuple[bytes, bytes]]) -> _Recorder:
+    recorder = _Recorder()
+    middleware = BearerAuthMiddleware(recorder.app, "s3cret")
+    asyncio.run(middleware(_scope(headers), _receive, recorder.send))
+    return recorder
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [
+        [],
+        [(b"authorization", b"")],
+        [(b"authorization", b"Bearer")],
+        [(b"authorization", b"Bearer ")],
+        [(b"authorization", b"Bearer wrong")],
+        [(b"authorization", b"Bearer s3cret ")],
+        [(b"authorization", b"Basic s3cret")],
+        [(b"authorization", b"s3cret")],
+    ],
+)
+def test_http_requests_without_the_token_get_401(headers: list[tuple[bytes, bytes]]) -> None:
+    recorder = _dispatch(headers)
+    assert recorder.status == 401
+    assert recorder.passed is False
+
+
+def test_http_requests_with_the_token_reach_the_app() -> None:
+    recorder = _dispatch([(b"authorization", b"Bearer s3cret")])
+    assert recorder.passed is True
+    assert recorder.status == 200
+
+
+def test_a_non_http_scope_is_never_gated() -> None:
+    recorder = _Recorder()
+    middleware = BearerAuthMiddleware(recorder.app, "s3cret")
+    asyncio.run(middleware({"type": "lifespan"}, _receive, recorder.send))
+    assert recorder.passed is True
+
+
+@pytest.mark.parametrize(
+    ("host", "expected"),
+    [
+        ("127.0.0.1", True),
+        ("::1", True),
+        ("localhost", True),
+        ("10.0.0.5", False),
+        ("0.0.0.0", False),
+    ],
+)
+def test_is_loopback(host: str, expected: bool) -> None:
+    assert is_loopback(host) is expected
+
+
+def test_token_comes_from_the_named_env_var() -> None:
+    auth = resolve_http_auth("127.0.0.1", "TOK", environ={"TOK": "abc"})
+    assert auth.token == "abc"
+    assert auth.requires_token is True
+
+
+def test_loopback_without_a_token_needs_the_insecure_flag() -> None:
+    with pytest.raises(HttpAuthError):
+        resolve_http_auth("127.0.0.1", "TOK", environ={})
+    auth = resolve_http_auth("127.0.0.1", "TOK", insecure=True, environ={})
+    assert auth.token is None
+
+
+def test_a_present_token_still_guards_an_insecure_loopback_listener() -> None:
+    """``--insecure`` means "no token needed", not "ignore the token you have".
+
+    A tunnel client cannot send a header, so exporting the token and then expecting an open
+    listener would fail every call with 401; this pins the precedence and names the trap in
+    docs/chatgpt-connect.md.
+    """
+    auth = resolve_http_auth("127.0.0.1", "TOK", insecure=True, environ={"TOK": "s3cret"})
+    assert auth.token == "s3cret"
+
+
+def test_public_bind_without_a_token_is_refused_even_with_insecure() -> None:
+    with pytest.raises(HttpAuthError):
+        resolve_http_auth("0.0.0.0", "TOK", environ={})
+    with pytest.raises(HttpAuthError):
+        resolve_http_auth("0.0.0.0", "TOK", insecure=True, environ={})
+
+
+def test_public_bind_needs_the_explicit_acknowledgement_even_with_a_token() -> None:
+    with pytest.raises(HttpAuthError):
+        resolve_http_auth("0.0.0.0", "TOK", environ={"TOK": "abc"})
+    auth = resolve_http_auth("0.0.0.0", "TOK", allow_public=True, environ={"TOK": "abc"})
+    assert auth.token == "abc"
+
+
+def test_auth_env_is_selectable() -> None:
+    assert resolve_http_auth("127.0.0.1", "FLEET_TOKEN", environ={"FLEET_TOKEN": "x"}).token == "x"
+
+
+def test_blank_env_value_counts_as_missing() -> None:
+    with pytest.raises(HttpAuthError):
+        resolve_http_auth("127.0.0.1", "TOK", environ={"TOK": "   "})
+
+
+# --- dependency isolation -----------------------------------------------------------
+
+
+def test_importing_the_mcp_package_does_not_import_the_sdk() -> None:
+    code = (
+        "import sys\n"
+        "import hermes_fleetwatch.mcp_server\n"
+        "loaded = sorted(m for m in sys.modules if m == 'mcp' or m.startswith('mcp.'))\n"
+        "assert not loaded, loaded\n"
+        "print('ok')\n"
+    )
+    import subprocess
+
+    run = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True, check=False, timeout=120
+    )
+    assert run.returncode == 0, run.stderr

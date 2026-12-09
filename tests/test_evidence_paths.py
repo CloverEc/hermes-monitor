@@ -16,7 +16,7 @@ import pytest
 
 import hermes_fleetwatch.core.rules as rules
 from hermes_fleetwatch.core.config import ThresholdsCfg
-from hermes_fleetwatch.core.evidence import join, resolve
+from hermes_fleetwatch.core.evidence import EvidencePathError, join, resolve
 from hermes_fleetwatch.core.rules import evaluate_findings
 
 NOW = 1_800_000_000
@@ -349,19 +349,44 @@ def run(document: dict[str, Any], *, previous: dict[str, Any] | None = None) -> 
     )
 
 
+def _failure(document: dict[str, Any], path: str) -> str | None:
+    """Return ``None`` when ``path`` resolves, else the resolver's complaint.
+
+    Deliberately never truth-tests the resolved value: ``0``, ``""`` and ``False`` are
+    legitimate leaves (``writer_alive`` really is ``False``), so failure is reported by
+    the exception and success by identity against ``None`` (m2d-04).
+    """
+    try:
+        resolve(document, path)
+    except EvidencePathError as exc:
+        return f"{path}: {exc.detail}"
+    return None
+
+
 def test_every_fixture_finding_evidence_path_resolves() -> None:
     document = rich_document()
     previous = {
         "worktrees": env("worktrees.status", dict(document["worktrees"]["worktrees"]["value"]))
     }
-    findings = [*run(document), *run(document, previous=previous)]
-    assert findings, "fixture produced no findings at all"
+    cases: list[tuple[dict[str, Any], list[Any]]] = [
+        (document, run(document)),
+        (document, run(document, previous=previous)),
+    ]
+    findings_total = 0
     checked = 0
-    for finding in findings:
-        assert finding["evidence"], f"{finding['rule']} carries no evidence at all"
-        for entry in finding["evidence"]:
-            resolve(document, entry["path"])
-            checked += 1
+    failures: list[str] = []
+    for doc, findings in cases:
+        assert findings, "fixture produced no findings at all"
+        for finding in findings:
+            assert finding["evidence"], f"{finding['rule']} carries no evidence at all"
+            findings_total += 1
+            for entry in finding["evidence"]:
+                problem = _failure(doc, entry["path"])
+                if problem is not None:
+                    failures.append(f"{finding['rule']} -> {problem}")
+                checked += 1
+    assert failures == [], "unresolvable evidence paths:\n" + "\n".join(failures)
+    assert findings_total > 20
     assert checked > 40
 
 
@@ -398,7 +423,7 @@ def test_insufficient_evidence_paths_also_resolve() -> None:
     assert findings
     for finding in findings:
         for entry in finding["evidence"]:
-            resolve(document, entry["path"])
+            assert _failure(document, entry["path"]) is None, (finding["rule"], entry["path"])
     assert {finding["state"] for finding in findings} <= {"insufficient_evidence", "ok"}, (
         "unreadable inputs must never produce a firing finding"
     )
@@ -496,3 +521,78 @@ def test_rules_source_only_builds_grammar_paths() -> None:
                     f"invented evidence root: {rendered!r}"
                 )
     assert seen >= 40
+
+
+# --- m2d-04: a token built from an empty root used to be unparseable ------------------
+
+
+def test_m2d04_join_refuses_a_root_it_cannot_parse() -> None:
+    """``join("", 3)`` emitted ``[3]``, which ``resolve`` rejects as "empty" (m2d-04).
+
+    The failure surfaced at publish time, far from the rule that built the token, and
+    a rule whose evidence cannot resolve is a contract breach (§5.8), so the builder
+    now refuses the root instead of emitting junk.
+    """
+    for bad in (3, -1, ".jobs.lock", "", "a[b]", 'a"b'):
+        with pytest.raises(EvidencePathError):
+            join("", bad)
+
+    # A dotted key chain is still a legitimate root, and rooting first keeps every
+    # other call shape unchanged.
+    assert join("", "cron") == "cron"
+    assert join("", "cron.value") == "cron.value"
+    assert (
+        join("cron.value.cron[0].locks", ".jobs.lock") == 'cron.value.cron[0].locks[".jobs.lock"]'
+    )
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ("", "cron"),
+        ("", "cron.value", 0),
+        ("cron.value.cron", 0, "ticker_heartbeat", "content_age_s"),
+        ("cron.value.cron[0].locks", ".jobs.lock", "age_s"),
+        ("x", "a b", 2, "c.d"),
+        ("x", ""),
+    ],
+)
+def test_m2d04_every_join_output_is_parseable(args: tuple[Any, ...]) -> None:
+    """Whatever ``join`` returns must at least parse; resolution may still miss."""
+    token = join(*args)
+    with pytest.raises(EvidencePathError) as exc:
+        resolve({}, token)
+    # "missing key" proves the grammar accepted the token; "bad segment" or "empty or
+    # dangling" would mean join emitted something the resolver cannot even parse.
+    assert "missing key" in exc.value.detail, token
+
+
+def test_m2d04_no_rule_roots_a_join_call_at_a_subscript_or_quoted_key() -> None:
+    """Static backstop: literal roots passed to ``join`` must be key chains.
+
+    Catches the same defect class at review time even for a rule whose branch the
+    fixtures never execute.  Dynamic first arguments are skipped (best-effort).
+    """
+    tree = ast.parse(Path(rules.__file__).read_text(encoding="utf-8"))
+    checked = 0
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        name = func.id if isinstance(func, ast.Name) else getattr(func, "attr", None)
+        if name != "join" or not node.args:
+            continue
+        first = node.args[0]
+        if not (isinstance(first, ast.Constant) and isinstance(first.value, str)):
+            continue
+        checked += 1
+        if first.value:
+            assert re.fullmatch(r"[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*", first.value), first.value
+        else:
+            second = node.args[1] if len(node.args) > 1 else None
+            assert (
+                isinstance(second, ast.Constant)
+                and isinstance(second.value, str)
+                and re.fullmatch(r"[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*", second.value)
+            ), "join('', ...) needs a literal key-chain root"
+    assert checked >= 1

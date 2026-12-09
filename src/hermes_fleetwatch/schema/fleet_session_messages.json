@@ -1,0 +1,77 @@
+{
+  "name": "fleet_session_messages",
+  "description": "Bounded message page for one session; tool-role bodies and other sensitive columns stay withheld unless explicitly selected.",
+  "inputSchema": {
+    "type": "object",
+    "properties": {
+      "profile": {
+        "type": "string",
+        "description": "HERMES profile name; must appear in sessions.allow_profiles."
+      },
+      "session": {
+        "type": "string",
+        "description": "Session id from fleet_sessions."
+      },
+      "limit": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 100,
+        "description": "Maximum messages per page (default 30, clamped at 100)."
+      },
+      "cursor": {
+        "type": "string",
+        "description": "Opaque next_cursor from a previous page of the same query."
+      },
+      "order": {
+        "type": "string",
+        "enum": ["asc", "desc"],
+        "description": "Message-id order; default asc."
+      },
+      "role": {
+        "type": "string",
+        "description": "Filter by role (user, assistant, tool, session_meta, ...)."
+      },
+      "since": {
+        "type": "string",
+        "description": "ISO-8601 timestamp or duration; message-time window start."
+      },
+      "until": {
+        "type": "string",
+        "description": "ISO-8601 timestamp or duration; message-time window end."
+      },
+      "tools": {
+        "type": "string",
+        "description": "Subset of calls|results|errors: which tool detail to include. Default omits result bodies."
+      },
+      "max_chars": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 4000,
+        "description": "Per-message character cap (request may lower the configured cap, never raise it)."
+      },
+      "include_inactive": {
+        "type": "boolean",
+        "description": "Include rows compacted out of the active transcript (default false)."
+      }
+    },
+    "required": ["profile", "session"],
+    "additionalProperties": false
+  },
+  "outputSchema": {
+    "$ref": "core/envelope.schema.json"
+  },
+  "x-payload-keys": [
+    "profile",
+    "session",
+    "limit",
+    "limit_requested",
+    "order",
+    "revision",
+    "filters",
+    "count",
+    "has_more",
+    "truncated",
+    "next_cursor",
+    "messages"
+  ]
+}

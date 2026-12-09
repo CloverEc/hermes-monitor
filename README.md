@@ -12,8 +12,8 @@ for remote ones such as ChatGPT). Distributed as the Python package `hermes-flee
 repository, `hermes-monitor`.
 
 - **License:** MIT
-- **Status:** M2c review-fix in progress (N1–N4 detection rules + `findings` CLI; §5.6 CPU/memory/disk-free/usage resource health; §5.5 cron, §5.7 dispatch, §5.8 worktrees)
-- **Python:** 3.10+ (stdlib only; no runtime dependencies)
+- **Status:** M3a session history landed (read-only `sessions` CLI group; §5.9 list/messages/search/relations with keyset cursors) and M3b ships the read-only MCP server (`hermes-fleetwatch-mcp`, optional `[mcp]` extra) over the same facade. The ChatGPT/Tunnel walkthrough is M3c.
+- **Python:** 3.10+ (base install stdlib only; the MCP server is the optional `[mcp]` extra)
 
 ## What it monitors
 
@@ -106,6 +106,12 @@ resources:                    # §5.6 collection budgets (not detector threshold
 effective scope. The maint deployment lists `hermes-maint` here so its own board is the only
 one read.
 
+The excerpt above is the part most people touch. **Every** key — `poll`, `thresholds`,
+`journal`, `http`, `redaction`, `sessions` — with its type, default and the rule it feeds
+is documented in [docs/config.md](docs/config.md); the machine-readable form is
+`schema/fleetwatch-config.schema.json`. Validation is strict: an unknown key or a wrong
+type is a configuration error (exit 4), never a silent default.
+
 ## CLI
 
 ```bash
@@ -136,10 +142,133 @@ appear as payload values, never as invented evidence roots.
 
 `findings --json` prints compact JSON; without `--json` the same document is pretty-printed.
 
-## Quickstart — MCP server (arrives in M3)
+## Session history (M3a, read-only)
 
-Not yet available. M3 ships `hermes-fleetwatch-mcp` with stdio and StreamableHTTP transports;
-the configuration keys and tool list are already fixed by the design document.
+`core.sessions` (DESIGN §5.9) reads one profile's `state.db` transcript through the same
+read-only tier engine as everything else — `mode=ro` + `PRAGMA query_only`, a snapshot or a
+short-lived copy when a live writer is present, never a write, never a full-table scan.
+
+```bash
+# which profiles may be read at all is config, not a flag:
+#   {"sessions": {"allow_profiles": ["maint-lead"], "default_limit": 30, "max_limit": 100}}
+hermes-fleetwatch sessions list      --homes ~/.hermes --profile maint-lead [--limit 30] [--cursor C]
+hermes-fleetwatch sessions messages  --homes ~/.hermes --profile maint-lead --session SID [--role tool]
+hermes-fleetwatch sessions search    --homes ~/.hermes --profile maint-lead --query "flock timeout"
+hermes-fleetwatch sessions relations --homes ~/.hermes --profile maint-lead --session SID
+```
+
+Each command prints one §3.2 envelope (`state ok|empty|unreachable|unknown`) and exits `0`
+when the read succeeded (`ok`/`empty`), `3` otherwise, `4` on configuration errors. A profile
+that is not in `sessions.allow_profiles` is answered with `E_FORBIDDEN` and an empty
+`source`, whether or not its directory exists — the allowlist is checked before any file is
+opened. `sessions.cursor`/`next_cursor` are opaque base64url tokens over a keyset anchor
+(`(COALESCE(last_activity_at, started_at), id)` for sessions, `id` for messages and search),
+so a page cannot duplicate or drop rows when new messages land between pages; a cursor that
+no longer matches its kind, scope, filters or anchor row is rejected with
+`E_CURSOR_INVALID` instead of silently repositioning. `limit` is clamped to
+`sessions.max_limit` (hard ceiling 100) and the response echoes the effective `limit` with
+`truncated`/`has_more`; a per-response byte budget trims the tail of a page and keeps
+`next_cursor` pointing at the last delivered row. The budget measures the page payload
+(`value.items` plus the cursor fields); the §3.2 envelope wrapper around it is not counted,
+which is a deliberate, documented deviation from a literal "whole response" reading — the
+envelope is a fixed ~300 bytes of metadata, and counting it would make the page size depend
+on how long a `reason` string happened to be.
+
+`--since`/`--until` accept ISO-8601 or a relative span (`24h`, `7d`, `2w`, `3m`). A relative
+span is resolved **once**, on the first page, and the resolved window is carried in the
+cursor: page 2 still sees page 1's window even if minutes (or hours) passed in between, so a
+long pagination never drifts and never trips the cursor fingerprint. Replaying a cursor with a
+different `--since`/`--until` spelling is a different request and is rejected with
+`E_CURSOR_INVALID` — cursors are opaque, so do not hand-edit them.
+
+Visibility is fixed by the module, not by options: `system_prompt`, `model_config`,
+`origin_json`, `cwd` and `git_*` are never selected, tool-role bodies are withheld unless
+`--tools results` asks for them, tool calls are reduced to `name`/`id`/capped `args`, message
+text is capped at `sessions.max_message_chars`, and every emitted string goes through
+`core.redact`. Messages and search read **active rows only** (the transcript a user would see):
+superseded/compacted rows are `active=0` and appear only with `--include-inactive`, which is
+the audit view. `messages`/`search` are bounded by a session or a query and never scan the
+whole table; only `sessions list` walks its index, keyset-first. `sessions list` hides
+archived rows unless `--include-archived` is passed (the same default the MCP tool uses);
+nothing hidden is listed, counted or hinted at in the cursors. `relations` reports only what the database records (`parent_session_id`,
+`async_delegations`, `resumable_subagents`, `worker_executions`) and never infers a link.
+Transcript text is untrusted data: it is quoted, never interpreted as instructions.
+
+## MCP server (M3b, read-only)
+
+`hermes-fleetwatch-mcp` serves the same read-only core to any MCP client (Claude Desktop,
+ChatGPT connectors, your own agent) over stdio or StreamableHTTP. It is an **optional
+extra** — the base install stays stdlib-only. The commands below run **from the checkout
+root** (`uv sync` needs the project); a client that launches the server from its own working
+directory needs `uv run --directory /path/to/repo …`, see
+[docs/chatgpt-connect.md](docs/chatgpt-connect.md):
+
+```bash
+uv sync --extra mcp                 # or: pip install 'hermes-fleetwatch[mcp]'
+uv run --extra mcp hermes-fleetwatch-mcp --stdio --homes ~/.hermes
+python -m hermes_fleetwatch.mcp_server --stdio --homes ~/.hermes   # same server
+```
+
+| tool | what it returns |
+| --- | --- |
+| `fleet_snapshot` | one fleet document: nodes, gateway, profiles, goals, loops, cron, resources, findings |
+| `fleet_findings` | detection verdicts (`firing` / `insufficient_evidence` / `healthy`) |
+| `fleet_status` | the compact status summary the CLI prints |
+| `fleet_sessions` | paginated session list for one allow-listed profile |
+| `fleet_session_messages` | one session's messages (role/date filters, capped bodies) |
+| `fleet_session_search` | keyword search inside one session or one profile |
+| `fleet_session_relations` | the delegation/parent links the database actually records |
+
+Every reply is one DESIGN §3.2 envelope serialized as JSON text content. A domain outcome —
+`E_FORBIDDEN`, `E_CURSOR_INVALID`, `insufficient_evidence`, a `firing` verdict — comes back
+as a **result** with the code visible; MCP `isError` is reserved for a genuine internal
+failure, so a client never mistakes "the fleet is unhealthy" for "the tool broke".
+
+```jsonc
+// config: HTTP is opt-in, loopback by default
+{
+  "homes": ["~/.hermes"],
+  "sessions": { "allow_profiles": ["maint-lead"], "default_limit": 30, "max_limit": 100 },
+  "http": { "enabled": false, "host": "127.0.0.1", "port": 8765,
+            "auth_env": "HERMES_FLEETWATCH_TOKEN" }
+}
+```
+
+```bash
+# StreamableHTTP, bearer-token gated (401 on missing/wrong token)
+export HERMES_FLEETWATCH_TOKEN="$(openssl rand -hex 32)"
+uv run --extra mcp hermes-fleetwatch-mcp --transport streamable-http --port 8765 --homes ~/.hermes
+# DESIGN §6.2 spells it "--transport http"; both spellings are accepted, and --http is an alias
+uv run --extra mcp hermes-fleetwatch-mcp --transport http --port 8765 --homes ~/.hermes
+```
+
+Limits and guarantees:
+
+- stdio needs no token; the HTTP listener refuses to start without one unless it binds
+  loopback **and** `--insecure` is passed (local development only). A non-loopback bind needs
+  the token plus the explicit `--i-know-this-is-public` acknowledgement.
+- Same read-only tier as the CLI: `mode=ro` + `PRAGMA query_only`, a snapshot/copy when a
+  writer is live, never a write. `auth.json` is never read.
+- The session tools are subject to `sessions.allow_profiles` exactly like the CLI: a profile
+  outside the list returns `E_FORBIDDEN` with an empty `source`.
+- Tool output is re-redacted at the boundary (snapshot and findings text never passes through
+  the session façade), message bodies are capped, and transcript text is quoted as untrusted
+  data — it is never interpreted as instructions.
+- `--check` prints the resolved transport, tool inventory and listener plan, then exits without
+  serving or binding. A listener that starting would refuse is reported there as
+  `"would_start": false` with the refusal text — the dry run tells you, the start refuses.
+
+Exit codes, so a wrapper script can tell the two launcher failures apart:
+
+| code | meaning |
+| --- | --- |
+| `0` | served, or `--check` succeeded |
+| `2` | usage error (unknown flag, conflicting `--stdio`/`--http`, bad choice) |
+| `4` | the optional `[mcp]` extra is not installed |
+| `5` | configuration error, or a listener start refused for policy (missing token, unacknowledged public bind) |
+
+The ChatGPT/connector walkthrough — Secure MCP Tunnel, the auth options ChatGPT actually
+offers, and a paging example — is in [`docs/chatgpt-connect.md`](docs/chatgpt-connect.md).
 
 ## Quickstart — native plugin (arrives in M4)
 
