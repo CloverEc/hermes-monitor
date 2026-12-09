@@ -206,7 +206,15 @@ def findings_document(
     tmp_root: Path | None = None,
     now: int | None = None,
 ) -> dict[str, Any]:
-    """M2a rule verdicts (firing + insufficient by default) as an envelope."""
+    """M2a rule verdicts as an envelope, separated by lifecycle status (M3.1c).
+
+    Default (``all_findings=False``) keeps ``ongoing``, ``indeterminate`` *and* ``resolved``
+    rows: a resolved finding is still evidence that the anomaly happened, so it is never
+    dropped silently (no-evidence-deletion rule). It adds the ``ok`` rows that are neither
+    resolved nor indeterminate only in the audit view (``all_findings=True``). Rows are
+    ordered ``ongoing`` → ``indeterminate`` → ``resolved`` so a ``limit`` truncates cleared
+    history first, never a live problem.
+    """
     scoped, reason = _scope_home(cfg, node)
     if scoped is None:
         return _refused("fleet.findings", reason or "no home selected")
@@ -214,13 +222,21 @@ def findings_document(
     records: list[dict[str, Any]] = []
     for item in _nodes(snapshot):
         for finding in item.findings:
-            if not all_findings and finding.get("state") == "ok":
+            status = finding.get("status")
+            if not all_findings and finding.get("state") == "ok" and status != "resolved":
                 continue
             records.append(dict(finding))
+    # Live problems first, cleared history last: a ``limit`` must never hide an ongoing one.
+    order = {"ongoing": 0, "indeterminate": 1, "resolved": 2}
+    records.sort(key=lambda record: order.get(str(record.get("status")), 1))
     counts = {"firing": 0, "insufficient_evidence": 0, "ok": 0}
+    lifecycle = {"ongoing": 0, "resolved": 0, "indeterminate": 0}
     for record in records:
         key = str(record.get("state", "ok"))
         counts[key] = counts.get(key, 0) + 1
+        status = str(record.get("status", "indeterminate"))
+        lifecycle[status] = lifecycle.get(status, 0) + 1
+    counts.update(lifecycle)
     truncated = False
     if limit is not None and 0 < int(limit) < len(records):
         records = records[: int(limit)]
