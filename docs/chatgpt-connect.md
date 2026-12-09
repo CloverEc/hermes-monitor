@@ -127,7 +127,9 @@ Prerequisites (**VERIFIED**):
   belongs to that account"). A tunnel wired only to a personal org does not appear in an
   Enterprise/Edu workspace picker, and vice versa;
 - for the ChatGPT-web connector specifically, a ChatGPT **Business, Enterprise or Edu** workspace:
-  **VERIFIED** — custom MCP server connections are not available on personal accounts (§0).
+  **INFERRED** from the exclusive availability list (§0) — custom MCP server connections are not
+  available on personal accounts; the help article states the positive availability, not this
+  negative.
 
 ### 3.1 Start the HTTP listener on loopback, behind its bearer token
 
@@ -140,7 +142,11 @@ uv run --directory "$FLEETWATCH_REPO" --extra mcp hermes-fleetwatch-mcp \
   --transport http --host 127.0.0.1 --port 8765 \
   --homes "$HOME/.hermes"
 # stderr: hermes-fleetwatch-mcp: listening on http://127.0.0.1:8765/mcp (token)
-#   with HERMES_FLEETWATCH_TOKEN unset the parenthetical is instead: (no auth, loopback only)
+# with the token unset this exact command refuses to start (rc 5) and prints:
+#   refusing to start the HTTP transport without a bearer token: set HERMES_FLEETWATCH_TOKEN
+#   (or pass --insecure to listen unauthenticated on loopback only)
+# add --insecure to that command and it starts unauthenticated instead:
+#   hermes-fleetwatch-mcp: listening on http://127.0.0.1:8765/mcp (no auth, loopback only)
 ```
 
 A request without the header is refused with `401`. `--check` prints the resolved listener plan
