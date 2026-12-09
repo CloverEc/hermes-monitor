@@ -288,6 +288,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   rule) and are ordered last so a `limit` cap drops cleared history before a live problem.
   Contract table + per-family evidence mapping: `docs/findings-lifecycle.md`; additive
   schema in `schema/core/finding.schema.json`, `schema/fleet_findings.json`.
+- **M3.1c finding records are a v2 contract.** `FINDING_SCHEMA_VERSION` and
+  `schema/core/finding.schema.json` now say `schema_version: 2`, because `status`,
+  `first_observed_ts` and `last_observed_ts` are part of the required finding shape rather
+  than optional extras on a v1 record — the number a consumer reads now actually predicts
+  the shape it gets. Still pre-0.1, so this is a label correction, not a breaking release;
+  the envelope/snapshot `schema_version` (1) is a different contract and is unchanged.
 - README status now reads "M1 complete pending review (core engine + collectors)".
 - README documents the MCP quickstart, the `http` config block and the read-only limits, and
   `docs/chatgpt-connect.md` replaces the M3c outline with the tunnel walkthrough.

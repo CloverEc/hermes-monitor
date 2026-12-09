@@ -44,7 +44,11 @@ __all__ = [
     "suppress_duplicate_liveness",
 ]
 
-FINDING_SCHEMA_VERSION: Final = 1
+#: Version of the finding-record contract. ``2`` = the M3.1c lifecycle fields (``status``,
+#: ``first_observed_ts``, ``last_observed_ts``) are required members of the shape, so a
+#: consumer that sees 2 may depend on the ``state`` -> ``status`` mapping instead of
+#: probing for keys. This is *not* the envelope/snapshot ``SCHEMA_VERSION`` (still 1).
+FINDING_SCHEMA_VERSION: Final = 2
 
 CLAIMABLE_STATUSES: Final = frozenset({"triage", "todo", "scheduled", "ready"})
 ACTIVE_GOAL_STATUSES: Final = frozenset({"running", "active"})

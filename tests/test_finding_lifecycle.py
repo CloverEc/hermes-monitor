@@ -25,6 +25,7 @@ from hermes_fleetwatch.core import envelope
 from hermes_fleetwatch.core import rules as rules_module
 from hermes_fleetwatch.core.config import Config
 from hermes_fleetwatch.core.rules import (
+    FINDING_SCHEMA_VERSION,
     RULE_COVERAGE,
     Finding,
     annotate_lifecycle,
@@ -237,11 +238,25 @@ def test_lifecycle_fields_are_additive_in_the_wire_dict() -> None:
     )
     payload = annotated.to_dict()
     assert payload["status"] == "ongoing"
+    assert payload["schema_version"] == FINDING_SCHEMA_VERSION
     assert payload["first_observed_ts"] == NOW - 42
     assert payload["last_observed_ts"] == NOW - 42
     # The M2a fields keep their meaning: the poll clock, not the evidence window.
     assert payload["first_seen"] == NOW
     assert payload["last_seen"] == NOW
+
+
+def test_finding_records_are_a_v2_contract() -> None:
+    """Review F1: the version a consumer reads must predict the shape it gets."""
+    assert rules_module.FINDING_SCHEMA_VERSION == 2
+    schema_path = (
+        Path(rules_module.__file__).parents[1] / "schema" / "core" / "finding.schema.json"
+    )
+    schema = json.loads(schema_path.read_text(encoding="utf-8"))
+    assert schema["properties"]["schema_version"]["const"] == rules_module.FINDING_SCHEMA_VERSION
+    assert {"status", "first_observed_ts", "last_observed_ts"} <= set(schema["required"])
+    [annotated] = annotate_lifecycle([_finding()], now=NOW, **_sections())
+    assert annotated.to_dict()["schema_version"] == 2
 
 
 # --- real collectors -> rules -> handler ----------------------------------------------

@@ -26,7 +26,8 @@
   ],
   "properties": {
     "schema_version": {
-      "const": 1
+      "const": 2,
+      "description": "Finding-record contract version: 2 = the M3.1c lifecycle fields (status, first_observed_ts, last_observed_ts) are part of the required shape, not optional extras. The envelope/snapshot schema_version is a separate number and stays 1."
     },
     "finding_id": {
       "type": "string",
