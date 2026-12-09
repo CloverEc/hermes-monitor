@@ -24,6 +24,7 @@ from dataclasses import dataclass
 from typing import Any, Final
 
 from .config import ThresholdsCfg
+from .evidence import join
 
 __all__ = [
     "FINDING_SCHEMA_VERSION",
@@ -284,7 +285,7 @@ def detect_n1(
     worker_value = _value(worker_env)
     workers = worker_value.get("workers", []) if worker_value else []
 
-    for worker in workers if isinstance(workers, list) else []:
+    for worker_index, worker in enumerate(workers if isinstance(workers, list) else []):
         if not isinstance(worker, dict):
             continue
         slug = str(worker.get("board") or "")
@@ -306,7 +307,10 @@ def detect_n1(
                             f"boards.{slug}.tasks.state",
                             tasks_env.get("state") if tasks_env else None,
                         ),
-                        (f"dispatch_guard.worker_processes.workers[{pid}]", worker),
+                        (
+                            f"dispatch_guard.worker_processes.value.workers[{worker_index}]",
+                            worker,
+                        ),
                     ],
                     reason=(
                         "board claims are unreachable/stale: host state unknown, so worker "
@@ -328,7 +332,10 @@ def detect_n1(
                     board=slug or None,
                     subject=subject,
                     evidence=[
-                        ("dispatch_guard.worker_processes.workers", worker),
+                        (
+                            f"dispatch_guard.worker_processes.value.workers[{worker_index}]",
+                            worker,
+                        ),
                     ],
                     reason="last_heartbeat_at missing: staleness cannot be computed",
                     now=now,
@@ -365,13 +372,15 @@ def detect_n1(
                 board=slug or None,
                 subject=subject,
                 evidence=[
-                    ("dispatch_guard.worker_processes.workers.alive", alive),
                     (
-                        "dispatch_guard.worker_processes.workers.last_heartbeat_at",
+                        f"dispatch_guard.worker_processes.value.workers[{worker_index}].alive",
+                        alive,
+                    ),
+                    (
+                        "dispatch_guard.worker_processes.value"
+                        f".workers[{worker_index}].last_heartbeat_at",
                         worker.get("last_heartbeat_at"),
                     ),
-                    ("computed.heartbeat_age_s", heartbeat_age),
-                    ("thresholds.heartbeat_stale_s", thresholds.heartbeat_stale_s),
                 ],
                 reason=reason,
                 now=now,
@@ -379,7 +388,7 @@ def detect_n1(
         )
 
     for slug, rows in by_board.items():
-        for row in rows:
+        for row_index, row in enumerate(rows):
             task_id = str(row.get("id") or "")
             expires = row.get("claim_expires")
             if not isinstance(expires, (int, float)) or isinstance(expires, bool):
@@ -397,8 +406,10 @@ def detect_n1(
                     board=slug,
                     subject=f"task:{task_id}",
                     evidence=[
-                        (f"boards.{slug}.tasks.rows[{task_id}].claim_expires", expires),
-                        ("computed.claim_expired_by_s", max(0, expired)),
+                        (
+                            f"boards.{slug}.tasks.value.rows[{row_index}].claim_expires",
+                            expires,
+                        ),
                     ],
                     reason=(
                         "claim_expires is in the past; the claim is reclaimable"
@@ -553,7 +564,7 @@ def detect_n2(
                 state="insufficient_evidence",
                 node=node,
                 subject="goals",
-                evidence=[("state.goals.state", goals.get("state"))],
+                evidence=[("goals.state", goals.get("state"))],
                 reason="goal state is unreachable/unknown: deadlines are not judged",
                 now=now,
             )
@@ -583,9 +594,8 @@ def detect_n2(
                         profile=row.get("profile"),
                         subject=subject,
                         evidence=[
-                            ("state.goals.rows.status", status),
-                            ("state.goals.rows.last_turn_age_s", age),
-                            ("thresholds.goal_stall_s", thresholds.goal_stall_s),
+                            (f"goals.value.rows[{goal_index}].status", status),
+                            (f"goals.value.rows[{goal_index}].last_turn_age_s", age),
                         ],
                         reason=reason,
                         now=now,
@@ -621,9 +631,7 @@ def detect_n2(
                         profile=row.get("profile"),
                         subject=subject,
                         evidence=[
-                            ("state.goals.rows.waiting_until_age_s", overdue),
-                            ("thresholds.barrier_grace_s", thresholds.barrier_grace_s),
-                            ("thresholds.barrier_wait_s", thresholds.barrier_wait_s),
+                            (f"goals.value.rows[{goal_index}].waiting_until_age_s", overdue),
                         ],
                         reason=reason,
                         now=now,
@@ -689,9 +697,12 @@ def detect_n2(
                                         row.get("consecutive_transport_failures"),
                                     ),
                                     (
-                                        "profiles.profiles.value.profiles"
-                                        f"[{active['index'] if active else 0}]"
-                                        ".active_sessions.age_s",
+                                        join(
+                                            "profiles.profiles.value.profiles",
+                                            active["index"] if active else 0,
+                                            "active_sessions",
+                                            "age_s",
+                                        ),
                                         active["age_s"] if active else None,
                                     ),
                                 ],
@@ -710,7 +721,7 @@ def detect_n2(
                 state="insufficient_evidence",
                 node=node,
                 subject="loops",
-                evidence=[("state.loops.state", loops.get("state"))],
+                evidence=[("loops.state", loops.get("state"))],
                 reason="loop state is unreachable/unknown: overdue deadlines are not judged",
                 now=now,
             )
@@ -737,8 +748,7 @@ def detect_n2(
                     profile=row.get("profile"),
                     subject=str(row.get("key") or "loop:?"),
                     evidence=[
-                        ("state.loops.rows.next_due_age_s", age),
-                        ("thresholds.goal_stall_s", thresholds.goal_stall_s),
+                        (f"loops.value.rows[{loop_index}].next_due_age_s", age),
                     ],
                     reason=reason,
                     now=now,
@@ -820,7 +830,7 @@ def detect_n2(
                 state="insufficient_evidence",
                 node=node,
                 subject="cron",
-                evidence=[("state.cron.state", cron.get("state"))],
+                evidence=[("cron.state", cron.get("state"))],
                 reason="cron state is unreachable/unknown: ticker silence is not judged",
                 now=now,
             )
@@ -885,7 +895,7 @@ def detect_n3(
     worker_value = _value(worker_env)
     workers = worker_value.get("workers", []) if worker_value else []
 
-    for worker in workers if isinstance(workers, list) else []:
+    for worker_index, worker in enumerate(workers if isinstance(workers, list) else []):
         if not isinstance(worker, dict) or worker.get("alive") is not True:
             continue
         slug = str(worker.get("board") or "")
@@ -935,9 +945,11 @@ def detect_n3(
                 board=slug,
                 subject=subject,
                 evidence=[
-                    (f"dispatch_guard.worker_processes.workers[{worker.get('pid')}].alive", True),
-                    (f"boards.{slug}.tasks.claimable_count", len(claimable)),
-                    (f"boards.{slug}.tasks.claimable_ids", [row.get("id") for row in claimable]),
+                    (
+                        f"dispatch_guard.worker_processes.value.workers[{worker_index}].alive",
+                        True,
+                    ),
+                    (f"boards.{slug}.tasks.value.total", len(rows)),
                 ],
                 reason=(
                     "live-probed worker on a board with zero legitimately claimable tasks"
@@ -991,7 +1003,7 @@ def detect_n3(
         )
     else:
         evidence_rows = claims_value.get("evidence", [])
-        for row in evidence_rows if isinstance(evidence_rows, list) else []:
+        for claim_index, row in enumerate(evidence_rows if isinstance(evidence_rows, list) else []):
             if not isinstance(row, dict):
                 continue
             claim_board = row.get("board")
@@ -1005,7 +1017,10 @@ def detect_n3(
                     board=claim_board,
                     subject=f"task:{row.get('task_id')}",
                     evidence=[
-                        ("dispatch_guard.claim_without_assign.evidence", row),
+                        (
+                            f"dispatch_guard.claim_without_assign.value.evidence[{claim_index}]",
+                            row,
+                        ),
                     ],
                     reason="claimed task has no preceding assigned event for that task",
                     now=now,
@@ -1098,14 +1113,16 @@ def detect_n4(
                 state="insufficient_evidence",
                 node=node,
                 subject="worktrees",
-                evidence=[("worktrees.status.state", worktrees.get("state"))],
+                evidence=[("worktrees.worktrees.state", worktrees.get("state"))],
                 reason="workspace scan unreadable: worktree integrity is not judged",
                 now=now,
             )
         )
         return findings
 
-    for board_row in value.get("boards", []) if isinstance(value.get("boards"), list) else []:
+    boards_raw = value.get("boards")
+    raw_boards: list[Any] = boards_raw if isinstance(boards_raw, list) else []
+    for board_index, board_row in enumerate(raw_boards):
         if not isinstance(board_row, dict):
             continue
         slug = str(board_row.get("board") or "")
@@ -1136,9 +1153,14 @@ def detect_n4(
                     board=slug,
                     subject=f"board:{slug}",
                     evidence=[
-                        ("worktrees.status.value.boards.workspaces_dir_exists", dir_exists),
                         (
-                            "worktrees.status.value.boards.task_workspaces.state",
+                            "worktrees.worktrees.value.boards"
+                            f"[{board_index}].workspaces_dir_exists",
+                            dir_exists,
+                        ),
+                        (
+                            "worktrees.worktrees.value.boards"
+                            f"[{board_index}].task_workspaces.state",
                             tw_env.get("state") if isinstance(tw_env, dict) else None,
                         ),
                     ],
@@ -1160,7 +1182,7 @@ def detect_n4(
             if isinstance(row.get("workspace_path"), str):
                 referenced.add(row["workspace_path"])
 
-        for workspace in workspaces:
+        for workspace_index, workspace in enumerate(workspaces):
             if not isinstance(workspace, dict):
                 continue
             path = str(workspace.get("path") or "")
@@ -1174,7 +1196,13 @@ def detect_n4(
                         node=node,
                         board=slug,
                         subject=f"worktree:{path}",
-                        evidence=[(f"boards.{slug}.workspaces.referenced", True)],
+                        evidence=[
+                            (
+                                "worktrees.worktrees.value.boards"
+                                f"[{board_index}].workspaces[{workspace_index}]",
+                                workspace,
+                            )
+                        ],
                         reason="",
                         now=now,
                     )
@@ -1190,9 +1218,16 @@ def detect_n4(
                         board=slug,
                         subject=f"worktree:{path}",
                         evidence=[
-                            (f"boards.{slug}.workspaces.path", path),
-                            (f"boards.{slug}.workspaces.exists", workspace.get("exists")),
-                            ("computed.referencing_tasks", sorted(referenced)),
+                            (
+                                "worktrees.worktrees.value.boards"
+                                f"[{board_index}].workspaces[{workspace_index}].path",
+                                path,
+                            ),
+                            (
+                                "worktrees.worktrees.value.boards"
+                                f"[{board_index}].workspaces[{workspace_index}].exists",
+                                workspace.get("exists"),
+                            ),
                         ],
                         reason=(
                             "workspace dir exists but no task or task_workspaces row references it"
@@ -1205,7 +1240,8 @@ def detect_n4(
             str(workspace.get("path")) for workspace in workspaces if isinstance(workspace, dict)
         }
         by_id = {str(row.get("id")): row for row in rows}
-        for tw_row in tw_rows or []:
+        row_index_by_id = {str(row.get("id")): index for index, row in enumerate(rows)}
+        for tw_index, tw_row in enumerate(tw_rows or []):
             task_id = str(tw_row.get("task_id") or "")
             tw_path = tw_row.get("workspace_path")
             task = by_id.get(task_id, {})
@@ -1221,7 +1257,13 @@ def detect_n4(
                             node=node,
                             board=slug,
                             subject=f"task:{task_id}",
-                            evidence=[(f"boards.{slug}.tasks.rows[{task_id}].status", status)],
+                            evidence=[
+                                (
+                                    f"boards.{slug}.tasks.value"
+                                    f".rows[{row_index_by_id.get(task_id, 0)}].status",
+                                    status,
+                                )
+                            ],
                             reason="",
                             now=now,
                         )
@@ -1238,9 +1280,17 @@ def detect_n4(
                     board=slug,
                     subject=f"task:{task_id}",
                     evidence=[
-                        (f"worktrees.task_workspaces.rows[{task_id}].workspace_path", tw_path),
-                        (f"boards.{slug}.tasks.rows[{task_id}].status", status),
-                        ("computed.path_in_workspace_scan", not missing),
+                        (
+                            "worktrees.worktrees.value.boards"
+                            f"[{board_index}].task_workspaces.value.rows"
+                            f"[{tw_index}].workspace_path",
+                            tw_path,
+                        ),
+                        (
+                            f"boards.{slug}.tasks.value"
+                            f".rows[{row_index_by_id.get(task_id, 0)}].status",
+                            status,
+                        ),
                     ],
                     reason=(
                         "live task's persisted workspace path no longer exists" if missing else ""
@@ -1259,7 +1309,12 @@ def detect_n4(
                     node=node,
                     board=slug,
                     subject=f"cleanup:{slug}",
-                    evidence=[(f"boards.{slug}.workspaces.count", len(workspaces))],
+                    evidence=[
+                        (
+                            f"worktrees.worktrees.value.boards[{board_index}].workspaces",
+                            len(workspaces),
+                        )
+                    ],
                     reason=(
                         "no last-good snapshot store: unexpected deletion cannot be told apart "
                         "from a healthy gc (DESIGN §5.8)"
@@ -1268,10 +1323,14 @@ def detect_n4(
                 )
             )
 
-        for repo in board_row.get("repos", []) if isinstance(board_row.get("repos"), list) else []:
+        repos_raw = board_row.get("repos")
+        raw_repos: list[Any] = repos_raw if isinstance(repos_raw, list) else []
+        for repo_index, repo in enumerate(raw_repos):
             if not isinstance(repo, dict):
                 continue
-            for entry in repo.get("registry", []) if isinstance(repo.get("registry"), list) else []:
+            registry_raw = repo.get("registry")
+            raw_registry: list[Any] = registry_raw if isinstance(registry_raw, list) else []
+            for entry_index, entry in enumerate(raw_registry):
                 if not isinstance(entry, dict) or entry.get("checkout_exists") is not False:
                     continue
                 findings.append(
@@ -1284,7 +1343,12 @@ def detect_n4(
                         board=slug,
                         subject=f"registry:{entry.get('name')}",
                         evidence=[
-                            ("worktrees.value.boards.repos.registry", entry),
+                            (
+                                "worktrees.worktrees.value.boards"
+                                f"[{board_index}].repos[{repo_index}]"
+                                f".registry[{entry_index}]",
+                                entry,
+                            ),
                         ],
                         reason=".git/worktrees registry entry points at a missing checkout",
                         now=now,

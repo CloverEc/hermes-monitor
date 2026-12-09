@@ -1,0 +1,383 @@
+"""Every finding's evidence paths must resolve inside the published snapshot document.
+
+CI guard for DESIGN §5.8 [RV-M2 M2-M6]: the evidence-path grammar is normative, so a
+finding that cites an invented root (``thresholds.*``, ``state.*``, ``computed.*``) or a
+list index that does not exist is a user-visible bug, not a cosmetic wart.
+"""
+
+from __future__ import annotations
+
+import ast
+import re
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+import hermes_fleetwatch.core.rules as rules
+from hermes_fleetwatch.core.config import ThresholdsCfg
+from hermes_fleetwatch.core.evidence import resolve
+from hermes_fleetwatch.core.rules import evaluate_findings
+
+NOW = 1_800_000_000
+
+
+def env(signal: str, value: Any = None, *, state: str = "ok") -> dict[str, Any]:
+    return {
+        "signal": signal,
+        "state": state,
+        "value": value,
+        "reason": "" if state == "ok" else "unreachable",
+        "code": None,
+        "read_at": NOW,
+        "source": "test",
+        "staleness_s": 0,
+        "schema_version": 1,
+    }
+
+
+def task(task_id: str, **extra: Any) -> dict[str, Any]:
+    row: dict[str, Any] = {
+        "id": task_id,
+        "status": "ready",
+        "assignee": None,
+        "block_kind": None,
+        "claim_lock": None,
+        "claim_expires": None,
+        "last_heartbeat_at": None,
+        "created_at": NOW - 90_000,
+        "workspace_path": f"/ws/{task_id}",
+    }
+    row.update(extra)
+    return row
+
+
+def rich_document() -> dict[str, Any]:
+    tasks = [
+        task("t1", claim_expires=NOW - 60),
+        task("t2", status="blocked", block_kind=None, created_at=NOW - 200_000),
+        task(
+            "t3",
+            status="running",
+            assignee="worker",
+            claim_lock="w1",
+            claim_expires=NOW + 600,
+            last_heartbeat_at=NOW - 99_999,
+        ),
+        task("t4", status="done", workspace_path="/ws/gone"),
+    ]
+    boards = {
+        "b1": {
+            "tasks": env(
+                "kanban.tasks",
+                {
+                    "rows": tasks,
+                    "total": len(tasks),
+                    "limit": 500,
+                    "truncated": False,
+                },
+            )
+        }
+    }
+    goals = env(
+        "state.goals",
+        {
+            "rows": [
+                {
+                    "key": "goal:g1",
+                    "session_id": "s1",
+                    "profile": "p1",
+                    "status": "active",
+                    "last_verdict": "continue",
+                    "last_turn_age_s": 5000,
+                    "waiting_until": None,
+                    "waiting_until_age_s": None,
+                    "consecutive_parse_failures": 0,
+                    "consecutive_transport_failures": 0,
+                },
+                {
+                    "key": "goal:g2",
+                    "session_id": "s2",
+                    "profile": "p1",
+                    "status": "waiting",
+                    "last_verdict": "continue",
+                    "last_turn_age_s": 1000,
+                    "waiting_until": NOW - 2000,
+                    "waiting_until_age_s": 2000,
+                    "consecutive_parse_failures": 0,
+                    "consecutive_transport_failures": 0,
+                },
+                {
+                    "key": "goal:g3",
+                    "session_id": "s3",
+                    "profile": "p1",
+                    "status": "waiting",
+                    "last_verdict": "continue",
+                    "last_turn_age_s": 10,
+                    "waiting_until": NOW - 2000,
+                    "waiting_until_age_s": 2000,
+                    "consecutive_parse_failures": 2,
+                    "consecutive_transport_failures": 0,
+                },
+            ]
+        },
+    )
+    loops = env(
+        "state.loops",
+        {
+            "rows": [
+                {
+                    "key": "loop:l1",
+                    "session_id": "s1",
+                    "profile": "p1",
+                    "status": "running",
+                    "next_due_age_s": 5000,
+                    "max_ticks": 3,
+                    "ticks_used": 3,
+                }
+            ]
+        },
+    )
+    cron = env(
+        "cron.status",
+        {
+            "cron": [
+                {
+                    "profile": "p1",
+                    "exists": True,
+                    "ticker_heartbeat": {"exists": True, "content_age_s": 99_999},
+                }
+            ]
+        },
+    )
+    dispatch_guard = {
+        "worker_processes": env(
+            "dispatch.worker_processes",
+            {
+                "workers": [
+                    {
+                        "board": "b1",
+                        "pid": 111,
+                        "alive": True,
+                        "last_heartbeat_at": NOW - 99_999,
+                    }
+                ]
+            },
+        ),
+        "claim_without_assign": env(
+            "dispatch.claim_without_assign",
+            {"evidence": [{"board": "b1", "task_id": "t1"}], "count": 1},
+        ),
+        "auto_decompose": env(
+            "dispatch.auto_decompose",
+            {"count": 1, "first_20": [{"task_id": "t1", "title": "x"}]},
+        ),
+    }
+    worktrees = {
+        "worktrees": env(
+            "worktrees.status",
+            {
+                "board_count": 1,
+                "boards": [
+                    {
+                        "board": "b1",
+                        "workspaces_dir": "/ws",
+                        "workspaces_dir_exists": True,
+                        "workspaces": [
+                            {
+                                "path": "/ws/t1",
+                                "exists": True,
+                                "name": "t1",
+                                "age_s": 10,
+                            },
+                            {
+                                "path": "/ws/orphan",
+                                "exists": True,
+                                "name": "orphan",
+                                "age_s": 10,
+                            },
+                        ],
+                        "task_workspaces": env(
+                            "worktrees.task_workspaces",
+                            {"rows": [{"task_id": "t4", "workspace_path": "/ws/gone"}]},
+                        ),
+                        "repos": [
+                            {
+                                "name": "repo",
+                                "registry": [
+                                    {
+                                        "name": "wt-a",
+                                        "checkout_exists": False,
+                                    }
+                                ],
+                            }
+                        ],
+                    }
+                ],
+            },
+        )
+    }
+    profiles = {
+        "profiles": env(
+            "profiles.status",
+            {
+                "profiles": [
+                    {
+                        "name": "p1",
+                        "active_sessions": {
+                            "session_ids": [],
+                            "age_s": 99_999,
+                            "activity": "idle",
+                            "error": None,
+                        },
+                    }
+                ],
+                "count": 1,
+            },
+        )
+    }
+    return {
+        "boards": boards,
+        "goals": goals,
+        "loops": loops,
+        "cron": cron,
+        "dispatch_guard": dispatch_guard,
+        "worktrees": worktrees,
+        "profiles": profiles,
+    }
+
+
+def run(document: dict[str, Any], *, previous: dict[str, Any] | None = None) -> list[Any]:
+    return evaluate_findings(
+        node="n1",
+        boards=document["boards"],
+        goals=document["goals"],
+        loops=document["loops"],
+        cron=document["cron"],
+        dispatch_guard=document["dispatch_guard"],
+        worktrees=document["worktrees"]["worktrees"],
+        thresholds=ThresholdsCfg(),
+        now=NOW,
+        previous_worktrees=previous,
+        profiles=document["profiles"],
+        poll_interval_s=60,
+    )
+
+
+def test_every_fixture_finding_evidence_path_resolves() -> None:
+    document = rich_document()
+    previous = {
+        "worktrees": env("worktrees.status", dict(document["worktrees"]["worktrees"]["value"]))
+    }
+    findings = [*run(document), *run(document, previous=previous)]
+    assert findings, "fixture produced no findings at all"
+    checked = 0
+    for finding in findings:
+        assert finding["evidence"], f"{finding['rule']} carries no evidence at all"
+        for entry in finding["evidence"]:
+            resolve(document, entry["path"])
+            checked += 1
+    assert checked > 40
+
+
+UNREADABLE_DOCUMENT = {
+    "boards": {
+        "b1": {
+            "tasks": env("kanban.tasks", None, state="unreachable"),
+        }
+    },
+    "goals": env("state.goals", None, state="unreachable"),
+    "loops": env("state.loops", None, state="unreachable"),
+    "cron": env("cron.status", None, state="unreachable"),
+    "dispatch_guard": {
+        "worker_processes": env("dispatch.worker_processes", None, state="unreachable"),
+        "claim_without_assign": env("dispatch.claim_without_assign", None, state="unreachable"),
+        "auto_decompose": env("dispatch.auto_decompose", None, state="unreachable"),
+    },
+    "worktrees": {"worktrees": env("worktrees.status", None, state="unreachable")},
+    "profiles": {
+        "profiles": env(
+            "profiles.status",
+            {"profiles": [{"name": "p1", "active_sessions": {"error": "unreadable"}}]},
+            state="unreachable",
+        )
+    },
+}
+
+
+def test_insufficient_evidence_paths_also_resolve() -> None:
+    document = UNREADABLE_DOCUMENT
+    findings = run(document)
+    assert findings
+    for finding in findings:
+        for entry in finding["evidence"]:
+            resolve(document, entry["path"])
+    assert {finding["state"] for finding in findings} <= {"insufficient_evidence", "ok"}, (
+        "unreadable inputs must never produce a firing finding"
+    )
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "thresholds.goal_stall_s",
+        "state.goals.rows.status",
+        "computed.heartbeat_age_s",
+        "goals.value.rows[99].status",
+        "boards.b1.tasks.rows[0].status",
+    ],
+)
+def test_grammar_rejects_the_old_offenders(bad: str) -> None:
+    document = rich_document()
+    with pytest.raises(KeyError):
+        resolve(document, bad)
+
+
+GRAMMAR = re.compile(r"^[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+(?:\[\d+\])*)*$")
+ALLOWED_ROOTS = {
+    "boards",
+    "goals",
+    "loops",
+    "cron",
+    "dispatch_guard",
+    "worktrees",
+    "profiles",
+}
+
+
+def test_rules_source_only_builds_grammar_paths() -> None:
+    """Cheap static guard: no literal evidence path may use an invented root."""
+
+    source = Path(rules.__file__).read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    seen = 0
+    for node in ast.walk(tree):
+        if not (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "_finding"
+        ):
+            continue
+        for keyword in node.keywords:
+            if keyword.arg != "evidence":
+                continue
+            for element in getattr(keyword.value, "elts", []):
+                if not (isinstance(element, ast.Tuple) and element.elts):
+                    continue
+                head = element.elts[0]
+                if isinstance(head, ast.Constant) and isinstance(head.value, str):
+                    parts = [head.value]
+                elif isinstance(head, ast.JoinedStr):
+                    parts = [
+                        value.value if isinstance(value, ast.Constant) else "0"
+                        for value in head.values
+                    ]
+                else:
+                    continue
+                rendered = "".join(str(part) for part in parts) or "x"
+                seen += 1
+                assert GRAMMAR.match(rendered), f"bad evidence grammar: {rendered!r}"
+                assert rendered.split(".")[0] in ALLOWED_ROOTS, (
+                    f"invented evidence root: {rendered!r}"
+                )
+    assert seen >= 40
