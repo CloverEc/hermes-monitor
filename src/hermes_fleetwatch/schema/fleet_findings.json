@@ -1,0 +1,48 @@
+{
+  "name": "fleet_findings",
+  "description": "M2a rule verdicts across the fleet (firing and insufficient_evidence by default), flattened with counts. This is the actionable subset of fleet_snapshot.findings.",
+  "inputSchema": {
+    "type": "object",
+    "properties": {
+      "all_findings": {
+        "type": "boolean",
+        "description": "Include findings whose verdict is ok (default false)."
+      },
+      "node": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "description": "Node name from config; omitted means every enabled node."
+      },
+      "limit": {
+        "anyOf": [
+          {
+            "type": "integer"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "minimum": 1,
+        "description": "Maximum findings returned, newest-first order preserved."
+      }
+    },
+    "required": [],
+    "additionalProperties": false
+  },
+  "outputSchema": {
+    "$ref": "core/envelope.schema.json"
+  },
+  "x-payload-keys": [
+    "findings",
+    "counts",
+    "total",
+    "truncated",
+    "all_findings"
+  ]
+}

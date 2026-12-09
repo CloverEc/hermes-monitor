@@ -209,13 +209,35 @@ class JournalCfg:
 
 @dataclass(frozen=True)
 class HttpCfg:
-    """Local listener for the MCP StreamableHTTP surface (DESIGN §6.4)."""
+    """Local listener for the MCP StreamableHTTP surface (DESIGN §6.2, §6.4).
 
+    ``enabled`` is false by default: stdio is the always-available transport and a
+    listening socket is opt-in. ``auth_env`` names the environment variable holding the
+    bearer token; the token itself is never written to config, logs or a file, and
+    ``auth.json`` is never read (§6.2). Binding a non-loopback ``host`` requires that
+    variable to be set — see ``hermes_fleetwatch.mcp_server.auth``.
+    """
+
+    enabled: bool = False
     host: str = "127.0.0.1"
-    port: int = 0
+    port: int = 8765
+    auth_env: str = "HERMES_FLEETWATCH_TOKEN"
+
+    def __post_init__(self) -> None:
+        if not 1 <= self.port <= 65535:
+            raise ConfigError(f"$.http.port must be 1-65535, got {self.port}")
+        if not self.host:
+            raise ConfigError("$.http.host must not be empty")
+        if not self.auth_env:
+            raise ConfigError("$.http.auth_env must not be empty")
 
     def to_dict(self) -> dict[str, Any]:
-        return {"host": self.host, "port": self.port}
+        return {
+            "enabled": self.enabled,
+            "host": self.host,
+            "port": self.port,
+            "auth_env": self.auth_env,
+        }
 
 
 @dataclass(frozen=True)
@@ -418,7 +440,7 @@ _RESOURCES_KEYS: Final = (
     "du_cache_ttl_s",
     "du_max_entries",
 )
-_HTTP_KEYS: Final = ("host", "port")
+_HTTP_KEYS: Final = ("enabled", "host", "port", "auth_env")
 _REDACTION_KEYS: Final = ("extra_patterns", "extra_patterns_file")
 _BOARD_KEYS: Final = ("include", "exclude")
 _SESSIONS_KEYS: Final = (
