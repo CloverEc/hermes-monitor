@@ -309,19 +309,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         _TRANSPORT_HTTP if (args.http or cfg.http.enabled) else _TRANSPORT_STDIO
     )
 
-    if args.check:
-        server = build_server(cfg, host=args.host, port=args.port)
-        summary = {
-            "server": "hermes-fleetwatch",
-            "version": __version__,
-            "transport": transport,
-            "homes": [str(home) for home in cfg.homes],
-            "tools": [item.name for item in _declared_tools(server)],
-        }
-        print(json.dumps(summary, indent=2))
-        return 0
-
+    plan: dict[str, object] = {}
+    auth: HttpAuth | None = None
     if transport == _TRANSPORT_HTTP:
+        # Resolve the listener policy even for --check: an operator must be able to see that a
+        # non-loopback, token-less or unacknowledged bind would be refused *before* serving.
         try:
             auth = resolve_http_auth(
                 args.host or cfg.http.host,
@@ -333,6 +325,28 @@ def main(argv: Sequence[str] | None = None) -> int:
         except HttpAuthError as exc:
             print(f"hermes-fleetwatch-mcp: {exc}", file=sys.stderr)
             return EXIT_CONFIG
+        plan = {
+            "host": auth.host,
+            "port": args.port or cfg.http.port,
+            "auth": "none" if auth.token is None else (args.auth_env or cfg.http.auth_env),
+        }
+
+    if args.check:
+        server = build_server(cfg, host=args.host, port=args.port)
+        summary = {
+            "server": "hermes-fleetwatch",
+            "version": __version__,
+            "transport": transport,
+            "homes": [str(home) for home in cfg.homes],
+            "tools": [item.name for item in _declared_tools(server)],
+        }
+        if plan:
+            summary["http"] = plan
+        print(json.dumps(summary, indent=2))
+        return 0
+
+    if transport == _TRANSPORT_HTTP:
+        assert auth is not None  # resolved above, shared with --check
         _serve_http(cfg, auth, args, tmp_root=None)
         return 0
 

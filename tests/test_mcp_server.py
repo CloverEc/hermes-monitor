@@ -286,6 +286,31 @@ def test_check_mode_prints_a_summary_without_serving(
     assert sorted(path.name for path in home.root.rglob("*")) == before
 
 
+def test_check_resolves_the_listener_policy_before_serving(
+    home: Home, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """``--check`` must fail on a listener that serving would refuse, and print the plan."""
+    monkeypatch.setenv("HERMES_FLEETWATCH_TOKEN", "s3cret")
+    base = ["--check", "--homes", str(home.root), "--transport", "streamable-http"]
+
+    assert server_mod.main([*base, "--host", "0.0.0.0"]) == 4
+    assert "i-know-this-is-public" in capsys.readouterr().err
+
+    assert server_mod.main([*base, "--host", "0.0.0.0", "--i-know-this-is-public"]) == 0
+    plan = json.loads(capsys.readouterr().out)["http"]
+    assert plan == {"host": "0.0.0.0", "port": 8765, "auth": "HERMES_FLEETWATCH_TOKEN"}
+
+    monkeypatch.delenv("HERMES_FLEETWATCH_TOKEN")
+    assert server_mod.main([*base, "--insecure"]) == 0
+    assert json.loads(capsys.readouterr().out)["http"]["auth"] == "none"
+    assert server_mod.main([*base, "--insecure", "--host", "0.0.0.0"]) == 4
+    assert "without a bearer token" in capsys.readouterr().err
+
+    # stdio needs no listener policy at all
+    assert server_mod.main(["--check", "--homes", str(home.root), "--transport", "stdio"]) == 0
+    assert "http" not in json.loads(capsys.readouterr().out)
+
+
 def test_http_from_config_dispatches_to_the_http_path(
     home: Home, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
