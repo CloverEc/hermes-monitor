@@ -12,8 +12,8 @@ for remote ones such as ChatGPT). Distributed as the Python package `hermes-flee
 repository, `hermes-monitor`.
 
 - **License:** MIT
-- **Status:** M3a session history landed (read-only `sessions` CLI group; §5.9 list/messages/search/relations with keyset cursors). The MCP server that exposes the same facade as tools is M3b.
-- **Python:** 3.10+ (stdlib only; no runtime dependencies)
+- **Status:** M3a session history landed (read-only `sessions` CLI group; §5.9 list/messages/search/relations with keyset cursors) and M3b ships the read-only MCP server (`hermes-fleetwatch-mcp`, optional `[mcp]` extra) over the same facade. The ChatGPT/Tunnel walkthrough is M3c.
+- **Python:** 3.10+ (base install stdlib only; the MCP server is the optional `[mcp]` extra)
 
 ## What it monitors
 
@@ -182,12 +182,66 @@ whole table; only `sessions list` walks its index, keyset-first. `relations` rep
 `async_delegations`, `resumable_subagents`, `worker_executions`) and never infers a link.
 Transcript text is untrusted data: it is quoted, never interpreted as instructions.
 
-## Quickstart — MCP server (arrives in M3b)
+## MCP server (M3b, read-only)
 
-Not yet available. The M3a core facade (`core.sessions.SessionsApi`, CLI `sessions` group) is
-what the server will call; M3b adds `hermes-fleetwatch-mcp` with stdio and StreamableHTTP
-transports and the `fleet_sessions`/`fleet_session_messages`/`fleet_session_search`/
-`fleet_session_relations` tool schemas already shipped in `src/hermes_fleetwatch/schema/`.
+`hermes-fleetwatch-mcp` serves the same read-only core to any MCP client (Claude Desktop,
+ChatGPT connectors, your own agent) over stdio or StreamableHTTP. It is an **optional
+extra** — the base install stays stdlib-only:
+
+```bash
+uv sync --extra mcp                 # or: pip install 'hermes-fleetwatch[mcp]'
+uv run --extra mcp hermes-fleetwatch-mcp --stdio --homes ~/.hermes
+python -m hermes_fleetwatch.mcp_server --stdio --homes ~/.hermes   # same server
+```
+
+| tool | what it returns |
+| --- | --- |
+| `fleet_snapshot` | one fleet document: nodes, gateway, profiles, goals, loops, cron, resources, findings |
+| `fleet_findings` | detection verdicts (`firing` / `insufficient_evidence` / `healthy`) |
+| `fleet_status` | the compact status summary the CLI prints |
+| `fleet_sessions` | paginated session list for one allow-listed profile |
+| `fleet_session_messages` | one session's messages (role/date filters, capped bodies) |
+| `fleet_session_search` | keyword search inside one session or one profile |
+| `fleet_session_relations` | the delegation/parent links the database actually records |
+
+Every reply is one DESIGN §3.2 envelope serialized as JSON text content. A domain outcome —
+`E_FORBIDDEN`, `E_CURSOR_INVALID`, `insufficient_evidence`, a `firing` verdict — comes back
+as a **result** with the code visible; MCP `isError` is reserved for a genuine internal
+failure, so a client never mistakes "the fleet is unhealthy" for "the tool broke".
+
+```jsonc
+// config: HTTP is opt-in, loopback by default
+{
+  "homes": ["~/.hermes"],
+  "sessions": { "allow_profiles": ["maint-lead"], "default_limit": 30, "max_limit": 100 },
+  "http": { "enabled": false, "host": "127.0.0.1", "port": 8765,
+            "auth_env": "HERMES_FLEETWATCH_TOKEN" }
+}
+```
+
+```bash
+# StreamableHTTP, bearer-token gated (401 on missing/wrong token)
+export HERMES_FLEETWATCH_TOKEN="$(openssl rand -hex 32)"
+uv run --extra mcp hermes-fleetwatch-mcp --transport streamable-http --port 8765 --homes ~/.hermes
+```
+
+Limits and guarantees:
+
+- stdio needs no token; the HTTP listener refuses to start without one unless it binds
+  loopback **and** `--insecure` is passed (local development only). A non-loopback bind needs
+  the token plus the explicit `--i-know-this-is-public` acknowledgement.
+- Same read-only tier as the CLI: `mode=ro` + `PRAGMA query_only`, a snapshot/copy when a
+  writer is live, never a write. `auth.json` is never read.
+- The session tools are subject to `sessions.allow_profiles` exactly like the CLI: a profile
+  outside the list returns `E_FORBIDDEN` with an empty `source`.
+- Tool output is re-redacted at the boundary (snapshot and findings text never passes through
+  the session façade), message bodies are capped, and transcript text is quoted as untrusted
+  data — it is never interpreted as instructions.
+- `--check` prints the resolved transport and tool list and exits without serving; exit code
+  `4` means the optional extra is not installed.
+
+A full ChatGPT/connector walkthrough is tracked for M3c — see
+[`docs/chatgpt-connect.md`](docs/chatgpt-connect.md).
 
 ## Quickstart — native plugin (arrives in M4)
 

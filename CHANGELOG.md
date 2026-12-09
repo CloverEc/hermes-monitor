@@ -177,9 +177,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     doubles, the entry-budget cap, symlink-loop and FIFO safety, unreadable-dir `partial`,
     in-memory cache TTL behaviour, config rejection, and the `sysctl` AST confinement.
 
+- **M3b — MCP server (DESIGN §6.2/§6.3).** The same read-only core behind a standard MCP
+  surface; the `mcp` SDK (>=1.9,<2) is an optional `[mcp]` extra, never a base dependency.
+  - `hermes_fleetwatch.mcp_server` — `hermes-fleetwatch-mcp` and
+    `python -m hermes_fleetwatch.mcp_server`. Without the extra the entry point exits `4`
+    with an install hint; `import hermes_fleetwatch.mcp_server` and every `core.*`/`plugin`
+    import stay SDK-free (CI runs the base matrix without the extra).
+  - 7 tools: `fleet_snapshot`, `fleet_findings`, `fleet_status` (existing collectors,
+    in-process, no subprocess) and `fleet_sessions`, `fleet_session_messages`,
+    `fleet_session_search`, `fleet_session_relations` (the M3a façade).
+  - Replies are the §3.2 envelope as JSON text content. Domain outcomes — `E_FORBIDDEN`,
+    `E_CURSOR_INVALID`, `insufficient_evidence`, firing verdicts — are results with the code
+    visible; `isError` is reserved for internal failures. Every emitted string is re-redacted
+    at the boundary (`core.redact`), because snapshot/findings text does not pass through the
+    session façade.
+  - Transports: stdio by default; StreamableHTTP via `--transport streamable-http` (`--http`),
+    `--host`/`--port` (default `127.0.0.1:8765`) and `--auth-env` (default
+    `HERMES_FLEETWATCH_TOKEN`). Bearer tokens compare with `hmac.compare_digest`; missing or
+    wrong → `401`. A non-loopback bind requires the token plus `--i-know-this-is-public`; an
+    unauthenticated listener is only possible on loopback with `--insecure`. `auth.json` is
+    never read and no write path is added.
+  - `core.config.HttpCfg` gains `enabled` (serve HTTP without a flag) and `auth_env`;
+    `--check` prints the resolved transport and the 7 tool names, exit `0`.
+  - `schema/fleet_snapshot.json` and `schema/fleet_findings.json` publish the two
+    whole-document tools; `fleet_snapshot` always emits one document shape (a single home is
+    wrapped in `nodes`).
+  - Tests: in-memory transport handshake (`mcp.shared.memory`) with no sockets, schema sync,
+    deny-as-result, redaction through the layer, limit-clamp echo, transport selection, the
+    HTTP auth matrix, and the base-env exit-4 guard. CI grows an `mcp` job.
+
 ### Changed
 
 - README status now reads "M1 complete pending review (core engine + collectors)".
+- README documents the MCP quickstart, the `http` config block and the read-only limits, and
+  `docs/chatgpt-connect.md` carries the M3c outline.
 
 ## [0.0.1] - 2026-12-09
 
