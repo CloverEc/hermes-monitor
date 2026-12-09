@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import fnmatch
 import json
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -28,9 +29,20 @@ __all__ = [
     "PollCfg",
     "RedactionCfg",
     "ResourcesCfg",
+    "SessionsCfg",
     "ThresholdsCfg",
+    "is_valid_profile_name",
     "load_json_file",
 ]
+
+#: Grammar of a profile directory name. The session layer re-uses it as a path-safety
+#: check, so a name that cannot be a single directory component can never be allowed.
+_PROFILE_NAME_RE: Final = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
+
+
+def is_valid_profile_name(name: str) -> bool:
+    """True when ``name`` is a legal single-component profile directory name."""
+    return bool(_PROFILE_NAME_RE.match(name))
 
 
 class ConfigError(ValueError):
@@ -221,6 +233,50 @@ class RedactionCfg:
 
 
 @dataclass(frozen=True)
+class SessionsCfg:
+    """Session-history read scope and budgets (DESIGN §5.9, §6.4, M3a).
+
+    ``allow_profiles`` is an **allowlist, empty by default**: a profile that is not
+    named here is never resolved to a path and never opened, so the four session tools
+    cannot reach a co-tenant's history by accident. Names are checked against the
+    profile-directory grammar at load time; a name that cannot be a directory can never
+    be allowed.
+    """
+
+    allow_profiles: tuple[str, ...] = ()
+    default_limit: int = 30
+    max_limit: int = 100
+    max_message_chars: int = 4000
+    response_budget_bytes: int = 65536
+
+    def __post_init__(self) -> None:
+        if not 1 <= self.default_limit <= self.max_limit:
+            raise ConfigError("$.sessions.default_limit must be >= 1 and <= max_limit")
+        #: DESIGN §5.9 rule 1 fixes the hard ceiling at 100; a config cannot raise it.
+        if not 1 <= self.max_limit <= 100:
+            raise ConfigError("$.sessions.max_limit must be between 1 and 100")
+        if not 1 <= self.max_message_chars <= 100_000:
+            raise ConfigError("$.sessions.max_message_chars must be between 1 and 100000")
+        if not 1024 <= self.response_budget_bytes <= 262_144:
+            raise ConfigError("$.sessions.response_budget_bytes must be between 1024 and 262144")
+        for name in self.allow_profiles:
+            if not is_valid_profile_name(name):
+                raise ConfigError(
+                    f"$.sessions.allow_profiles: {name!r} is not a valid profile name "
+                    "(letters, digits, '.', '_', '-'; must start alphanumeric)"
+                )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "allow_profiles": list(self.allow_profiles),
+            "default_limit": self.default_limit,
+            "max_limit": self.max_limit,
+            "max_message_chars": self.max_message_chars,
+            "response_budget_bytes": self.response_budget_bytes,
+        }
+
+
+@dataclass(frozen=True)
 class BoardScope:
     """Which kanban boards may be surfaced at all (DESIGN §6.4, RV-M1 R-B4-1).
 
@@ -255,6 +311,7 @@ class Config:
     journal: JournalCfg = field(default_factory=JournalCfg)
     http: HttpCfg = field(default_factory=HttpCfg)
     redaction: RedactionCfg = field(default_factory=RedactionCfg)
+    sessions: SessionsCfg = field(default_factory=SessionsCfg)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -267,6 +324,7 @@ class Config:
             "journal": self.journal.to_dict(),
             "http": self.http.to_dict(),
             "redaction": self.redaction.to_dict(),
+            "sessions": self.sessions.to_dict(),
         }
 
     def to_json(self, *, indent: int | None = None) -> str:
@@ -297,6 +355,7 @@ class Config:
             journal=_parse_section(JournalCfg, data.get("journal", {}), "journal"),
             http=_parse_section(HttpCfg, data.get("http", {}), "http"),
             redaction=_parse_section(RedactionCfg, data.get("redaction", {}), "redaction"),
+            sessions=_parse_section(SessionsCfg, data.get("sessions", {}), "sessions"),
         )
 
 
@@ -330,6 +389,7 @@ _CONFIG_KEYS: Final = (
     "journal",
     "http",
     "redaction",
+    "sessions",
 )
 _NODE_KEYS: Final = ("name", "ssh_user", "ssh_key", "enabled")
 _POLL_KEYS: Final = ("interval_s", "stale_factor", "ssh_timeout_s", "copy_small_max_bytes")
@@ -361,6 +421,13 @@ _RESOURCES_KEYS: Final = (
 _HTTP_KEYS: Final = ("host", "port")
 _REDACTION_KEYS: Final = ("extra_patterns", "extra_patterns_file")
 _BOARD_KEYS: Final = ("include", "exclude")
+_SESSIONS_KEYS: Final = (
+    "allow_profiles",
+    "default_limit",
+    "max_limit",
+    "max_message_chars",
+    "response_budget_bytes",
+)
 _SECTION_KEYS: Final = {
     "boards": _BOARD_KEYS,
     "poll": _POLL_KEYS,
@@ -369,9 +436,10 @@ _SECTION_KEYS: Final = {
     "journal": _JOURNAL_KEYS,
     "http": _HTTP_KEYS,
     "redaction": _REDACTION_KEYS,
+    "sessions": _SESSIONS_KEYS,
 }
 #: Fields whose value is a list/tuple rather than a scalar; validated separately.
-_LIST_FIELDS: Final = frozenset({"extra_patterns", "include", "exclude"})
+_LIST_FIELDS: Final = frozenset({"extra_patterns", "include", "exclude", "allow_profiles"})
 
 
 def _ensure_mapping(value: Any, path: str) -> Mapping[str, Any]:

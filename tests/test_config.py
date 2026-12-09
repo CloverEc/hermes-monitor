@@ -15,6 +15,7 @@ from hermes_fleetwatch.core.config import (
     NodeConfig,
     PollCfg,
     RedactionCfg,
+    SessionsCfg,
     ThresholdsCfg,
     load_json_file,
 )
@@ -56,6 +57,7 @@ def test_defaults_match_design() -> None:
     assert cfg.journal == JournalCfg()
     assert cfg.http == HttpCfg()
     assert cfg.redaction == RedactionCfg()
+    assert cfg.sessions == SessionsCfg()
     assert cfg.thresholds.resume_grace_polls == 2
     assert cfg.thresholds.orphan_retention_override_days is None
     assert cfg.thresholds.reclaim_storm_per_10min == 5
@@ -287,3 +289,71 @@ def test_boards_scope_rejects_bad_types() -> None:
         Config.from_mapping(minimal(boards={"include": [1]}))
     with pytest.raises(ConfigError):
         Config.from_mapping(minimal(boards={"surfaced": ["*"]}))
+
+
+# --- sessions (DESIGN §5.9, §6.4, M3a) ----------------------------------------------
+
+
+def test_sessions_defaults_match_design() -> None:
+    cfg = Config.from_mapping(minimal())
+    assert cfg.sessions.allow_profiles == ()
+    assert cfg.sessions.default_limit == 30
+    assert cfg.sessions.max_limit == 100
+    assert cfg.sessions.max_message_chars == 4000
+    assert cfg.sessions.response_budget_bytes == 65_536
+
+
+def test_sessions_allowlist_is_empty_by_default_so_nothing_is_readable() -> None:
+    # An empty allowlist must be a hard deny, never "all profiles".
+    cfg = Config.from_mapping(minimal())
+    assert "maint-lead" not in cfg.sessions.allow_profiles
+
+
+def test_sessions_section_parses_and_roundtrips() -> None:
+    cfg = Config.from_mapping(
+        minimal(
+            sessions={
+                "allow_profiles": ["maint-lead", "ops.2"],
+                "default_limit": 10,
+                "max_limit": 50,
+                "max_message_chars": 1000,
+                "response_budget_bytes": 8192,
+            }
+        )
+    )
+    assert cfg.sessions.allow_profiles == ("maint-lead", "ops.2")
+    assert cfg.sessions.default_limit == 10
+    assert cfg.sessions.to_dict() == {
+        "allow_profiles": ["maint-lead", "ops.2"],
+        "default_limit": 10,
+        "max_limit": 50,
+        "max_message_chars": 1000,
+        "response_budget_bytes": 8192,
+    }
+    json.dumps(cfg.to_dict())
+
+
+def test_sessions_max_limit_cannot_exceed_the_design_ceiling() -> None:
+    with pytest.raises(ConfigError, match=r"\$\.sessions\.max_limit"):
+        Config.from_mapping(minimal(sessions={"max_limit": 101}))
+
+
+def test_sessions_default_limit_must_not_exceed_max_limit() -> None:
+    with pytest.raises(ConfigError, match=r"default_limit"):
+        Config.from_mapping(minimal(sessions={"default_limit": 60, "max_limit": 50}))
+
+
+@pytest.mark.parametrize("bad", ["", "..", "../etc", "a/b", ".dot", "x" * 65, "sp ace"])
+def test_sessions_allow_profiles_rejects_unusable_names(bad: str) -> None:
+    with pytest.raises(ConfigError, match=r"allow_profiles"):
+        Config.from_mapping(minimal(sessions={"allow_profiles": [bad]}))
+
+
+def test_sessions_allow_profiles_must_be_a_list_of_strings() -> None:
+    with pytest.raises(ConfigError, match=r"allow_profiles"):
+        Config.from_mapping(minimal(sessions={"allow_profiles": "maint-lead"}))
+
+
+def test_sessions_rejects_unknown_keys() -> None:
+    with pytest.raises(ConfigError, match=r"unknown key"):
+        Config.from_mapping(minimal(sessions={"allow_profile": ["x"]}))
