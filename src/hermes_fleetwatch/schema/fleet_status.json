@@ -1,6 +1,6 @@
 {
  "name": "fleet_status",
- "description": "Per-node summary: gateway topology (§5.1), profile inventory, goal/loop/cron signals, dispatch-guard and worktree collection, exit status.",
+ "description": "Per-node summary: gateway topology (§5.1), profile inventory (rows list profile names and carry profiles_state — the profiles envelope's own state — so an empty list is never mistaken for a verified-empty directory), goal/loop/cron signals, dispatch-guard and worktree collection, exit status.",
  "inputSchema": {
   "type": "object",
   "properties": {

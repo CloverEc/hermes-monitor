@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import time
+from datetime import datetime
 from pathlib import Path
+
+import pytest
 
 from hermes_fleetwatch.core.config import Config
 from hermes_fleetwatch.core.logs import collect_logs
-from tests.fixtures import _fmt_ts, write_log
+from tests.fixtures import write_log
 
 
 def _cfg(home: Path) -> Config:
@@ -38,18 +41,40 @@ def test_groups_track_first_and_last_seen(home: Path) -> None:
         assert group["logger"]
 
 
-def test_identical_lines_dedupe_by_fingerprint(tmp_path: Path) -> None:
+def test_identical_lines_dedupe_by_fingerprint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     home = tmp_path / "h"
     log = home / "logs" / "errors.log"
-    now = int(time.time())
-    # Date-relative on purpose: collect_logs drops records outside its 24h window, so a
-    # hard-coded stamp silently expires the day after it is written.
-    line = f"{_fmt_ts(now - 60)} ERROR [s] hermes.auth: 401 token expired"
+    line = "2026-12-09 00:00:00,000 ERROR [s] hermes.auth: 401 token expired"
     write_log(log, [line, line, line])
-    logs = collect_logs(home, _cfg(home), now=now)
+    # The 24h window in core.logs is measured back from ``now`` (since = now - 86_400).
+    # Pin that clock ten seconds past the record's own local-time timestamp (the same
+    # parse logs.py uses) so the hard-coded 2026-12-09 line can never age out of the
+    # window — on/after 2026-12-10 the real clock pushed it outside and this test went
+    # red. Monkeypatch restores the real clock after the test, so there is no global
+    # pollution; the dedupe assertions below are unchanged.
+    frozen = int(datetime(2026, 12, 9, 0, 0, 10).astimezone().timestamp())
+    monkeypatch.setattr(time, "time", lambda: float(frozen))
+    logs = collect_logs(home, _cfg(home), now=int(time.time()))
     assert logs["anomalies"]["value"]["occurrence_count"] == 3
     assert len(logs["anomalies"]["value"]["groups"]) == 1
     assert logs["anomalies"]["value"]["groups"][0]["count"] == 3
+
+
+def test_line_just_outside_window_is_not_deduped(tmp_path: Path) -> None:
+    from tests.fixtures import _fmt_ts
+
+    home = tmp_path / "h"
+    log = home / "logs" / "errors.log"
+    # ``now`` is fixed; a record one second past the 24h window (ts < now - 86_400) is
+    # filtered before dedupe, so three identical just-outside lines contribute nothing.
+    now = int(datetime(2026, 12, 9, 12, 0, 0).astimezone().timestamp())
+    line = f"{_fmt_ts(now - 86_400 - 1)} ERROR [s] hermes.auth: 401 token expired"
+    write_log(log, [line, line, line])
+    logs = collect_logs(home, _cfg(home), now=now)
+    assert logs["anomalies"]["value"]["occurrence_count"] == 0
+    assert logs["anomalies"]["value"]["groups"] == []
 
 
 def test_logger_allowlist_filters_noise(tmp_path: Path) -> None:
@@ -102,6 +127,8 @@ def test_gateway_log_is_scanned(home: Path) -> None:
 
 def test_since_window_excludes_old_records(tmp_path: Path) -> None:
     home = tmp_path / "h"
+    from tests.fixtures import _fmt_ts
+
     now = int(time.time())
     write_log(
         home / "logs" / "errors.log",
