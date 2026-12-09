@@ -1481,6 +1481,33 @@ def test_m2m3_spawn_failed_streak_resets_after_a_later_event() -> None:
     assert by_rule(found, "spawn_failed")[0].state == "ok"
 
 
+def test_m2m3_spawn_failed_streak_uses_the_real_guard_vocabulary() -> None:
+    # Upstream never appends a ``spawn_failed`` event: spawn failures surface as
+    # ``respawn_guarded`` (guard refused) / ``gave_up`` (terminal). They must count.
+    found = detect_n3(
+        node="n1",
+        boards={"b1": board([], events=events("respawn_guarded", "gave_up"))},
+        dispatch_guard=dispatch([]),
+        thresholds=TH,
+        now=NOW,
+    )
+    spawn = by_rule(found, "spawn_failed")[0]
+    assert spawn.state == "firing"
+    assert "respawn_guarded" in spawn.reason
+
+
+def test_m2m3_spawn_failed_streak_ignores_failures_outside_the_window() -> None:
+    rows = events("respawn_guarded", "respawn_guarded", base=NOW - 86_400)
+    found = detect_n3(
+        node="n1",
+        boards={"b1": board([], events=rows)},
+        dispatch_guard=dispatch([]),
+        thresholds=TH,
+        now=NOW,
+    )
+    assert by_rule(found, "spawn_failed")[0].state == "ok"
+
+
 def test_m2m3_reclaim_storm_is_insufficient_when_events_unreadable() -> None:
     broken = board([], state="unreachable")
     found = detect_n3(

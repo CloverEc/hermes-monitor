@@ -1329,6 +1329,16 @@ DRIFT_EXPECTED_DEFAULTS: Final[dict[str, bool]] = {
 RECLAIM_STORM_WINDOW_S: Final = 600
 #: DESIGN §5.5: floor of the missed-run reclaim window (2 h).
 RECLAIM_WINDOW_FLOOR_S: Final = 7200
+#: Upstream dispatch-guard vocabulary (hermes_cli/kanban_db_dispatch.py, verified
+#: 2026-12-09): ``spawn_failed`` is a ``task_runs.outcome``, never a ``task_events``
+#: kind. What the dispatcher actually appends is ``respawn_guarded`` (guard refused a
+#: respawn during a failure/rate-limit cooldown) and ``gave_up`` (terminal after
+#: ``failure_limit``). Treat all of them as spawn failures; ``spawn_failed`` stays
+#: accepted as an alias so DESIGN's wording and older DBs keep working.
+SPAWN_FAILURE_EVENT_KINDS: Final = frozenset({"spawn_failed", "respawn_guarded", "gave_up"})
+#: A streak only means "the dispatcher is flailing now": the newest failure must sit
+#: inside one reclaim window (the dispatcher ticks every 60 s).
+SPAWN_FAILURE_WINDOW_S: Final = RECLAIM_STORM_WINDOW_S
 
 
 def _detect_dispatch_config_drift(
@@ -1495,8 +1505,10 @@ def _detect_dispatch_events(
         )
 
         streak: list[tuple[int, dict[str, Any]]] = []
-        for _created_at, index, row in reversed(stamped):
-            if row.get("kind") != "spawn_failed":
+        for created_at, index, row in reversed(stamped):
+            if row.get("kind") not in SPAWN_FAILURE_EVENT_KINDS:
+                break
+            if now - created_at > SPAWN_FAILURE_WINDOW_S:
                 break
             streak.append((index, row))
             if len(streak) >= limit:
@@ -1517,8 +1529,10 @@ def _detect_dispatch_events(
                 ]
                 or [(f"boards.{slug}.events.value.total", env_value.get("total"))],
                 reason=(
-                    f"{len(streak)} consecutive spawn_failed events "
-                    f"(failure_limit {limit}): the dispatcher is flailing"
+                    f"{len(streak)} consecutive spawn-failure events "
+                    f"({', '.join(sorted({str(row.get('kind')) for _, row in streak}))}) "
+                    f"in the last {SPAWN_FAILURE_WINDOW_S}s (failure_limit {limit}): "
+                    "the dispatcher is flailing"
                     if firing_streak
                     else ""
                 ),
