@@ -274,10 +274,46 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **M3.1c (FM-31c) — findings carry a lifecycle status and an observation window.** Every
+  finding from `evaluate_findings` / `fleet_findings` now has `status`
+  (`ongoing` | `resolved` | `indeterminate`), `first_observed_ts` and `last_observed_ts`.
+  `ongoing` means the condition evaluates true now; `resolved` means it is false now *and*
+  every collector signal feeding that rule reports coverage `ok`/`empty`, so the absence is
+  trustworthy; `indeterminate` covers an unreachable/unknown/stale section, an errored
+  evaluation, or a rule with no declared coverage contract — it is never a silent "clear".
+  The window is probed from timestamps the cited evidence already carries
+  (`last_heartbeat_at`, `created_at`, `last_turn_at`, the precomputed `*_age_s` fields, …)
+  and stays `null` when unsourced: no estimate, and **no new state store** — the monitor
+  still writes nothing under `HERMES_HOME`. Resolved rows stay listed (no-evidence-deletion
+  rule) and are ordered last so a `limit` cap reaches cleared history first; rows cut by the
+  cap stay tallied in `counts` and are flagged by `truncated`, so the cap is never silent.
+  Contract table + per-family evidence mapping: `docs/findings-lifecycle.md`; additive
+  schema in `schema/core/finding.schema.json`, `schema/fleet_findings.json`.
+- **M3.1c finding records are a v2 contract.** `FINDING_SCHEMA_VERSION` and
+  `schema/core/finding.schema.json` now say `schema_version: 2`, because `status`,
+  `first_observed_ts` and `last_observed_ts` are part of the required finding shape rather
+  than optional extras on a v1 record — the number a consumer reads now actually predicts
+  the shape it gets. Still pre-0.1, so this is a label correction, not a breaking release;
+  the envelope/snapshot `schema_version` (1) is a different contract and is unchanged.
+- **Blind spots stay in the default `fleet_findings` view.** A rule that evaluates `ok` over
+  partial coverage is `indeterminate`, and hiding it behind `all_findings` made the status
+  unusable: without the flag a consumer could not tell "nothing wrong" from "nobody could
+  look". Every lifecycle status is now returned by default (ongoing → indeterminate →
+  resolved); `all_findings` stays in the response as a compatibility echo.
+- **A partial read can no longer report `resolved` (issue #11, lifecycle side).** A collector
+  could return `ok` after *excluding* an input: `collect_state` when one `state.db` was
+  unreadable, `collect_cron` when a `cron/` directory could not be listed (`Path.is_dir`
+  cannot tell "not installed" from "permission denied"). Absence proved on a subset is not
+  absence, so those envelopes carry an additive `excluded_sources` count (the state
+  vocabulary is unchanged) and `RULE_COVERAGE` evaluation requires it to be zero: the verdict
+  stays `ok`, the lifecycle status becomes `indeterminate` instead of `resolved`. Unreadable
+  cron directories are no longer reported as `absent`, and a home whose cron dirs are all
+  unreadable reports `unreachable` rather than `empty`. Making the *envelopes themselves*
+  degrade on a partial read remains open in issue #11.
 - README status now reads "M1 complete pending review (core engine + collectors)".
 - README documents the MCP quickstart, the `http` config block and the read-only limits, and
   `docs/chatgpt-connect.md` replaces the M3c outline with the tunnel walkthrough.
-- **Tests: 726** (654 without the `mcp` extra).
+- **Tests: 794** (696 without the `mcp` extra).
 
 ### Fixed
 
