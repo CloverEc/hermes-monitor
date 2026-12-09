@@ -121,7 +121,7 @@ def envelope(
             state: the envelope vocabulary stays ``ok``/``empty``/``stale``/
             ``unreachable``/``unknown``. It exists so a consumer can tell a
             complete ``ok`` read from an ``ok`` read over a subset — absence proved on a
-            subset does not prove absence overall (issue #10).
+            subset does not prove absence overall (issue #11).
 
     Raises:
         ValueError: If ``state`` is unknown, ``code`` is not part of the published

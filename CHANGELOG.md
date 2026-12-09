@@ -300,7 +300,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   unusable: without the flag a consumer could not tell "nothing wrong" from "nobody could
   look". Every lifecycle status is now returned by default (ongoing → indeterminate →
   resolved); `all_findings` stays in the response as a compatibility echo.
-- **A partial read can no longer report `resolved` (issue #10, lifecycle side).** A collector
+- **A partial read can no longer report `resolved` (issue #11, lifecycle side).** A collector
   could return `ok` after *excluding* an input: `collect_state` when one `state.db` was
   unreadable, `collect_cron` when a `cron/` directory could not be listed (`Path.is_dir`
   cannot tell "not installed" from "permission denied"). Absence proved on a subset is not
@@ -309,7 +309,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   stays `ok`, the lifecycle status becomes `indeterminate` instead of `resolved`. Unreadable
   cron directories are no longer reported as `absent`, and a home whose cron dirs are all
   unreadable reports `unreachable` rather than `empty`. Making the *envelopes themselves*
-  degrade on a partial read remains open in issue #10.
+  degrade on a partial read remains open in issue #11.
 - README status now reads "M1 complete pending review (core engine + collectors)".
 - README documents the MCP quickstart, the `http` config block and the read-only limits, and
   `docs/chatgpt-connect.md` replaces the M3c outline with the tunnel walkthrough.

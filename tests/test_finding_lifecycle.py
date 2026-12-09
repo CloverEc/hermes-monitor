@@ -473,7 +473,7 @@ def test_limit_cap_bounds_the_response_payload(lifecycle_doc: Config) -> None:
     assert len(json.dumps(capped)) < len(json.dumps(full))
 
 
-# --- partial coverage must not report resolved (F4, issue #10) --------------------------
+# --- partial coverage must not report resolved (F4, issue #11) --------------------------
 
 
 def test_unreadable_state_db_turns_resolved_into_indeterminate(tmp_path: Path) -> None:
@@ -481,7 +481,7 @@ def test_unreadable_state_db_turns_resolved_into_indeterminate(tmp_path: Path) -
 
     The goals envelope stays ``ok`` — root and ``maint`` were read fine — but it carries
     ``excluded_sources``, so the absence of the stalled goal is unproven for the excluded
-    profile. Reporting ``resolved`` there is the false-resolved leak from issue #10.
+    profile. Reporting ``resolved`` there is the false-resolved leak from issue #11.
     """
     now = NOW
     home = build_hermes_home(tmp_path, now=now)

@@ -79,7 +79,7 @@
     "excluded_sources": {
       "type": "integer",
       "minimum": 0,
-      "description": "How many inputs the collector had to skip while still returning a value (M3.1c F4, issue #10). Omitted when zero. This does not change the state vocabulary: an `ok` envelope with `excluded_sources > 0` read only a subset of its sources, so absence proved there is not absence overall."
+      "description": "How many inputs the collector had to skip while still returning a value (M3.1c F4, issue #11). Omitted when zero. This does not change the state vocabulary: an `ok` envelope with `excluded_sources > 0` read only a subset of its sources, so absence proved there is not absence overall."
     }
   },
   "allOf": [

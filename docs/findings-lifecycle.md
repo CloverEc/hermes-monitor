@@ -38,7 +38,7 @@ all about a `cron/` directory it could not list, because `Path.is_dir` cannot di
 "not installed" from "permission denied". Absence proved on a subset is not absence, so those
 envelopes now carry `excluded_sources` (an additive envelope field; the state vocabulary is
 unchanged) and the lifecycle gate treats them as untrusted: the verdict stays `ok`, the
-`status` becomes `indeterminate`. This is the lifecycle-side guard for issue #10; making the
+`status` becomes `indeterminate`. This is the lifecycle-side guard for issue #11; making the
 *envelopes themselves* degrade (`stale`/`unreachable` on a partial read) remains open there.
 
 The feeding-signal contract per rule lives in `core.rules.RULE_COVERAGE`, and the shape is

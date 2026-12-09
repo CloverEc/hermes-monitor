@@ -325,7 +325,7 @@ def collect_cron(
     # DESIGN §3.2 optional-artifact rule (M1d F2): cron is not installed on every
     # profile, so an absent cron dir or jobs.json is a skippable, never unreachable.
     # An *unreadable* dir is not absent, though: it is counted as an excluded source so
-    # the same envelope cannot be read as proof that no cron jobs exist (F4, issue #10).
+    # the same envelope cannot be read as proof that no cron jobs exist (F4, issue #11).
     absent = [
         row["profile"]
         for row in rows
@@ -400,7 +400,7 @@ def _cron_row(
     # ``Path.is_dir`` swallows OSError, so a permission-denied path can look missing, and a
     # mode-000 directory still stats fine through its parent. Probe both ways to tell
     # "not installed" (optional artifact, DESIGN §3.2) from "installed but unlistable"
-    # (F4, issue #10): the latter must not be reported as ``absent``, because absence there
+    # (F4, issue #11): the latter must not be reported as ``absent``, because absence there
     # is unproven.
     if exists:
         try:
@@ -709,7 +709,7 @@ def _aggregate(
         source=source,
         reason=reason,
         read_at=read_at,
-        # F4 / issue #10: this is a *partial* read. The state stays ``ok`` (the rows that
+        # F4 / issue #11: this is a *partial* read. The state stays ``ok`` (the rows that
         # were read are still good) but the exclusion is now machine-readable, so a
         # lifecycle consumer cannot mistake "absent from the subset I could read" for
         # "absent".

@@ -445,7 +445,7 @@ def _coverage_ok(finding: Finding, sections: Mapping[str, Any]) -> bool:
     ``excluded_sources > 0`` means the collector returned a value over a subset of its
     inputs (an unreadable ``state.db``, an unlistable cron dir). The state vocabulary is
     unchanged — the envelope is still ``ok`` — but absence proved on a subset is not
-    absence, so the lifecycle gate treats that envelope as untrusted (F4, issue #10).
+    absence, so the lifecycle gate treats that envelope as untrusted (F4, issue #11).
     """
     envelopes = _coverage_envelopes(finding.rule, finding.board, sections)
     if not envelopes:
