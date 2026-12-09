@@ -22,6 +22,13 @@ TOOLS = (
     "fleet_worktrees",
 )
 
+#: M3b whole-document tools exposed by the MCP server (§6.2). They read the fleet as one
+#: document, so they take no node/board/since/limit quartet.
+MCP_DOC_TOOLS = (
+    "fleet_snapshot",
+    "fleet_findings",
+)
+
 #: M3a session-history tools (DESIGN §5.9). They are profile-scoped rather than
 #: node/board-scoped, so they declare their own required parameters.
 SESSION_TOOLS = (
@@ -37,14 +44,16 @@ def _load(name: str) -> dict:
 
 
 def test_exactly_the_tool_list_exists() -> None:
-    assert {path.stem for path in SCHEMA_DIR.glob("*.json")} == set(TOOLS) | set(SESSION_TOOLS)
+    assert {path.stem for path in SCHEMA_DIR.glob("*.json")} == set(TOOLS) | set(
+        SESSION_TOOLS
+    ) | set(MCP_DOC_TOOLS)
 
 
 def test_envelope_schema_exists() -> None:
     assert (SCHEMA_DIR / "core" / "envelope.schema.json").is_file()
 
 
-@pytest.mark.parametrize("name", TOOLS + SESSION_TOOLS)
+@pytest.mark.parametrize("name", TOOLS + SESSION_TOOLS + MCP_DOC_TOOLS)
 def test_tool_schema_parses(name: str) -> None:
     doc = _load(name)
     assert doc["name"] == name
@@ -59,12 +68,12 @@ def test_tool_schema_declares_common_params(name: str) -> None:
         assert param in props
 
 
-@pytest.mark.parametrize("name", TOOLS + SESSION_TOOLS)
+@pytest.mark.parametrize("name", TOOLS + SESSION_TOOLS + MCP_DOC_TOOLS)
 def test_tool_output_schema_refs_envelope(name: str) -> None:
     assert _load(name)["outputSchema"] == {"$ref": "core/envelope.schema.json"}
 
 
-@pytest.mark.parametrize("name", TOOLS + SESSION_TOOLS)
+@pytest.mark.parametrize("name", TOOLS + SESSION_TOOLS + MCP_DOC_TOOLS)
 def test_tool_payload_keys_documented(name: str) -> None:
     doc = _load(name)
     assert doc["x-payload-keys"]

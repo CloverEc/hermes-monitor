@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+import textwrap
 import zipfile
 from pathlib import Path
 
@@ -18,7 +19,6 @@ from hermes_fleetwatch.core import (
     envelope,
     legal_states,
 )
-from hermes_fleetwatch.mcp_server.cli import EXIT_NOT_IMPLEMENTED, main_stub
 from hermes_fleetwatch.shim import _envelope as shim_envelope
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -173,11 +173,41 @@ def test_cli_refuses_without_homes(capsys: pytest.CaptureFixture[str]) -> None:
     assert "a subcommand is required" in captured.err
 
 
-def test_mcp_stub_exits_2(capsys: pytest.CaptureFixture[str]) -> None:
-    assert main_stub([]) == EXIT_NOT_IMPLEMENTED == 2
-    payload = json.loads(capsys.readouterr().out)
-    assert payload["signal"] == "mcp"
-    assert payload["state"] == "unknown"
+def test_mcp_console_script_fails_actionably_without_the_extra() -> None:
+    """Base installs must get an install hint, not a traceback or a fake healthy server.
+
+    The ``mcp`` extra is optional (§6.2): core, CLI and plugin stay stdlib-only, so the
+    entry point has to degrade by itself. ``sys.meta_path`` is blocked rather than relying on
+    the CI environment happening to lack the SDK, because the MCP job *does* install it.
+    """
+    blocker = textwrap.dedent(
+        """
+        import sys
+        from importlib.abc import MetaPathFinder
+
+        class BlockMcp(MetaPathFinder):
+            def find_spec(self, name, path=None, target=None):
+                if name == "mcp" or name.startswith("mcp."):
+                    raise ImportError("mcp is not installed")
+                return None
+
+        sys.meta_path.insert(0, BlockMcp())
+        from hermes_fleetwatch.mcp_server import EXIT_MISSING_EXTRA, main
+
+        sys.exit(main(["--homes", "."]))
+        """
+    )
+    run = subprocess.run(
+        [sys.executable, "-c", blocker],
+        capture_output=True,
+        text=True,
+        check=False,
+        cwd=str(REPO_ROOT),
+        timeout=120,
+    )
+    assert run.returncode == 4, run.stderr
+    assert "hermes-fleetwatch-mcp" in run.stderr
+    assert "[mcp]" in run.stderr
 
 
 def test_zipapp_builds_and_runs(tmp_path: Path) -> None:
