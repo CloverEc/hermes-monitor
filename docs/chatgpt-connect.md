@@ -223,7 +223,7 @@ not `~/.hermes/fleetwatch.json`.
 | symptom | cause | fix |
 | --- | --- | --- |
 | `rc 4` from the launcher | the `[mcp]` extra is not installed | `uv sync --extra mcp` |
-| `rc 5`, "refusing to ..." | config/listener refusal: no token on a non-loopback bind, or no `--i-know-this-is-public` | follow the message; keep the bind on `127.0.0.1` for tunnel use |
+| `rc 5`, "refusing to ..." | a *start* was refused for policy: no token, or a non-loopback bind without `--i-know-this-is-public` | follow the message; keep the bind on `127.0.0.1` for tunnel use. `--check` never fails on this — it prints `"would_start": false` and the refusal so you can see it before serving |
 | tunnel does not appear in ChatGPT | tunnel not associated with the workspace, or missing Tunnels Read + Use | Platform tunnel settings → associations; ask the org owner for the role |
 | ChatGPT shows tools but every call fails | `tunnel-client run` is not up, or points at the wrong URL/profile | `tunnel-client doctor --profile fleetwatch --explain`, check `/ui` |
 | `401` from `curl` against the port | expected: bearer required unless `--insecure` | send `Authorization: Bearer $HERMES_FLEETWATCH_TOKEN`, or use the tunnel |

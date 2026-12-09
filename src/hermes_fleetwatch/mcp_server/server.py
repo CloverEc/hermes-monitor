@@ -23,7 +23,7 @@ import inspect
 import json
 import os
 import sys
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, Final, Literal
 
@@ -375,11 +375,18 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     return args
 
 
-def main(argv: Sequence[str] | None = None) -> int:
-    """Entry point for ``hermes-fleetwatch-mcp`` and ``python -m hermes_fleetwatch.mcp_server``."""
+def main(argv: Sequence[str] | None = None, *, environ: Mapping[str, str] | None = None) -> int:
+    """Entry point for ``hermes-fleetwatch-mcp`` and ``python -m hermes_fleetwatch.mcp_server``.
+
+    ``environ`` exists for tests and embedders: everything this launcher decides from the
+    environment (``HERMES_FLEETWATCH_CONFIG``, the bearer token, ``HOME`` for ``~`` paths) is
+    read from that mapping, defaulting to :data:`os.environ`. A documented-command test can then
+    pin the environment instead of inheriting the developer's or the runner's shell.
+    """
     args = _parse_args(argv)
+    env = dict(os.environ if environ is None else environ)
     try:
-        cfg = _config_from_args(args)
+        cfg = _config_from_args(args, env)
     except ConfigError as exc:
         print(f"hermes-fleetwatch-mcp: config error: {exc}", file=sys.stderr)
         return EXIT_CONFIG
@@ -394,24 +401,37 @@ def main(argv: Sequence[str] | None = None) -> int:
     plan: dict[str, object] = {}
     auth: HttpAuth | None = None
     if transport == _TRANSPORT_HTTP:
-        # Resolve the listener policy even for --check: an operator must be able to see that a
-        # non-loopback, token-less or unacknowledged bind would be refused *before* serving.
+        # Resolve the listener policy for both paths, but do not turn a start-up precondition
+        # into a check failure: ``--check`` validates configuration and the tool inventory and
+        # opens no socket, so "no token in this environment" is something to report
+        # (would_start: false + refusal) rather than a reason to exit non-zero. Starting still
+        # refuses with EXIT_CONFIG, which is what wraps the `if not args.check` below.
         try:
             auth = resolve_http_auth(
                 args.host or cfg.http.host,
                 args.auth_env or cfg.http.auth_env,
                 insecure=bool(args.insecure),
                 allow_public=bool(args.allow_public),
-                environ=dict(os.environ),
+                environ=env,
             )
         except HttpAuthError as exc:
-            print(f"hermes-fleetwatch-mcp: {exc}", file=sys.stderr)
-            return EXIT_CONFIG
-        plan = {
-            "host": auth.host,
-            "port": args.port or cfg.http.port,
-            "auth": "none" if auth.token is None else (args.auth_env or cfg.http.auth_env),
-        }
+            if not args.check:
+                print(f"hermes-fleetwatch-mcp: {exc}", file=sys.stderr)
+                return EXIT_CONFIG
+            plan = {
+                "host": args.host or cfg.http.host,
+                "port": args.port if args.port is not None else cfg.http.port,
+                "auth": None,
+                "would_start": False,
+                "refusal": str(exc),
+            }
+        else:
+            plan = {
+                "host": auth.host,
+                "port": args.port if args.port is not None else cfg.http.port,
+                "auth": "none" if auth.token is None else (args.auth_env or cfg.http.auth_env),
+                "would_start": True,
+            }
 
     if args.check:
         server = build_server(cfg, host=args.host, port=args.port)
@@ -436,11 +456,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     return 0
 
 
-def _config_from_args(args: argparse.Namespace) -> Config:
+def _config_from_args(args: argparse.Namespace, env: Mapping[str, str]) -> Config:
     """Same rule as the CLI: an explicit config file or ``--homes``; never a guess."""
     if args.config and args.homes:
         raise ConfigError("--config and --homes are mutually exclusive")
-    configured = args.config or os.environ.get("HERMES_FLEETWATCH_CONFIG")
+    configured = args.config or env.get("HERMES_FLEETWATCH_CONFIG")
     if configured:
         cfg = load_json_file(Path(configured).expanduser())
     elif args.homes:

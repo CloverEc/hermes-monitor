@@ -219,6 +219,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     and `board`/`limit` on `fleet_status` (both echoed in `value.filters`). `fleet_status`
     declares no `since`: it reads the present, so a window would be a lie, and DESIGN §3.2 has
     no code for "your snapshot is too old".
+  - **`--check` reports a refused listener instead of failing on it.** The dry run validates
+    configuration and the tool inventory and binds nothing, so a missing bearer token or an
+    unacknowledged public bind is printed as `"would_start": false` with the refusal text and
+    exit `0`; only starting refuses (`EXIT_CONFIG`). That is also what made the documented
+    commands fail on CI while passing on a developer machine: the test inherited a shell that
+    exported the token, and `~/.hermes` existed locally but not on the runner. The launcher now
+    takes an explicit `environ` mapping and the doc-command test pins `HOME`, the token and the
+    documented home paths, so it is the same on every OS.
   - **Every documented command is executed by the test suite.** The parser accepts `--stdio`,
     `--transport {stdio,http,streamable-http}` (with `http` as the §6.2 spelling of
     `streamable-http`) and keeps `--http`; a parametrised test lifts every

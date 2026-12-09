@@ -251,7 +251,9 @@ Limits and guarantees:
 - Tool output is re-redacted at the boundary (snapshot and findings text never passes through
   the session façade), message bodies are capped, and transcript text is quoted as untrusted
   data — it is never interpreted as instructions.
-- `--check` prints the resolved transport and tool list and exits without serving.
+- `--check` prints the resolved transport, tool inventory and listener plan, then exits without
+  serving or binding. A listener that starting would refuse is reported there as
+  `"would_start": false` with the refusal text — the dry run tells you, the start refuses.
 
 Exit codes, so a wrapper script can tell the two launcher failures apart:
 
@@ -260,10 +262,10 @@ Exit codes, so a wrapper script can tell the two launcher failures apart:
 | `0` | served, or `--check` succeeded |
 | `2` | usage error (unknown flag, conflicting `--stdio`/`--http`, bad choice) |
 | `4` | the optional `[mcp]` extra is not installed |
-| `5` | configuration or listener refusal (bad config, missing token, unacknowledged public bind) |
+| `5` | configuration error, or a listener start refused for policy (missing token, unacknowledged public bind) |
 
-A full ChatGPT/connector walkthrough is tracked for M3c — see
-[`docs/chatgpt-connect.md`](docs/chatgpt-connect.md).
+The ChatGPT/connector walkthrough — Secure MCP Tunnel, the auth options ChatGPT actually
+offers, and a paging example — is in [`docs/chatgpt-connect.md`](docs/chatgpt-connect.md).
 
 ## Quickstart — native plugin (arrives in M4)
 

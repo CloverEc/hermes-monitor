@@ -486,19 +486,23 @@ def test_every_documented_launch_command_parses(
     block exports one, absent otherwise — which is also what makes the loopback/``--insecure``
     examples behave as docs/chatgpt-connect.md describes.
     """
+    env: dict[str, str] = {"PATH": "/usr/bin:/bin", "HOME": str(home.root)}
     if token_exported:
-        monkeypatch.setenv(_TOKEN_EXPORT, "documented-token")
-    else:
-        monkeypatch.delenv(_TOKEN_EXPORT, raising=False)
+        env[_TOKEN_EXPORT] = "documented-token"
     tokens = shlex.split(line)
     argv = tokens[tokens.index("hermes-fleetwatch-mcp") + 1 :]
-    default_home = str(Path("~/.hermes").expanduser())
-    argv = [
-        str(home.root) if item in {default_home, "$HOME/.hermes", "/Users/you/.hermes"} else item
-        for item in argv
-    ]
+    # A shell would expand `~`/`$HOME` before the process ever saw the flag; shlex does not, so
+    # point every documented home at this test's fixture. Without this the command reads the
+    # developer's real home (passes on a laptop) and a runner's empty one (EXIT_CONFIG).
+    documented_homes = {
+        "~/.hermes",
+        "$HOME/.hermes",
+        "/Users/you/.hermes",
+        str(Path("~/.hermes").expanduser()),
+    }
+    argv = [str(home.root) if item in documented_homes else item for item in argv]
     assert page
-    assert server_mod.main([*argv, "--check"]) == 0
+    assert server_mod.main([*argv, "--check"], environ=env) == 0
     capsys.readouterr()
 
 
@@ -520,26 +524,74 @@ def test_check_mode_prints_a_summary_without_serving(
 def test_check_resolves_the_listener_policy_before_serving(
     home: Home, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """``--check`` must fail on a listener that serving would refuse, and print the plan."""
+    """``--check`` reports the listener policy; serving is what enforces it.
+
+    ``--check`` opens no socket, so a missing token or an unacknowledged public bind is a fact
+    about how a later start would behave (``would_start: false`` plus the refusal text), not a
+    reason for the dry run to fail. Enforcement stays on the serving path — asserted below —
+    because that is where a listener would actually exist.
+    """
     monkeypatch.setenv("HERMES_FLEETWATCH_TOKEN", "s3cret")
     base = ["--check", "--homes", str(home.root), "--transport", "streamable-http"]
 
-    assert server_mod.main([*base, "--host", "0.0.0.0"]) == server_mod.EXIT_CONFIG
-    assert "i-know-this-is-public" in capsys.readouterr().err
+    assert server_mod.main([*base, "--host", "0.0.0.0"]) == 0
+    plan = json.loads(capsys.readouterr().out)["http"]
+    assert plan["would_start"] is False
+    assert "i-know-this-is-public" in plan["refusal"]
 
     assert server_mod.main([*base, "--host", "0.0.0.0", "--i-know-this-is-public"]) == 0
     plan = json.loads(capsys.readouterr().out)["http"]
-    assert plan == {"host": "0.0.0.0", "port": 8765, "auth": "HERMES_FLEETWATCH_TOKEN"}
+    assert plan == {
+        "host": "0.0.0.0",
+        "port": 8765,
+        "auth": "HERMES_FLEETWATCH_TOKEN",
+        "would_start": True,
+    }
 
     monkeypatch.delenv("HERMES_FLEETWATCH_TOKEN")
     assert server_mod.main([*base, "--insecure"]) == 0
     assert json.loads(capsys.readouterr().out)["http"]["auth"] == "none"
-    assert server_mod.main([*base, "--insecure", "--host", "0.0.0.0"]) == server_mod.EXIT_CONFIG
-    assert "without a bearer token" in capsys.readouterr().err
+    assert server_mod.main([*base, "--insecure", "--host", "0.0.0.0"]) == 0
+    plan = json.loads(capsys.readouterr().out)["http"]
+    assert plan["would_start"] is False
+    assert "without a bearer token" in plan["refusal"]
 
     # stdio needs no listener policy at all
     assert server_mod.main(["--check", "--homes", str(home.root), "--transport", "stdio"]) == 0
     assert "http" not in json.loads(capsys.readouterr().out)
+
+
+def test_a_refused_listener_still_fails_the_start_path(
+    home: Home, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The dry run reports; starting refuses — the exit code is the wrapper's contract."""
+    monkeypatch.setenv("HERMES_FLEETWATCH_TOKEN", "s3cret")
+    started: list[str] = []
+    monkeypatch.setattr(server_mod, "_serve_http", lambda *a, **k: started.append("http"))
+    argv = ["--homes", str(home.root), "--transport", "http", "--host", "0.0.0.0"]
+    assert server_mod.main(argv) == server_mod.EXIT_CONFIG
+    assert "i-know-this-is-public" in capsys.readouterr().err
+    assert started == []
+
+
+def test_check_is_hermetic_against_the_ambient_environment(
+    home: Home, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """CI parity: the launcher reads the environment it is given, not the runner's.
+
+    A token in the developer's shell must not make a token-less documented command pass, and a
+    ``HOME`` that does not exist must not make a valid command fail. ``environ`` pins both.
+    """
+    monkeypatch.setenv("HERMES_FLEETWATCH_TOKEN", "ambient-shell-token")
+    monkeypatch.setenv("HERMES_FLEETWATCH_CONFIG", "/nonexistent/config.json")
+    code = server_mod.main(
+        ["--check", "--homes", str(home.root), "--transport", "http", "--port", "8765"],
+        environ={"HOME": str(home.root), "PATH": "/usr/bin"},
+    )
+    assert code == 0
+    plan = json.loads(capsys.readouterr().out)["http"]
+    assert plan["would_start"] is False
+    assert "without a bearer token" in plan["refusal"]
 
 
 def test_http_from_config_dispatches_to_the_http_path(
