@@ -16,13 +16,18 @@ from hermes_fleetwatch.core.dispatch_guard import (
     parse_kanban_block,
     parse_ps_env,
 )
+from tests.fixtures import BASE_TS
 
 
 def _collect(home: Path, tmp_path: Path, **kwargs):
+    # The fixture rows are pinned around ``BASE_TS``; "now" defaults to the wall clock,
+    # which is right for liveness checks but drifts out of the 24h auto-decompose window
+    # within a day of the fixture epoch. Those callers pass an explicit ``now``.
+    now = kwargs.pop("now", None)
     return collect_dispatch_guard(
         home,
         Config.from_mapping({"homes": [str(home)], "boards": {"include": ["*"]}}),
-        now=int(time.time()),
+        now=int(time.time()) if now is None else int(now),
         tmp_root=tmp_path / "s",
         **kwargs,
     )
@@ -59,7 +64,7 @@ def test_claim_evidence_shape(home: Path, tmp_path: Path) -> None:
 
 
 def test_auto_decompose_count_and_ids(home: Path, tmp_path: Path) -> None:
-    guard = _collect(home, tmp_path)
+    guard = _collect(home, tmp_path, now=BASE_TS + 60)
     value = guard["auto_decompose"]["value"]
     assert value["count"] == 1
     assert value["first_20"][0]["task_id"] == "t_a2"
@@ -269,7 +274,7 @@ def test_getter_failure_is_captured(home: Path, tmp_path: Path) -> None:
 
 
 def test_auto_decompose_rows_carry_parent_titles(home: Path, tmp_path: Path) -> None:
-    value = _collect(home, tmp_path)["auto_decompose"]["value"]
+    value = _collect(home, tmp_path, now=BASE_TS + 60)["auto_decompose"]["value"]
     assert "parent_titles" in value["first_20"][0]
     assert value["exempted"] == 0
     assert value["effective_count"] == value["count"] == 1
