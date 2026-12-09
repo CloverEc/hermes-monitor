@@ -537,11 +537,11 @@ def test_n2_loop_overdue_901_fires() -> None:
     assert stalled.subject == "loop:s1"
 
 
-def test_n2_loop_overdue_899_is_ok() -> None:
+def test_n2_loop_overdue_599_is_ok() -> None:
     found = detect_n2(
         node="n1",
         goals=goals([]),
-        loops=loops([loop(next_due_age_s=899)]),
+        loops=loops([loop(next_due_age_s=599)]),
         cron=cron([]),
         thresholds=TH,
         now=NOW,
@@ -738,6 +738,60 @@ def test_n4_referenced_workspace_is_ok() -> None:
             ]
         ),
         task_rows={"default": [task("t1", status="running")]},
+        thresholds=TH,
+        now=NOW,
+    )
+    assert by_rule(found, "worktree_orphan")[0].state == "ok"
+
+
+def test_m2m5_workspace_of_a_task_done_beyond_retention_is_an_orphan() -> None:
+    # DESIGN §5.8: done/archived beyond `done_sub_retention_days` (default 7) is an
+    # orphan even though the task row still references the path.
+    boards = worktrees(
+        [
+            tw_board(
+                workspaces=[{"name": "t1", "path": "/ws/t1", "exists": True}],
+                task_workspaces=envelope(
+                    "worktrees.task_workspaces",
+                    [{"task_id": "t1", "workspace_path": "/ws/t1"}],
+                ),
+            )
+        ]
+    )
+    rows = {
+        "default": [
+            task("t1", status="done", workspace_path="/ws/t1", completed_at=NOW - 8 * 86_400)
+        ]
+    }
+    found = detect_n4(node="n1", worktrees=boards, task_rows=rows, thresholds=TH, now=NOW)
+    orphan = by_rule(found, "worktree_orphan")[0]
+    assert orphan.state == "firing"
+    assert "finished more than 7d ago" in orphan.reason
+
+    kept = detect_n4(
+        node="n1",
+        worktrees=boards,
+        task_rows=rows,
+        thresholds=replace(TH, orphan_retention_override_days=30),
+        now=NOW,
+    )
+    assert by_rule(kept, "worktree_orphan")[0].state == "ok"
+
+
+def test_m2m5_workspace_of_a_recent_done_task_is_ok() -> None:
+    found = detect_n4(
+        node="n1",
+        worktrees=worktrees(
+            [
+                tw_board(
+                    workspaces=[{"name": "t1", "path": "/ws/t1", "exists": True}],
+                    done_sub_retention_days=7,
+                )
+            ]
+        ),
+        task_rows={
+            "default": [task("t1", status="done", workspace_path="/ws/t1", completed_at=NOW - 3600)]
+        },
         thresholds=TH,
         now=NOW,
     )
@@ -1124,7 +1178,7 @@ def test_m2m5_stuck_in_blocked_skips_awaiting_block_kinds() -> None:
     assert [(item.subject, item.state) for item in stuck] == [("task:t1", "firing")]
 
 
-def test_m2m5_ticker_silent_honours_ticker_silent_s() -> None:
+def test_m2m5_ticker_silent_honours_cron_heartbeat_s() -> None:
     row = cron_row(ticker_heartbeat={"exists": True, "content_age_s": 300})
     default = detect_n2(
         node="n1",
@@ -1139,11 +1193,37 @@ def test_m2m5_ticker_silent_honours_ticker_silent_s() -> None:
         goals=goals([]),
         loops=loops([]),
         cron=cron([row]),
-        thresholds=replace(TH, ticker_silent_s=600),
+        thresholds=replace(TH, cron_heartbeat_s=600),
         now=NOW,
     )
     assert by_rule(default, "ticker_silent")[0].state == "firing"
     assert by_rule(relaxed, "ticker_silent")[0].state == "ok"
+
+
+def test_m2m5_loop_stalled_honours_three_loop_ticks() -> None:
+    # DESIGN §5.4: overdue >= 3 ticks. 601 s > 3 x 200 s fires; 599 s is ok.
+    def judge(age: int) -> Finding:
+        found = detect_n2(
+            node="n1",
+            goals=goals([]),
+            loops=loops([loop(next_due_age_s=age)]),
+            cron=cron([]),
+            thresholds=TH,
+            now=NOW,
+        )
+        return by_rule(found, "loop_stalled")[0]
+
+    assert judge(601).state == "firing"
+    assert judge(599).state == "ok"
+    relaxed = detect_n2(
+        node="n1",
+        goals=goals([]),
+        loops=loops([loop(next_due_age_s=500)]),
+        cron=cron([]),
+        thresholds=replace(TH, loop_ticker_s=100),
+        now=NOW,
+    )
+    assert by_rule(relaxed, "loop_stalled")[0].state == "firing"
 
 
 # --- M2-M2: cron verdicts (DESIGN §5.5 [RV-M2]) ---

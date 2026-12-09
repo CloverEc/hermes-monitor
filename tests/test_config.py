@@ -71,7 +71,6 @@ def test_rule_thresholds_match_design_section_6_4() -> None:
     assert cfg.thresholds.cron_heartbeat_s == 200
     assert cfg.thresholds.barrier_wait_s == 1800
     assert cfg.thresholds.barrier_grace_s == 120
-    assert cfg.thresholds.ticker_silent_s == 200
     assert cfg.thresholds.blocked_stale_s == 86_400
     assert cfg.thresholds.failure_limit == 2
     assert cfg.thresholds.aggressive is False
@@ -116,14 +115,12 @@ def test_full_mapping_roundtrip_is_json_serialisable() -> None:
         },
         "thresholds": {
             "heartbeat_stall_s": 120,
-            "run_stall_s": 600,
             "resume_grace_polls": 4,
-            "goal_wait_timeout_s": 60,
+            "goal_stall_s": 600,
+            "loop_ticker_s": 120,
             "orphan_retention_override_days": 3,
             "reclaim_storm_per_10min": 9,
-            "event_gap_s": 300,
             "worker_pid_trust": False,
-            "aggressive_cleanup_older_than_hours": 12,
         },
         "journal": {"path": "/tmp/journal", "daily_retention_days": 7, "node_timeout_s": 3},
         "http": {"host": "127.0.0.1", "port": 8765},

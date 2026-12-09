@@ -75,7 +75,14 @@ class PollCfg:
 
 @dataclass(frozen=True)
 class ThresholdsCfg:
-    """Rule thresholds (DESIGN §6.4); every key is explicit, none implicit."""
+    """Rule thresholds (DESIGN §6.4); every key is explicit and every key is consumed.
+
+    [RV-M2 M2-M5] keys that had no consumer were removed rather than left as dead
+    config: ``run_stall_s``, ``goal_wait_timeout_s``, ``event_gap_s`` and
+    ``aggressive_cleanup_older_than_hours`` (no DESIGN clause names a detector for
+    them), plus ``ticker_silent_s``, which duplicated the §6.4 ``cron_heartbeat_s``
+    bound for the cron ticker rule.
+    """
 
     #: Gateway liveness freshness budget (M1 gateway collector), not the claim heartbeat.
     heartbeat_stall_s: int = 300
@@ -83,14 +90,13 @@ class ThresholdsCfg:
     heartbeat_stale_s: int = 3600
     #: DESIGN §4.1: dispatcher claim staleness before a claim may be reclaimed.
     claim_stale_s: int = 14_400
-    run_stall_s: int = 900
     #: DESIGN §5.4: active goal/loop with no turn for longer than this is stalled.
     goal_stall_s: int = 900
-    #: DESIGN §5.4/§6.4: loop ticker heartbeat silence bound (Hermes' own staleness).
+    #: DESIGN §5.4/§6.4: loop ticker bound. A `/loop` more than three ticks overdue is
+    #: stalled ([RV-M2 M2-M5] wired; was an unconsumed key).
     loop_ticker_s: int = 200
+    #: DESIGN §5.5/§6.4: cron ticker heartbeat silence bound (`ticker_silent`).
     cron_heartbeat_s: int = 200
-    #: DESIGN §5.5 [RV-M2 M2-M5]: cron ticker heartbeat silence bound (its own key).
-    ticker_silent_s: int = 200
     #: DESIGN §5.5: longest a cron script may legitimately run (upstream
     #: `cron.script_timeout_seconds`, default 3600). Term of the missed-run reclaim
     #: window `max(3 x job timeout, script timeout, 7200)` so a long script is not
@@ -101,7 +107,6 @@ class ThresholdsCfg:
     #: DESIGN §5.4: `waiting_until` past + this grace before `wait_barrier_expired`.
     barrier_grace_s: int = 120
     resume_grace_polls: int = 2
-    goal_wait_timeout_s: int = 3600
     #: DESIGN §6.4 [RV-M2 M2-M5]: fire `spawn_failed` once a task's consecutive
     #: failed/crashed runs reach this count (kanban `failure_limit`).
     failure_limit: int = 2
@@ -109,35 +114,30 @@ class ThresholdsCfg:
     #: not an explicit await of a human/peer, is stuck. Supersedes `stuck_blocked_h`.
     blocked_stale_s: int = 86_400
     aggressive: bool = False
+    #: DESIGN §5.8: overrides the board's `done_sub_retention_days` (fallback
+    #: `DONE_RETENTION_DAYS`) in the `worktree_orphan` retention judgment.
     orphan_retention_override_days: int | None = None
     reclaim_storm_per_10min: int = 5
-    event_gap_s: int = 1800
     worker_pid_trust: bool = True
-    aggressive_cleanup_older_than_hours: int = 24
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "heartbeat_stall_s": self.heartbeat_stall_s,
             "heartbeat_stale_s": self.heartbeat_stale_s,
             "claim_stale_s": self.claim_stale_s,
-            "run_stall_s": self.run_stall_s,
             "goal_stall_s": self.goal_stall_s,
             "loop_ticker_s": self.loop_ticker_s,
             "cron_heartbeat_s": self.cron_heartbeat_s,
-            "ticker_silent_s": self.ticker_silent_s,
             "cron_script_timeout_s": self.cron_script_timeout_s,
             "barrier_wait_s": self.barrier_wait_s,
             "barrier_grace_s": self.barrier_grace_s,
             "resume_grace_polls": self.resume_grace_polls,
-            "goal_wait_timeout_s": self.goal_wait_timeout_s,
             "failure_limit": self.failure_limit,
             "blocked_stale_s": self.blocked_stale_s,
             "aggressive": self.aggressive,
             "orphan_retention_override_days": self.orphan_retention_override_days,
             "reclaim_storm_per_10min": self.reclaim_storm_per_10min,
-            "event_gap_s": self.event_gap_s,
             "worker_pid_trust": self.worker_pid_trust,
-            "aggressive_cleanup_older_than_hours": self.aggressive_cleanup_older_than_hours,
         }
 
 
@@ -337,24 +337,19 @@ _THRESHOLD_KEYS: Final = (
     "heartbeat_stall_s",
     "heartbeat_stale_s",
     "claim_stale_s",
-    "run_stall_s",
     "goal_stall_s",
     "loop_ticker_s",
     "cron_heartbeat_s",
-    "ticker_silent_s",
     "cron_script_timeout_s",
     "barrier_wait_s",
     "barrier_grace_s",
     "resume_grace_polls",
-    "goal_wait_timeout_s",
     "failure_limit",
     "blocked_stale_s",
     "aggressive",
     "orphan_retention_override_days",
     "reclaim_storm_per_10min",
-    "event_gap_s",
     "worker_pid_trust",
-    "aggressive_cleanup_older_than_hours",
 )
 _JOURNAL_KEYS: Final = ("path", "daily_retention_days", "node_timeout_s")
 _RESOURCES_KEYS: Final = (

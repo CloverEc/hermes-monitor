@@ -742,8 +742,11 @@ def detect_n2(
             if not isinstance(age, int):
                 state = "insufficient_evidence"
                 reason = "next_due_at missing: overdue cannot be judged"
-            elif age > thresholds.goal_stall_s:
-                state, reason = "firing", "loop is overdue beyond goal_stall_s"
+            elif age > 3 * thresholds.loop_ticker_s:
+                state, reason = (
+                    "firing",
+                    "loop is more than three ticker periods overdue (3 x loop_ticker_s)",
+                )
             else:
                 state, reason = "ok", ""
             findings.append(
@@ -856,8 +859,8 @@ def detect_n2(
             age = ticker.get("content_age_s")
             if not isinstance(age, int):
                 state, reason = "insufficient_evidence", "ticker heartbeat age unreadable"
-            elif age > thresholds.ticker_silent_s:
-                state, reason = "firing", "cron ticker heartbeat silent beyond ticker_silent_s"
+            elif age > thresholds.cron_heartbeat_s:
+                state, reason = "firing", "cron ticker heartbeat silent beyond cron_heartbeat_s"
             else:
                 state, reason = "ok", ""
             findings.append(
@@ -1634,11 +1637,44 @@ def detect_n4(
             if isinstance(row.get("workspace_path"), str):
                 referenced.add(row["workspace_path"])
 
+        # DESIGN §5.8: a dir whose owning task finished longer ago than the retention
+        # window is an orphan too — `kanban gc` should already have reclaimed it.
+        # Board value wins, then the operator override, then the built-in default.
+        retention_days = thresholds.orphan_retention_override_days
+        if retention_days is None:
+            board_retention = board_row.get("done_sub_retention_days")
+            retention_days = (
+                board_retention
+                if isinstance(board_retention, int) and not isinstance(board_retention, bool)
+                else DONE_RETENTION_DAYS
+            )
+        retention_s = max(retention_days, 0) * 86_400
+        owner_rows: dict[str, list[tuple[int, dict[str, Any]]]] = {}
+        for owner_index, owner in enumerate(rows):
+            owner_path = owner.get("workspace_path")
+            if isinstance(owner_path, str):
+                owner_rows.setdefault(owner_path, []).append((owner_index, owner))
+
         for workspace_index, workspace in enumerate(workspaces):
             if not isinstance(workspace, dict):
                 continue
             path = str(workspace.get("path") or "")
-            if path in referenced:
+            owner_ages: list[int] = []
+            retained_by_live_task = False
+            for _owner_index, owner in owner_rows.get(path, []):
+                if str(owner.get("status") or "") not in TERMINAL_TASK_STATUSES:
+                    retained_by_live_task = True
+                    break
+                stamp = owner.get("completed_at")
+                if stamp is None:
+                    stamp = owner.get("created_at")
+                age = _age(stamp, now)
+                if age is not None:
+                    owner_ages.append(age)
+            expired_retention = (
+                not retained_by_live_task and bool(owner_ages) and min(owner_ages) > retention_s
+            )
+            if path in referenced and not expired_retention:
                 findings.append(
                     _finding(
                         detector="N4",
@@ -1682,7 +1718,14 @@ def detect_n4(
                             ),
                         ],
                         reason=(
-                            "workspace dir exists but no task or task_workspaces row references it"
+                            "workspace dir kept by a task that finished more than "
+                            f"{retention_days}d ago (done_sub_retention_days: kanban gc "
+                            "should have reclaimed it)"
+                            if expired_retention
+                            else (
+                                "workspace dir exists but no task or task_workspaces "
+                                "row references it"
+                            )
                         ),
                         now=now,
                     )
