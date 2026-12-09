@@ -295,6 +295,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   than optional extras on a v1 record — the number a consumer reads now actually predicts
   the shape it gets. Still pre-0.1, so this is a label correction, not a breaking release;
   the envelope/snapshot `schema_version` (1) is a different contract and is unchanged.
+- **Blind spots stay in the default `fleet_findings` view.** A rule that evaluates `ok` over
+  partial coverage is `indeterminate`, and hiding it behind `all_findings` made the status
+  unusable: without the flag a consumer could not tell "nothing wrong" from "nobody could
+  look". Every lifecycle status is now returned by default (ongoing → indeterminate →
+  resolved); `all_findings` stays in the response as a compatibility echo.
 - README status now reads "M1 complete pending review (core engine + collectors)".
 - README documents the MCP quickstart, the `http` config block and the read-only limits, and
   `docs/chatgpt-connect.md` replaces the M3c outline with the tunnel walkthrough.

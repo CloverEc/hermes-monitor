@@ -6,7 +6,7 @@
     "properties": {
       "all_findings": {
         "type": "boolean",
-        "description": "Also include ok findings that are neither resolved nor indeterminate, i.e. the full audit view (default false)."
+        "description": "Retained for wire compatibility. Every lifecycle status (ongoing, indeterminate, resolved) is already in the default view, so this flag no longer changes the row set."
       },
       "node": {
         "anyOf": [

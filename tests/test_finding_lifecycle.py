@@ -32,6 +32,7 @@ from hermes_fleetwatch.core.rules import (
     observed_window,
 )
 from hermes_fleetwatch.core.snapshot import NodeSnapshot, collect_local
+from hermes_fleetwatch.mcp_server import tools as tools_module
 from hermes_fleetwatch.mcp_server.tools import findings_document
 from tests.fixtures import build_hermes_home
 
@@ -249,9 +250,7 @@ def test_lifecycle_fields_are_additive_in_the_wire_dict() -> None:
 def test_finding_records_are_a_v2_contract() -> None:
     """Review F1: the version a consumer reads must predict the shape it gets."""
     assert rules_module.FINDING_SCHEMA_VERSION == 2
-    schema_path = (
-        Path(rules_module.__file__).parents[1] / "schema" / "core" / "finding.schema.json"
-    )
+    schema_path = Path(rules_module.__file__).parents[1] / "schema" / "core" / "finding.schema.json"
     schema = json.loads(schema_path.read_text(encoding="utf-8"))
     assert schema["properties"]["schema_version"]["const"] == rules_module.FINDING_SCHEMA_VERSION
     assert {"status", "first_observed_ts", "last_observed_ts"} <= set(schema["required"])
@@ -368,3 +367,105 @@ def test_pipeline_first_observed_then_cleared_reports_resolved(tmp_path: Path) -
     ]
     assert rows and all(row["status"] != "resolved" for row in rows)
     assert all(row["state"] != "ok" for row in rows)
+
+
+# --- default view + response budget (review F3) ----------------------------------------
+
+
+def _stub_board() -> dict[str, dict[str, Any]]:
+    return {
+        "default": {
+            signal: _env(f"kanban.{signal}", "ok", value=[])
+            for signal in ("tasks", "runs", "events", "comments", "freshness")
+        }
+    }
+
+
+def _lifecycle_rows() -> list[dict[str, Any]]:
+    """Real annotator rows: ``ok`` verdicts with and without feeding coverage."""
+    blind = [
+        # ok verdicts computed over an unreadable board: blind spots, not clearance.
+        _finding(rule="worker_stalled", state="ok"),
+        _finding(rule="claim_expired", state="ok"),
+        _finding(rule="reclaim_storm", state="firing"),
+        _finding(rule="unreachable_board", state="insufficient_evidence"),
+    ]
+    rows = [
+        finding.to_dict()
+        for finding in annotate_lifecycle(blind, now=NOW, **_sections(boards_state="unreachable"))
+    ]
+    cleared = [_finding(rule="goal_stalled", state="ok")]
+    rows += [finding.to_dict() for finding in annotate_lifecycle(cleared, now=NOW, **_sections())]
+    return rows
+
+
+def _stub_snapshot(home: Path, rows: list[dict[str, Any]]) -> NodeSnapshot:
+    return NodeSnapshot(
+        node=_env("node.status", "ok"),
+        boards=_stub_board(),
+        gateway=_env("gateway.status", "ok"),
+        profiles=_env("profiles.status", "ok"),
+        config_echo={},
+        home=str(home),
+        read_at=NOW,
+        findings=rows,
+    )
+
+
+@pytest.fixture()
+def lifecycle_doc(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Config:
+    home = build_hermes_home(tmp_path, now=NOW)
+    snapshot = _stub_snapshot(home, _lifecycle_rows())
+    monkeypatch.setattr(tools_module, "_collect", lambda *args, **kwargs: snapshot)
+    return _cfg(home)
+
+
+def test_default_view_keeps_ok_indeterminate_blind_spots(lifecycle_doc: Config) -> None:
+    payload = findings_document(lifecycle_doc, now=NOW)["value"]
+    blind = [
+        row
+        for row in payload["findings"]
+        if row["state"] == "ok" and row["status"] == "indeterminate"
+    ]
+    assert {row["rule"] for row in blind} == {"worker_stalled", "claim_expired"}
+    assert [row["status"] for row in payload["findings"]] == [
+        "ongoing",
+        "indeterminate",
+        "indeterminate",
+        "indeterminate",
+        "resolved",
+    ]
+    assert payload["counts"]["indeterminate"] == 3
+    assert payload["counts"]["ok"] == 3
+    # The audit flag is a compatibility echo: every row is already in the default view.
+    audit = findings_document(lifecycle_doc, now=NOW, all_findings=True)["value"]
+    assert audit["findings"] == payload["findings"]
+
+
+def test_counts_stay_exact_when_limit_truncates(lifecycle_doc: Config) -> None:
+    full = findings_document(lifecycle_doc, now=NOW)["value"]
+    capped = findings_document(lifecycle_doc, now=NOW, limit=2)["value"]
+    assert len(capped["findings"]) == capped["total"] == 2
+    assert capped["truncated"] is True
+    assert [row["status"] for row in capped["findings"]] == ["ongoing", "indeterminate"]
+    # Counts are tallied before the cap, so truncation never under-reports.
+    assert capped["counts"] == full["counts"]
+    assert capped["counts"]["ongoing"] + capped["counts"]["indeterminate"] > capped["total"]
+
+
+def test_truncated_flag_only_when_the_cap_cuts(lifecycle_doc: Config) -> None:
+    full = findings_document(lifecycle_doc, now=NOW)["value"]
+    assert full["truncated"] is False
+    assert findings_document(lifecycle_doc, now=NOW, limit=1)["value"]["truncated"] is True
+    exact = findings_document(lifecycle_doc, now=NOW, limit=len(full["findings"]))["value"]
+    assert exact["truncated"] is False
+    assert exact["findings"] == full["findings"]
+
+
+def test_limit_cap_bounds_the_response_payload(lifecycle_doc: Config) -> None:
+    full = findings_document(lifecycle_doc, now=NOW)
+    capped = findings_document(lifecycle_doc, now=NOW, limit=2)
+    assert len(capped["value"]["findings"]) == 2
+    # The budget knob trims the payload without inventing or reordering rows.
+    assert capped["value"]["findings"] == full["value"]["findings"][:2]
+    assert len(json.dumps(capped)) < len(json.dumps(full))

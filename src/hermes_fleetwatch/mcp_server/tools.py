@@ -208,19 +208,23 @@ def findings_document(
 ) -> dict[str, Any]:
     """M2a rule verdicts as an envelope, separated by lifecycle status (M3.1c).
 
-    Default (``all_findings=False``) keeps ``ongoing``, ``indeterminate`` *and* ``resolved``
-    rows: a resolved finding is still evidence that the anomaly happened, so it is never
-    dropped silently (no-evidence-deletion rule). An ``ok`` verdict that came back
-    ``indeterminate`` — the rule ran while a feeding signal was unreadable — is only in the
-    audit view (``all_findings=True``); ``docs/findings-lifecycle.md`` states the contract.
+    Every row is returned, ordered ``ongoing`` → ``indeterminate`` → ``resolved``. The three
+    statuses are three different reasons to look: ``ongoing`` is a live problem,
+    ``indeterminate`` is a blind spot (the rule evaluated ``ok``, or errored, while at least
+    one feeding signal was unreadable — e.g. ``worker_stalled`` with ``boards.tasks``
+    unreachable — so "nothing visible" is not "nothing wrong"), and ``resolved`` is evidence
+    that the anomaly happened and has since been cleared. Dropping any of them would hide
+    either a problem or the evidence it existed, so the default view is the full view and
+    ``all_findings`` is kept for wire compatibility without changing the row set.
+    (``snapshot_document`` still follows its older rule and hides ``state == "ok"`` rows
+    unless ``all_findings`` is set, reporting the suppressed count in ``findings_ok_count``.)
 
-    Rows are ordered ``ongoing`` → ``indeterminate`` → ``resolved``, so a ``limit`` cap
-    truncates cleared history first. That is an ordering guarantee, not a promise that no
-    live row is ever left out: when ongoing + indeterminate rows alone exceed ``limit`` the
-    response is a prefix. The cut is never silent — ``counts`` tallies every row (per
-    ``state`` and per ``status``) before the cap, ``truncated`` is true, and ``total`` is the
-    number of rows returned, so ``counts.ongoing + counts.indeterminate > total`` means the
-    cap bit. This tool does not page.
+    Rows are ordered so a ``limit`` cap truncates cleared history first. That is an ordering
+    guarantee, not a promise that no live row is ever left out: when ongoing + indeterminate
+    rows alone exceed ``limit`` the response is a prefix. The cut is never silent — ``counts``
+    tallies every row (per ``state`` and per ``status``) before the cap, ``truncated`` is true,
+    and ``total`` is returned so ``counts.ongoing + counts.indeterminate > total`` reveals it.
+    This tool does not page.
     """
     scoped, reason = _scope_home(cfg, node)
     if scoped is None:
@@ -228,11 +232,11 @@ def findings_document(
     snapshot = _collect(scoped, tmp_root=tmp_root, now=now)
     records: list[dict[str, Any]] = []
     for item in _nodes(snapshot):
-        for finding in item.findings:
-            status = finding.get("status")
-            if not all_findings and finding.get("state") == "ok" and status != "resolved":
-                continue
-            records.append(dict(finding))
+        # Keep every lifecycle status: ``ongoing`` is a live problem, ``indeterminate`` is a
+        # blind spot (an ``ok`` verdict computed over partial coverage), ``resolved`` is
+        # evidence that was cleared. Dropping any of them would hide a signal, so
+        # ``all_findings`` is a compatibility echo rather than a filter.
+        records.extend(dict(finding) for finding in item.findings)
     # Live problems first, cleared history last: a ``limit`` cap reaches resolved rows first,
     # and a cap smaller than the live rows is visible as counts > total plus ``truncated``.
     order = {"ongoing": 0, "indeterminate": 1, "resolved": 2}

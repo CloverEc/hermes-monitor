@@ -222,7 +222,8 @@ python -m hermes_fleetwatch.mcp_server --stdio --homes ~/.hermes   # same server
 `fleet_findings` separates live problems from cleared ones: every finding carries `status`
 (`ongoing` / `resolved` / `indeterminate`) plus a `first_observed_ts` / `last_observed_ts`
 window taken from the evidence it already cites — see
-[`docs/findings-lifecycle.md`](docs/findings-lifecycle.md) for the contract.
+[`docs/findings-lifecycle.md`](docs/findings-lifecycle.md) for the contract. All three statuses
+are returned by default, including the blind-spot case (`ok` computed over partial coverage).
 
 Every reply is one DESIGN §3.2 envelope serialized as JSON text content. A domain outcome —
 `E_FORBIDDEN`, `E_CURSOR_INVALID`, `insufficient_evidence`, a `firing` verdict — comes back

@@ -35,6 +35,17 @@ The feeding-signal contract per rule lives in `core.rules.RULE_COVERAGE`, and th
 enforced by `schema/core/finding.schema.json` (`firing` ⇒ `ongoing`, `ok` ⇒ `resolved` or
 `indeterminate`, `insufficient_evidence` ⇒ `indeterminate`).
 
+## Default view
+
+`fleet_findings` returns every lifecycle status by default. Putting `indeterminate` rows behind
+an `all_findings` flag would defeat the point of the status: a consumer that never passes the
+flag cannot tell "nothing wrong" from "nobody could look", and the coverage-blind case —
+`worker_stalled` evaluating `ok` while `boards.tasks` is unreachable — is exactly the case the
+monitor exists to surface. Because every `ok` verdict is either `resolved` or `indeterminate`,
+"keep all three statuses" also means "keep every row": the default view **is** the full view,
+and `all_findings` is accepted for wire compatibility without changing the list. Filtering is
+the caller's job, and the `status` field plus `counts` make it cheap.
+
 ## Why there is no history store
 
 A "first seen / last seen" pair that survives restarts would require the monitor to write
