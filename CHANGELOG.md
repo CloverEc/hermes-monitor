@@ -5,6 +5,11 @@ All notable changes to this project are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+**Test-count record policy.** Every test count below records the suite at one specific
+commit, not a live total: each is bound to the commit named beside it and is never
+retroactively overwritten with a later, larger figure. When the suite grows, the new total
+belongs to the entry that changed it; earlier, still-correct counts stay as recorded.
+
 ## [Unreleased]
 
 ### Added
@@ -90,8 +95,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `schema/` — the ten §6.3 tool JSON Schemas plus `core/envelope.schema.json`.
   - `collect_local()` now emits `gateway`, `profiles`, `goals`, `loops`, `cron`,
     `dispatch_guard`, `worktrees` and `logs` sections for every configured home.
-- Tests: 251 total, adding gateway consensus/topology, log classification, profile
-  inventory, goal/loop/cron signals (including the tier-4 refusal), all four
+- Tests: 251 total (at dfdad3a), adding gateway consensus/topology, log classification,
+  profile inventory, goal/loop/cron signals (including the tier-4 refusal), all four
   dispatch-guard signals via seams, worktree git bindings, schema validity, and
   multi-home assembly.
 
@@ -109,8 +114,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `value.absent` when some do (never `unreachable` + `E_NOT_FOUND`); a present but
     unparseable `jobs.json` is `unknown` + `E_PARSE`. `profiles.status` lists
     `state.db`-less profiles in `value.absent` instead of implying an unreadable input.
-  - Tests: 325 -> 332, adding ms/centisecond/sentinel start-time fixtures, the ±3600 s
-    boot-drift case, days-drift -> `E_PID_REUSED`, `_normalize_start_time` units, and
+  - Tests: 325 -> 332 (at d37fd18), adding ms/centisecond/sentinel start-time fixtures, the
+    ±3600 s boot-drift case, days-drift -> `E_PID_REUSED`, `_normalize_start_time` units, and
     cron-absent profiles with no `unreachable` envelope anywhere.
 
 - **M2a — detection rules (N1–N4) and `findings` CLI.** Rules are pure functions over the
@@ -140,9 +145,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `4` (config error).
   - `schema/core/finding.schema.json` publishes the Finding contract; every emitted
     finding is validated and asserted secret-free.
-  - Tests: 332 -> 387, adding per-detector firing/healthy/insufficient cases, 899/901 s
-    and 200/201 s boundaries, stable-id/dedupe, host-unknown suppression, and CLI/schema
-    coverage.
+  - Tests: 332 -> 387 (at 1e0715b), adding per-detector firing/healthy/insufficient cases,
+    899/901 s and 200/201 s boundaries, stable-id/dedupe, host-unknown suppression, and
+    CLI/schema coverage.
 
 - **M2b — resource health (§5.6, Owner mandate 2026-12-09: CPU, memory and disk-free are
   surfaced).** Four envelopes per home, every number either measured or explicitly
@@ -173,9 +178,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     verdicts land in M3 or per DESIGN.
   - `schema/fleet_resources.json` publishes `cpu|memory|disk|usage`; `fleet_status`
     payload keys gain `resources`.
-  - Tests: 387 -> 431, adding hermetic `ps`/`hw.memsize`/`/proc/meminfo`/`statvfs`
-    doubles, the entry-budget cap, symlink-loop and FIFO safety, unreadable-dir `partial`,
-    in-memory cache TTL behaviour, config rejection, and the `sysctl` AST confinement.
+  - Tests: 387 -> 431 (at 7e497bb), adding hermetic `ps`/`hw.memsize`/`/proc/meminfo`/
+    `statvfs` doubles, the entry-budget cap, symlink-loop and FIFO safety, unreadable-dir
+    `partial`, in-memory cache TTL behaviour, config rejection, and the `sysctl` AST
+    confinement.
 
 - **M3b — MCP server (DESIGN §6.2/§6.3).** The same read-only core behind a standard MCP
   surface; the `mcp` SDK (>=1.9,<2) is an optional `[mcp]` extra, never a base dependency.
@@ -313,7 +319,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - README status now reads "M1 complete pending review (core engine + collectors)".
 - README documents the MCP quickstart, the `http` config block and the read-only limits, and
   `docs/chatgpt-connect.md` replaces the M3c outline with the tunnel walkthrough.
-- **Tests: 794** (696 without the `mcp` extra).
+- **Tests: 794** (696 without the `mcp` extra; at 87d7e46).
 
 ### Fixed
 
@@ -367,6 +373,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `STOP_ARCHIVED` verdict), so the flag is on the wire instead of being inferred from
     the state — closing the gap where `docs/fleet-status.md` listed the key and
     `_agent_row()` omitted it.
+  - **Tests on merged main: 821** (723 base-only: `pytest --ignore=tests/test_mcp_server.py`
+    without the optional `mcp` tests) at `f922fa9`, whose tree is identical to the
+    CI-tested `ac12dee` (CI run 48422278297, attempt 1, every job green). The 794/696
+    figure above stays bound to 87d7e46 by the record policy at the top of this file.
 
 ## [0.0.1] - 2026-12-09
 
