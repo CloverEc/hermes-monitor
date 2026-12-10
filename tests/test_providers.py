@@ -590,6 +590,34 @@ def test_limits_limits_are_clamped(home: Path) -> None:
     assert value["pagination"]["clamped"] is True
 
 
+def test_limits_cursor_is_invalidated_by_a_config_change(home: Path) -> None:
+    # Closure review F1: the limits path must honour the shared revision contract too.
+    cursor = _payload(_api(home).limits(limit=1, read_at=NOW))["pagination"]["next_cursor"]
+    path = home / "profiles" / "alpha" / "config.yaml"
+    os.utime(path, ns=(path.stat().st_atime_ns + 10**9, path.stat().st_mtime_ns + 10**9))
+    env = _api(home).limits(limit=1, cursor=cursor, read_at=NOW)
+    assert env["code"] == "E_CURSOR_INVALID"
+
+
+def test_limits_budget_truncation_keeps_both_signals(tmp_path: Path) -> None:
+    # Closure review F2: a budget cut on the stub never loses E_LIMITS_NOT_OBSERVABLE,
+    # but must still be disclosed via pagination flags and the reason.
+    root = tmp_path / "hermes"
+    blocks = "\n".join(f"  vendor-{index:03d}:\n    api: openai\n" for index in range(30))
+    _write_config(root / "profiles" / "alpha" / "config.yaml", f"providers:\n{blocks}\n")
+    env = _api(root, response_budget_bytes=1024).limits(limit=500, read_at=NOW)
+    assert env["state"] == "unknown"
+    assert env["code"] == "E_LIMITS_NOT_OBSERVABLE"
+    value = env["value"]
+    assert value["pagination"]["truncated"] is True
+    assert value["pagination"]["has_more"] is True
+    assert "trimmed" in env["reason"]
+    assert 1 <= len(value["limits"]) < 30  # whole rows dropped tail-first, never a partial row
+    for row in value["limits"]:
+        assert row["provider"]
+        assert all(row[field] is None for field in LIMIT_FIELDS)
+
+
 # --- envelope contract ---------------------------------------------------------------
 
 

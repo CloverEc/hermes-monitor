@@ -132,9 +132,14 @@ disappear field by field; until then, the shape is stable and the emptiness is d
   The revision folds the summed `config.yaml` mtime and the usage-ledger high-water rowid, so
   a config edit or new ledger rows invalidate an old cursor instead of shifting the page.
 - The response budget is 64 KiB (`sessions.response_budget_bytes`, floor 4 KiB, ceiling
-  256 KiB). Overflow drops whole rows tail-first, sets `truncated: true`,
+  256 KiB). Overflow drops whole rows tail-first — down to a single-row floor that is never
+  dropped — sets `truncated: true`,
   `has_more: true`, a valid `next_cursor`, and the `E_AGENT_LIMIT_TRUNCATED` code. A truncated
   page never contains a partial row, and the truncation code survives an exclusion note.
+  One exception, by design: in `fleet_provider_limits` the envelope code stays
+  `E_LIMITS_NOT_OBSERVABLE` — that code *is* the tool's payload, so a budget cut surfaces via
+  the pagination flags and an added `response trimmed to N bytes` reason note instead
+  (`E_AGENT_LIMIT_TRUNCATED` is registered for `ok` envelopes only).
 - States: `ok` (rows), `empty` (a successful read with zero rows — providers only; limits is
   always `unknown`), `unknown` (a bad argument, or the limits stub), `unreachable`
   (`E_FORBIDDEN`). A profile whose `state.db` is missing is an exclusion note

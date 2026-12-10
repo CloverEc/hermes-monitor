@@ -968,8 +968,6 @@ def fleet_providers(
         )
         # Codes only: a failure message can carry a filesystem path, and the §6.6 contract
         # never echoes one (§6.6.2 rule 2 / owner binding constraint on raw paths).
-        # Codes only: a failure message can carry a filesystem path, and the §6.6 contract
-        # never echoes one (§6.6.2 rule 2 / owner binding constraint on raw paths).
         reason = "; ".join(f"{item.profile}: {item.code}" for item in failures)
         if trimmed:
             # A budget cut outranks an exclusion note: the client must not treat this page
@@ -1082,16 +1080,24 @@ def fleet_provider_limits(
             rows.append(row)
 
     rows.sort(key=_sort_key)
+    if cursor is not None:
+        # Same revision contract as fleet_providers: a config edit mid-pagination must
+        # invalidate the cursor (E_CURSOR_INVALID), never silently shift the page.
+        try:
+            _check_revision(revision, carried, None)
+        except _BadRequest as exc:
+            return _refusal(signal, exc, read_at=read_at)
     page, has_more = _page(rows, anchor=anchor, limit=eff_limit)
     value: dict[str, Any] = {
         "filters": _redacted_filters(filters, redact),
         "limits": page,
         "pagination": {},
     }
-    _paginate_value(
+    budget = _budget(conf)
+    trimmed, _more = _paginate_value(
         value,
         "limits",
-        budget=_budget(conf),
+        budget=budget,
         kind="limits",
         fingerprint=fingerprint,
         revision=revision,
@@ -1100,16 +1106,22 @@ def fleet_provider_limits(
         clamped=clamped,
         has_more=has_more,
     )
+    reason = (
+        "no durable limits source exists: no limit/quota/budget table in any local"
+        " state.db, and the rate-limit tracker, account-usage cache and plan allotment"
+        " are process memory only (DESIGN §6.6.7)"
+    )
+    if trimmed:
+        # The stub keeps E_LIMITS_NOT_OBSERVABLE (E_AGENT_LIMIT_TRUNCATED is registered for
+        # state ok only, and the not-observable statement must not be lost); the budget cut
+        # still surfaces in pagination.truncated/has_more/next_cursor and in this reason.
+        reason = f"{reason}; response trimmed to {budget} bytes"
     return envelope(
         signal,
         value,
         state="unknown",
         source=str(root),
-        reason=(
-            "no durable limits source exists: no limit/quota/budget table in any local"
-            " state.db, and the rate-limit tracker, account-usage cache and plan allotment"
-            " are process memory only (DESIGN §6.6.7)"
-        ),
+        reason=reason,
         code=LIMITS_NOT_OBSERVABLE_CODE,
         read_at=read_at,
     )
