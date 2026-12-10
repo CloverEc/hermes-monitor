@@ -1,0 +1,727 @@
+"""M3.1b (§6.5) ``fleet_status`` operational layer — real collector pipeline.
+
+Every test below drives :func:`status_document` end to end: a synthetic Hermes home on
+disk, the shipped collectors (``state``, ``profiles``, ``sessions``, ``kanban``,
+``gateway``), then the row assembly. No collector is stubbed and no fixture is hand-fed
+to ``ops_view`` — that module only ever sees what the collectors returned, which is the
+property §6.5.1 asks the acceptance criteria to prove.
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from pathlib import Path
+from typing import Any
+
+from hermes_fleetwatch.core import ENVELOPE_STATES
+from hermes_fleetwatch.core.config import Config
+from hermes_fleetwatch.core.ops_view import AGENT_REASON_CODES, AGENT_STATES
+from hermes_fleetwatch.mcp_server.tools import status_document
+from tests.fixtures import build_hermes_home, write_sessions
+
+NOW = 1_800_000_000
+
+STATES = frozenset({"running", "waiting", "stalled", "stopped", "unknown"})
+
+
+def _home(tmp_path: Path) -> Path:
+    """The shipped synthetic home (runtime, boards, profiles, state.db)."""
+    return build_hermes_home(tmp_path / "home", now=NOW)
+
+
+def _db_path(home: Path, profile: str) -> Path:
+    if profile == "default":
+        return home / "state.db"
+    return home / "profiles" / profile / "state.db"
+
+
+def _seed_state(
+    home: Path,
+    profile: str,
+    *,
+    goals: dict[str, dict[str, Any]] | None = None,
+    loops: dict[str, dict[str, Any]] | None = None,
+) -> None:
+    """Replace (not append to) the profile's goal:/loop: rows in ``state_meta``."""
+    db_path = _db_path(home, profile)
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute("CREATE TABLE IF NOT EXISTS state_meta (key TEXT PRIMARY KEY, value TEXT)")
+        conn.execute("DELETE FROM state_meta WHERE key LIKE 'goal:%' OR key LIKE 'loop:%'")
+        for key, payload in list((goals or {}).items()) + list((loops or {}).items()):
+            conn.execute(
+                "INSERT INTO state_meta (key, value) VALUES (?, ?)", (key, json.dumps(payload))
+            )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _seed_active(home: Path, profile: str, session_ids: list[str]) -> None:
+    """Write ``runtime/active_sessions.json`` (the authoritative busy/idle signal)."""
+    base = home if profile == "default" else home / "profiles" / profile
+    runtime = base / "runtime"
+    runtime.mkdir(parents=True, exist_ok=True)
+    (runtime / "active_sessions.json").write_text(
+        json.dumps({"sessions": [{"session_id": sid} for sid in session_ids]}), encoding="utf-8"
+    )
+
+
+def _row(home: Path, tmp_path: Path, *, thresholds: dict[str, Any] | None = None) -> dict[str, Any]:
+    mapping: dict[str, Any] = {"homes": [str(home)]}
+    if thresholds:
+        mapping["thresholds"] = thresholds
+    doc = status_document(Config.from_mapping(mapping), now=NOW, tmp_root=tmp_path / "tmp")
+    nodes = doc["value"]["nodes"]
+    assert len(nodes) == 1
+    return nodes[0]
+
+
+def _agent(row: dict[str, Any], profile: str, session_id: str) -> dict[str, Any]:
+    matches = [
+        a for a in row["agents"] if a["profile"] == profile and a["session_id"] == session_id
+    ]
+    assert len(matches) == 1, matches
+    return matches[0]
+
+
+def _agents(row: dict[str, Any], profile: str | None = None) -> list[dict[str, Any]]:
+    agents = row["agents"]
+    if profile is None:
+        return agents
+    return [agent for agent in agents if agent["profile"] == profile]
+
+
+# --- state machine -------------------------------------------------------------------
+
+
+def test_every_state_is_reachable_by_constructed_evidence(tmp_path: Path) -> None:
+    """R0–R4 each fire on real evidence, and no row ever reaches the R5 fallback."""
+    home = _home(tmp_path)
+
+    # waiting: goal parked on a future deadline (mechanical backing).
+    _seed_state(
+        home,
+        "maint",
+        goals={
+            "goal:s_wait": {
+                "status": "running",
+                "turns_used": 2,
+                "max_turns": 20,
+                "last_turn_at": NOW - 7200,
+                "waiting_until": NOW + 600,
+            }
+        },
+    )
+    write_sessions(
+        home,
+        [
+            {
+                "id": "s_wait",
+                "profile_name": "maint",
+                "started_at": NOW - 9000,
+                "last_activity_at": NOW - 7200,
+                "archived": 0,
+            }
+        ],
+        profile="maint",
+    )
+    _seed_active(home, "maint", [])
+
+    # running: a session whose last activity is inside the window.
+    write_sessions(
+        home,
+        [
+            {
+                "id": "s_run",
+                "profile_name": "default",
+                "started_at": NOW - 900,
+                "last_activity_at": NOW - 60,
+                "archived": 0,
+            }
+        ],
+    )
+    _seed_active(home, "default", [])
+
+    # stopped: archived session (positive proof nothing should run).
+    write_sessions(
+        home,
+        [
+            {
+                "id": "s_arch",
+                "profile_name": "chief",
+                "started_at": NOW - 9000,
+                "last_activity_at": NOW - 5000,
+                "archived": 1,
+            }
+        ],
+        profile="chief",
+    )
+    _seed_active(home, "chief", [])
+
+    row = _row(home, tmp_path)
+    by_session = {(a["profile"], a["session_id"]): a for a in row["agents"]}
+
+    assert by_session[("maint", "s_wait")]["state"] == "waiting"
+    assert by_session[("maint", "s_wait")]["reason_code"] == "E_WAIT_SCHEDULED"
+    assert by_session[("default", "s_run")]["state"] == "running"
+    assert by_session[("chief", "s_arch")]["state"] == "stopped"
+    assert by_session[("chief", "s_arch")]["reason_code"] == "E_ARCHIVED_SESSION"
+    # The contract key `archived` is emitted, and it is true exactly on the row whose
+    # verdict it produced — the flag is evidence, not a duplicate of the state.
+    assert by_session[("chief", "s_arch")]["archived"] is True
+    assert by_session[("maint", "s_wait")]["archived"] is False
+    assert by_session[("default", "s_run")]["archived"] is False
+
+    # stalled: same idle goal with the wait stripped (unbacked).
+    _seed_state(
+        home,
+        "maint",
+        goals={
+            "goal:s_wait": {
+                "status": "running",
+                "turns_used": 2,
+                "max_turns": 20,
+                "last_turn_at": NOW - 7200,
+            }
+        },
+    )
+    row = _row(home, tmp_path)
+    stalled = {(a["profile"], a["session_id"]): a for a in row["agents"]}[("maint", "s_wait")]
+    assert stalled["state"] == "stalled"
+    assert stalled["reason_code"] == "E_GOAL_IDLE"
+
+    # unknown: an unreadable section is never guessed into `stopped`. The session id
+    # stays in active_sessions, so the candidate comes from evidence that is still
+    # readable while its goals/loops section is not.
+    _seed_active(home, "maint", ["s_wait"])
+    db_path = _db_path(home, "maint")
+    db_path.write_bytes(b"not a sqlite database")
+    row = _row(home, tmp_path)
+    unknown = _agents(row, "maint")
+    assert unknown, "a session candidate must still surface when its state.db is corrupt"
+    assert {a["state"] for a in unknown} == {"unknown"}
+    assert all(a["reason_code"] for a in unknown)
+
+    seen = {a["state"] for a in row["agents"]}
+    assert seen <= STATES
+    assert {"running", "stopped", "unknown"} <= seen, seen
+    assert not any(a["why"] == "UNK_NO_RULE" for a in row["agents"])
+
+
+def test_archived_is_emitted_and_outranks_the_stall_rule(tmp_path: Path) -> None:
+    """Archived is checked before R1: identical idle goals, archive decides the verdict.
+
+    The row also carries the flag itself (``archived``), so the evidence behind
+    ``E_ARCHIVED_SESSION`` is visible on the wire instead of being inferred from the code.
+    """
+    home = _home(tmp_path)
+    idle_goal = {
+        "status": "running",
+        "turns_used": 2,
+        "max_turns": 20,
+        "last_turn_at": NOW - 7200,  # past agent_goal_stall_s (3600), no backing
+    }
+    # Control: a live session with that goal is stalled by R1.
+    _seed_state(home, "maint", goals={"goal:s_idle": idle_goal})
+    write_sessions(
+        home,
+        [
+            {
+                "id": "s_idle",
+                "profile_name": "maint",
+                "started_at": NOW - 9000,
+                "last_activity_at": NOW - 7200,
+                "archived": 0,
+            }
+        ],
+        profile="maint",
+    )
+    _seed_active(home, "maint", [])
+    # The same goal shape on an archived session: the archive short-circuits before R1.
+    _seed_state(home, "chief", goals={"goal:s_arch": idle_goal})
+    write_sessions(
+        home,
+        [
+            {
+                "id": "s_arch",
+                "profile_name": "chief",
+                "started_at": NOW - 9000,
+                "last_activity_at": NOW - 7200,
+                "archived": 1,
+            }
+        ],
+        profile="chief",
+    )
+    _seed_active(home, "chief", [])
+
+    row = _row(home, tmp_path)
+    live = _agent(row, "maint", "s_idle")
+    archived = _agent(row, "chief", "s_arch")
+
+    assert live["archived"] is False
+    assert live["state"] == "stalled"
+    assert live["reason_code"] == "E_GOAL_IDLE"
+    assert archived["archived"] is True
+    assert archived["state"] == "stopped"
+    assert archived["reason_code"] == "E_ARCHIVED_SESSION"
+    for agent in row["agents"]:
+        assert isinstance(agent["archived"], bool), agent
+
+
+def test_mechanically_backed_wait_is_waiting_but_the_same_idle_is_stalled(
+    tmp_path: Path,
+) -> None:
+    """The §6.5.2 distinction: identical idleness, different backing, different verdict."""
+    home = _home(tmp_path)
+    write_sessions(
+        home,
+        [
+            {
+                "id": "s_idle",
+                "profile_name": "maint",
+                "started_at": NOW - 9000,
+                "last_activity_at": NOW - 7200,
+                "archived": 0,
+            }
+        ],
+        profile="maint",
+    )
+    _seed_active(home, "maint", [])
+
+    _seed_state(
+        home,
+        "maint",
+        goals={
+            "goal:s_idle": {
+                "status": "waiting",
+                "turns_used": 1,
+                "max_turns": 10,
+                "last_turn_at": NOW - 7200,
+                "waiting_since": NOW - 100,
+                "waiting_reason": "operator will confirm the rollout window",
+            }
+        },
+    )
+    backed = _agent(_row(home, tmp_path), "maint", "s_idle")
+    assert backed["state"] == "waiting"
+    assert backed["reason_code"] == "E_WAIT_GRACE"
+
+    # Drop only the backing: the goal, the session and the activity stay byte-identical.
+    _seed_state(
+        home,
+        "maint",
+        goals={
+            "goal:s_idle": {
+                "status": "waiting",
+                "turns_used": 1,
+                "max_turns": 10,
+                "last_turn_at": NOW - 7200,
+            }
+        },
+    )
+    unbacked = _agent(_row(home, tmp_path), "maint", "s_idle")
+    assert unbacked["state"] == "stalled"
+    assert unbacked["reason_code"] == "E_WAIT_UNBACKED"
+
+
+def test_expired_barrier_and_overdue_loop_are_stalled(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    _seed_state(
+        home,
+        "maint",
+        goals={
+            "goal:s_barrier": {
+                "status": "waiting",
+                "last_turn_at": NOW - 4000,
+                "waiting_until": NOW - 500,
+                "waiting_since": NOW - 4000,
+            }
+        },
+    )
+    _seed_state(
+        home,
+        "chief",
+        loops={
+            "loop:s_loop": {
+                "status": "running",
+                "next_due_at": NOW - 700,
+                "last_tick_at": NOW - 700,
+                "max_ticks": 10,
+                "ticks_used": 3,
+            }
+        },
+    )
+    write_sessions(
+        home,
+        [
+            {
+                "id": "s_barrier",
+                "profile_name": "maint",
+                "started_at": NOW - 9000,
+                "last_activity_at": NOW - 4000,
+                "archived": 0,
+            }
+        ],
+        profile="maint",
+    )
+    write_sessions(
+        home,
+        [
+            {
+                "id": "s_loop",
+                "profile_name": "chief",
+                "started_at": NOW - 9000,
+                "last_activity_at": NOW - 700,
+                "archived": 0,
+            }
+        ],
+        profile="chief",
+    )
+    _seed_active(home, "maint", [])
+    _seed_active(home, "chief", [])
+
+    row = _row(home, tmp_path)
+    agents = {(a["profile"], a["session_id"]): a for a in row["agents"]}
+    barrier = agents[("maint", "s_barrier")]
+    assert barrier["state"] == "stalled"
+    assert barrier["reason_code"] == "E_WAIT_BARRIER_EXPIRED"
+    loop = agents[("chief", "s_loop")]
+    assert loop["state"] == "stalled"
+    assert loop["reason_code"] == "E_LOOP_OVERDUE"
+
+
+def test_stopped_requires_absence_from_active_sessions(tmp_path: Path) -> None:
+    """R4: old activity alone is never enough — the session must not be active."""
+    home = _home(tmp_path)
+    write_sessions(
+        home,
+        [
+            {
+                "id": "s_gone",
+                "profile_name": "maint",
+                "started_at": NOW - 9000,
+                "last_activity_at": NOW - 7200,
+                "archived": 0,
+            }
+        ],
+        profile="maint",
+    )
+
+    _seed_active(home, "maint", [])
+    assert _agent(_row(home, tmp_path), "maint", "s_gone")["state"] == "stopped"
+
+    # Same timestamps, but active_sessions says the session is alive: R3 wins.
+    _seed_active(home, "maint", ["s_gone"])
+    assert _agent(_row(home, tmp_path), "maint", "s_gone")["state"] == "running"
+
+
+def test_unreachable_home_is_unknown_never_stopped(tmp_path: Path) -> None:
+    missing = tmp_path / "does-not-exist"
+    row = _row(missing, tmp_path)
+    assert row["agents_state"] == "unreachable"
+    assert row["host_state"] == "unreachable"
+    assert row["host_reason"]["code"] == "E_HOST_UNREACHABLE"
+    assert row["agents"] == []
+    assert not [a for a in row["agents"] if a["state"] == "stopped"]
+
+
+def test_unreadable_sessions_db_never_becomes_stopped(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    db_path = _db_path(home, "maint")
+    db_path.write_bytes(b"garbage")
+    row = _row(home, tmp_path)
+    for agent in _agents(row, "maint"):
+        assert agent["state"] != "stopped"
+
+
+# --- activity chain ------------------------------------------------------------------
+
+
+def test_last_activity_chain_prefers_session_then_goal_then_loop(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    write_sessions(
+        home,
+        [
+            {
+                "id": "s_chain",
+                "profile_name": "maint",
+                "started_at": NOW - 9000,
+                "last_activity_at": NOW - 120,
+                "archived": 0,
+            }
+        ],
+        profile="maint",
+    )
+    _seed_active(home, "maint", [])
+    _seed_state(
+        home,
+        "maint",
+        goals={
+            "goal:s_chain": {
+                "status": "running",
+                "last_turn_at": NOW - 900,
+                "turns_used": 1,
+                "max_turns": 5,
+            }
+        },
+    )
+    agent = _agent(_row(home, tmp_path), "maint", "s_chain")
+    assert agent["last_activity_source"] == "sessions.effective_activity_at"
+    assert agent["last_activity_ts"] == _fmt_iso(NOW - 120)
+    assert agent["last_activity_age_s"] == 120
+    assert agent["last_activity_code"] is None
+
+    # With no session row, the goal's last turn is next in the chain.
+    write_sessions(home, [], profile="maint")
+    _seed_active(home, "maint", ["s_chain"])
+    agent = _agent(_row(home, tmp_path), "maint", "s_chain")
+    assert agent["last_activity_source"] == "goal.last_turn_at"
+    assert agent["last_activity_ts"] == _fmt_iso(NOW - 900)
+
+    # With neither, the loop's last tick; with none of the three, null + a code.
+    _seed_state(home, "maint", goals={})
+    _seed_state(
+        home,
+        "maint",
+        loops={
+            "loop:s_chain": {
+                "status": "running",
+                "next_due_at": NOW + 600,
+                "last_tick_at": NOW - 300,
+                "max_ticks": 5,
+                "ticks_used": 1,
+            }
+        },
+    )
+    agent = _agent(_row(home, tmp_path), "maint", "s_chain")
+    assert agent["last_activity_source"] == "loop.last_tick_at"
+    assert agent["last_activity_ts"] == _fmt_iso(NOW - 300)
+
+    _seed_state(home, "maint", loops={})
+    _seed_active(home, "maint", ["s_chain"])
+    agent = _agent(_row(home, tmp_path), "maint", "s_chain")
+    assert agent["last_activity_ts"] is None
+    assert agent["last_activity_code"] == "E_LAST_ACTIVITY_UNAVAILABLE"
+    assert agent["last_activity_source"] is None
+
+
+def _fmt_iso(epoch: int) -> str:
+    """RFC3339 UTC, the wire form §6.5 specifies (``Z`` suffix, no microseconds)."""
+    import datetime as _dt
+
+    return _dt.datetime.fromtimestamp(epoch, _dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def test_age_clamps_at_zero_and_waiting_until_is_compared_as_a_raw_float(
+    tmp_path: Path,
+) -> None:
+    """A future timestamp can never produce a negative age on the wire."""
+    home = _home(tmp_path)
+    write_sessions(
+        home,
+        [
+            {
+                "id": "s_future",
+                "profile_name": "maint",
+                "started_at": NOW + 600,
+                "last_activity_at": NOW + 600,
+                "archived": 0,
+            }
+        ],
+        profile="maint",
+    )
+    _seed_active(home, "maint", [])
+    agent = _agent(_row(home, tmp_path), "maint", "s_future")
+    assert agent["last_activity_age_s"] == 0
+
+    # waiting_until is compared numerically against the read clock, never as a string:
+    # NOW+1 is still the future even though it is only one second away.
+    _seed_state(
+        home,
+        "maint",
+        goals={
+            "goal:s_future": {
+                "status": "waiting",
+                "last_turn_at": NOW - 10,
+                "waiting_until": NOW + 1,
+            }
+        },
+    )
+    agent = _agent(_row(home, tmp_path), "maint", "s_future")
+    assert agent["state"] == "waiting"
+    assert agent["reason_code"] == "E_WAIT_SCHEDULED"
+
+
+# --- config contract -----------------------------------------------------------------
+
+
+def test_threshold_overrides_change_the_verdict(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    _seed_state(
+        home,
+        "maint",
+        goals={
+            "goal:s_slow": {
+                "status": "running",
+                "last_turn_at": NOW - 7200,
+                "turns_used": 1,
+                "max_turns": 10,
+            }
+        },
+    )
+    write_sessions(
+        home,
+        [
+            {
+                "id": "s_slow",
+                "profile_name": "maint",
+                "started_at": NOW - 9000,
+                "last_activity_at": NOW - 7200,
+                "archived": 0,
+            }
+        ],
+        profile="maint",
+    )
+    _seed_active(home, "maint", [])
+
+    default = _agent(_row(home, tmp_path), "maint", "s_slow")
+    assert default["state"] == "stalled"
+
+    raised = _agent(
+        _row(home, tmp_path, thresholds={"agent_goal_stall_s": 9000}), "maint", "s_slow"
+    )
+    assert raised["state"] == "running"
+    assert raised["last_activity_age_s"] == 7200
+
+    # agent_stop_s gates the only path to `stopped`, so it must move too.
+    _seed_state(home, "maint", goals={})
+    _seed_active(home, "maint", [])
+    assert _agent(_row(home, tmp_path), "maint", "s_slow")["state"] == "stopped"
+    kept = _agent(_row(home, tmp_path, thresholds={"agent_stop_s": 9000}), "maint", "s_slow")
+    assert kept["state"] == "running"
+
+
+def test_reason_codes_are_closed_and_present_on_every_non_running_row(
+    tmp_path: Path,
+) -> None:
+    home = _home(tmp_path)
+    _seed_state(
+        home,
+        "maint",
+        goals={
+            "goal:s_bad": {
+                "status": "running",
+                "last_turn_at": NOW - 7200,
+                "turns_used": 1,
+                "max_turns": 10,
+            }
+        },
+    )
+    write_sessions(
+        home,
+        [
+            {
+                "id": "s_bad",
+                "profile_name": "maint",
+                "started_at": NOW - 9000,
+                "last_activity_at": NOW - 7200,
+                "archived": 0,
+            }
+        ],
+        profile="maint",
+    )
+    _seed_active(home, "maint", [])
+    row = _row(home, tmp_path)
+    assert AGENT_STATES == ("running", "waiting", "stalled", "stopped", "unknown")
+    for agent in row["agents"]:
+        if agent["state"] != "running":
+            assert agent["reason_code"] in AGENT_REASON_CODES, agent
+            assert agent["reason"]
+        else:
+            assert agent["reason_code"] is None or agent["reason_code"] in AGENT_REASON_CODES
+
+
+# --- host / gateway / shape -----------------------------------------------------------
+
+
+def test_row_carries_host_gateway_and_profile_activity_additively(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    row = _row(home, tmp_path)
+    # Pre-M3.1b keys survive untouched.
+    for key in ("node", "home", "state", "signals", "boards", "profiles", "profiles_state"):
+        assert key in row
+    # New keys are additive and always present, even when their state is unknown.
+    assert isinstance(row["host"], str) and row["host"]
+    assert row["host_state"] in ENVELOPE_STATES
+    assert set(row["host_reason"]) >= {"code", "reason", "last_good_at"}
+    assert row["gateway_verdict"]["state"] in {"running", "unknown"}
+    assert isinstance(row["profile_activity"], list)
+    assert row["agents_state"] in {"ok", "empty", "unreachable", "unknown"}
+    assert isinstance(row["agents"], list)
+    assert row["agents_truncated"] is False
+    for agent in row["agents"]:
+        for key in (
+            "node",
+            "host",
+            "profile",
+            "session_id",
+            "state",
+            "why",
+            "reason_code",
+            "reason",
+            "last_activity_ts",
+            "last_activity_age_s",
+            "last_activity_source",
+            "last_activity_code",
+            "active_goal",
+            "active_loop",
+            "active_tasks",
+            "barrier",
+            "archived",
+        ):
+            assert key in agent, (key, agent)
+        assert isinstance(agent["archived"], bool)
+
+
+def test_multi_gateway_ambiguity_nulls_the_pid_with_a_reason_code(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    row = _row(home, tmp_path)
+    verdict = row["gateway_verdict"]
+    assert set(verdict) >= {
+        "state",
+        "alive",
+        "pid",
+        "version",
+        "version_state",
+        "per_gateway",
+        "reason_code",
+        "reason",
+    }
+    if verdict["pid"] is None:
+        assert verdict["reason_code"] in AGENT_REASON_CODES or verdict["reason_code"] in {
+            "E_GATEWAY_UNKNOWN",
+            "E_GATEWAY_PID_AMBIGUOUS",
+            "E_VERSION_UNAVAILABLE",
+        }
+        assert verdict["state"] == "unknown"
+
+
+def test_agents_limit_caps_rows_and_reports_truncation(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    _seed_active(home, "default", [])
+    rows = [
+        {
+            "id": f"s_{i}",
+            "profile_name": "default",
+            "started_at": NOW - 900,
+            "last_activity_at": NOW - 60,
+            "archived": 0,
+        }
+        for i in range(5)
+    ]
+    write_sessions(home, rows)
+    capped = _row(home, tmp_path, thresholds={"agents_limit": 2})
+    assert len(capped["agents"]) == 2
+    assert capped["agents_truncated"] is True

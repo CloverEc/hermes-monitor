@@ -30,6 +30,7 @@ from typing import Any, Final
 
 from hermes_fleetwatch.core import envelope
 from hermes_fleetwatch.core.config import Config
+from hermes_fleetwatch.core.ops_view import build_ops_view
 from hermes_fleetwatch.core.redact import REDACTED, redact_obj, redact_text
 from hermes_fleetwatch.core.sessions import SessionsApi
 from hermes_fleetwatch.core.snapshot import (
@@ -338,6 +339,18 @@ def status_document(
                 "ok": sum(1 for f in item.findings if f.get("state") == "ok"),
             },
         }
+        # M3.1b (§6.5): additive operational view derived from the collectors already in
+        # the snapshot — no new probe runs here. ``host`` is the M4 hook: a remote node's
+        # rows carry the same shape, only ``name`` differs.
+        ops = build_ops_view(item, cfg, now=int(item.read_at), tmp_root=tmp_root)
+        row["host"] = ops["host"]["name"]
+        row["host_state"] = ops["host"]["host_state"]
+        row["host_reason"] = ops["host"]["health"]
+        row["gateway_verdict"] = ops["gateway"]
+        row["profile_activity"] = ops["profile_activity"]
+        row["agents"] = ops["agents"]
+        row["agents_state"] = ops["agents_state"]
+        row["agents_truncated"] = ops["agents_truncated"]
         rows.append(row)
     effective_limit = max(1, min(int(limit), 1000)) if limit is not None else None
     truncated = effective_limit is not None and len(rows) > effective_limit

@@ -131,6 +131,22 @@ class ThresholdsCfg:
     orphan_retention_override_days: int | None = None
     reclaim_storm_per_10min: int = 5
     worker_pid_trust: bool = True
+    #: M3.1b (DESIGN §6.5) — the agent verdict window. Scoped to the derived
+    #: ``fleet_status`` agent rows on purpose: the M2 findings still read
+    #: ``goal_stall_s``/``barrier_grace_s`` (§5.4/§6.4 pin those at 900/120), and
+    #: changing them here would silently move every shipped finding boundary.
+    #: How far back a session may have been active and still be an agent candidate.
+    #: Must stay well above ``agent_stop_s``: an idle window narrower than the stop proof
+    #: would drop ``stopped`` rows before they could ever be reported.
+    agent_activity_window_s: int = 86400
+    #: Zero activity evidence for longer than this is proof nothing should run (R4).
+    agent_stop_s: int = 3600
+    #: Agent-layer goal idle bound (R1a); stricter than a live turn is not required here.
+    agent_goal_stall_s: int = 3600
+    #: Agent-layer wait-barrier grace (R1b/R2c).
+    agent_barrier_grace_s: int = 200
+    #: Hard cap on agent rows per node; ``agents_truncated`` says when it bit.
+    agents_limit: int = 200
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -150,6 +166,11 @@ class ThresholdsCfg:
             "orphan_retention_override_days": self.orphan_retention_override_days,
             "reclaim_storm_per_10min": self.reclaim_storm_per_10min,
             "worker_pid_trust": self.worker_pid_trust,
+            "agent_activity_window_s": self.agent_activity_window_s,
+            "agent_stop_s": self.agent_stop_s,
+            "agent_goal_stall_s": self.agent_goal_stall_s,
+            "agent_barrier_grace_s": self.agent_barrier_grace_s,
+            "agents_limit": self.agents_limit,
         }
 
 
@@ -437,6 +458,11 @@ _THRESHOLD_KEYS: Final = (
     "orphan_retention_override_days",
     "reclaim_storm_per_10min",
     "worker_pid_trust",
+    "agent_activity_window_s",
+    "agent_stop_s",
+    "agent_goal_stall_s",
+    "agent_barrier_grace_s",
+    "agents_limit",
 )
 _JOURNAL_KEYS: Final = ("path", "daily_retention_days", "node_timeout_s")
 _RESOURCES_KEYS: Final = (

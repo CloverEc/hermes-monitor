@@ -1,6 +1,6 @@
 {
  "name": "fleet_status",
- "description": "Per-node summary: gateway topology (§5.1), profile inventory (rows list profile names and carry profiles_state — the profiles envelope's own state — so an empty list is never mistaken for a verified-empty directory), goal/loop/cron signals, dispatch-guard and worktree collection, exit status.",
+ "description": "Per-node summary: gateway topology (\u00a75.1), profile inventory (rows list profile names and carry profiles_state \u2014 the profiles envelope's own state \u2014 so an empty list is never mistaken for a verified-empty directory), goal/loop/cron signals, dispatch-guard and worktree collection, exit status. M3.1b (\u00a76.5) adds an operational layer to every row: host/host_state/host_reason, a gateway_verdict (state, alive, pid, version, version_state, per_gateway, reason_code), per-profile activity, and agent rows at node+profile+session granularity with a five-state verdict (running|waiting|stalled|stopped|unknown) plus a machine-readable reason_code \u2014 unknown when the evidence or clock is insufficient, never conflated with stopped.",
  "inputSchema": {
   "type": "object",
   "properties": {
@@ -37,6 +37,14 @@
   "worktrees",
   "logs",
   "resources",
-  "exit_status"
+  "exit_status",
+  "host",
+  "host_state",
+  "host_reason",
+  "gateway_verdict",
+  "profile_activity",
+  "agents",
+  "agents_state",
+  "agents_truncated"
  ]
 }
