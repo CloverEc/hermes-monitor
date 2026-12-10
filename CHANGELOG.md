@@ -368,6 +368,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     the state — closing the gap where `docs/fleet-status.md` listed the key and
     `_agent_row()` omitted it.
 
+- **M3.4a — `fleet_usage` and `fleet_agents` (DESIGN §6.6).** Two read-only per-profile
+  tools; the server advertised nine until the follow-up release grew it to eleven. Both are
+  bound to the §5.9 keyset-cursor contract (default 200, cap 500, revision folding the ledger
+  high-water rowid), carry the 64 KiB envelope budget that drops whole rows tail-first, and
+  register the first runtime use of `E_AGENT_LIMIT_TRUNCATED` (defined in DESIGN §6.5.4 — this
+  change is its first registration; the code was not present in `core/__init__.py` before).
+  - `core.usage` — `fleet_usage` aggregates one profile's sessions ledger rows
+    (`model`, `api_calls`, token and cost fields) over a `today|7d|30d|month|all` period
+    (`30d` default, code constants `DEFAULT_PERIOD`/`AGENT_DEFAULT_PERIOD`, ordered `asc`),
+    with `unrecorded` cost/model emitted as `null` plus a reason code — never a zero, never an
+    estimate. `fleet_agents` answers "what is this profile's agent doing right now":
+    verdict rows over the same evidence classes as the `fleet_status` agent rows, scoped by
+    `sessions.allow_profiles`.
+  - Closure review F1–F10 at `21d0e40`: the `fleet_agents` filter echo passes through
+    `_redacted_filters`, so a credential-shaped `provider` argument is never reflected in
+    cleartext (HIGH); `NA_DELEGATION_SESSION_UNLINKED` joined `NA_CODES`; `include_delegation_rows`
+    is covered for the 50-row per-parent cap and pagination accounting; synthetic rows live
+    inside the same byte budget, and rows that do not fit set `pagination.truncated` with
+    `synthetic_rows_omitted` rather than a fabricated `has_more`; `end_reason` is clamped to
+    256 chars with `end_reason_truncated` instead of storing unbounded user text.
+  - `schema/fleet_usage.json` and `schema/fleet_agents.json` (`additionalProperties: false`,
+    `x-payload-keys`), contract in `docs/fleet-usage.md`, registered with `readOnlyHint: true`.
+  - Tests: 870 total (base-only 772, ignoring `tests/test_mcp_server.py`) (at 21d0e40), adding
+    `tests/test_usage.py` — closed-vocabulary `NA_*` invariants, cursor/revision invalidation,
+    budget truncation without partial rows, read-only proof (no WAL bytes written), and the
+    delegation-row cap accounting.
+
 - **M3.4b — configured providers and the limits that cannot be observed (DESIGN v0.9 §6.6.4,
   §6.6.7, §6.6.8).** Two more read-only tools; the server now advertises eleven.
   - `core.providers` — `fleet_providers` reports, per allow-listed profile, what local
@@ -401,11 +428,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     (`additionalProperties: false`, `x-payload-keys`), registered with `readOnlyHint: true`,
     contract in `docs/fleet-providers.md`, and the nine→eleven tool count updated in
     `README.md` and `docs/chatgpt-connect.md`.
-  - Tests: 923 total (base-only 825, ignoring `tests/test_mcp_server.py`), adding
+  - Tests: 923 total (base-only 825, ignoring `tests/test_mcp_server.py`) (at ca1714d), adding
     `tests/test_providers.py` — credential-shaped key/value non-leakage, null-not-zero,
     default-deny refusal without echoing the denied name, endpoint reduction, cursor
     invalidation on config edit, budget truncation without a partial row, and the
     limits-are-declared-unavailable invariants.
+  - Follow-up `ac0dbad` (closure review F1–F3) added two `fleet_provider_limits` regressions
+    — cursor invalidation on a config edit, and budget truncation that keeps both the
+    `E_LIMITS_NOT_OBSERVABLE` envelope code and the pagination flags — taking the branch to
+    925 tests (base-only 827) (at ac0dbad).
 
 ## [0.0.1] - 2026-12-09
 
