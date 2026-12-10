@@ -67,7 +67,8 @@ EXPECTED_ERROR_CODES = (
     "E_LOOP_SECTION_UNREADABLE",
     "E_TASK_INDEX_UNREADABLE",
     "E_AGENT_EVIDENCE_INSUFFICIENT",
-    # §6.5.4 (pre-existing): agents capped at ``agents_limit``.
+    # §6.5.4 code, defined in the design table; first registered in the runtime taxonomy
+    # by M3.4a (it was never in ``core/__init__.py`` at the base commit).
     "E_AGENT_LIMIT_TRUNCATED",
 )
 

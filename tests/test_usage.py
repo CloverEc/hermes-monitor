@@ -18,6 +18,7 @@ import pytest
 from hermes_fleetwatch.core.config import RedactionCfg, SessionsCfg
 from hermes_fleetwatch.core.usage import (
     AGENT_MAX_LIMIT,
+    DELEGATION_ROW_LIMIT,
     NA_CODES,
     UsageApi,
 )
@@ -196,6 +197,33 @@ def _write_db(path: Path, *, usage: list[tuple[Any, ...]], sessions: list[tuple[
             "INSERT INTO session_model_usage VALUES (" + ",".join("?" * 18) + ")", usage
         )
         conn.executemany("INSERT INTO sessions VALUES (" + ",".join("?" * 21) + ")", sessions)
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _insert_delegations(
+    db: Path, *, parent: str = "a1", count: int = 1, role: str = "worker"
+) -> None:
+    conn = sqlite3.connect(db)
+    try:
+        conn.executemany(
+            "INSERT INTO async_delegations (delegation_id, parent_session_id, state,"
+            " dispatched_at, delivered_at, delivery_state, task_json)"
+            " VALUES (?,?,?,?,?,?,?)",
+            [
+                (
+                    f"d{i}",
+                    parent,
+                    "done",
+                    NOW - 100,
+                    NOW - 50,
+                    "delivered",
+                    json.dumps({"role": role, "model": "model-a"}),
+                )
+                for i in range(count)
+            ],
+        )
         conn.commit()
     finally:
         conn.close()
@@ -483,6 +511,30 @@ def test_redaction_applies_to_provider_strings(tmp_path: Path) -> None:
     assert "REDACTED" in payload
 
 
+def test_agents_filter_echo_redacts_provider_argument(tmp_path: Path) -> None:
+    """F1: the ``fleet_agents`` filter echo passes caller input through the redactor."""
+    secret = "sk-" + "a1b2c3d4e5f6g7h8i9j0k1l2"
+    root = tmp_path / "hermes"
+    _write_db(
+        root / "profiles" / "alpha" / "state.db",
+        usage=[_usage("a1", provider=secret)],
+        sessions=[_session("a1", provider=secret)],
+    )
+    api = UsageApi(
+        root,
+        SessionsCfg(allow_profiles=("alpha",)),
+        redaction=RedactionCfg(),
+    )
+    env = api.agents(provider=secret, read_at=NOW)
+    payload = json.dumps(env)
+    assert secret not in payload
+    assert "REDACTED" in payload
+    # The echoed filter value itself must be redacted, not just the agent rows.
+    echoed = env["value"]["filters"]["provider"]
+    assert echoed != secret
+    assert "REDACTED" in echoed
+
+
 # --- S6: agents ---------------------------------------------------------------------
 
 
@@ -574,6 +626,74 @@ def test_agents_delegations_unlinked_when_no_child_session(home: Path) -> None:
     assert synthetic_env["value"]["pagination"]["synthetic_rows"] == 1
 
 
+def test_agents_synthetic_rows_cap_and_reason_vocabulary(home: Path) -> None:
+    _insert_delegations(home / "profiles" / "alpha" / "state.db", count=51)
+    env = _api(home).agents(include_delegation_rows=True, read_at=NOW)
+    synthetic = [row for row in env["value"]["agents"] if row["source"] == "delegation"]
+    assert len(synthetic) == DELEGATION_ROW_LIMIT == 50
+    assert env["value"]["pagination"]["synthetic_rows"] == 50
+    # F2: the synthetic row's reason token belongs to the closed NA vocabulary.
+    assert "NA_DELEGATION_SESSION_UNLINKED" in NA_CODES
+    for row in synthetic:
+        assert row["session_id"] is None
+        assert row["why"]["session_id"] == "NA_DELEGATION_SESSION_UNLINKED"
+        unknown = {code for code in row["why"].values() if code.startswith("NA_")} - set(NA_CODES)
+        assert not unknown, unknown
+
+
+def test_agents_synthetic_rows_are_counted_in_pagination(home: Path) -> None:
+    _insert_delegations(home / "profiles" / "alpha" / "state.db", parent="a5", count=2)
+    page = _api(home).agents(limit=2, include_delegation_rows=True, read_at=NOW)
+    value = page["value"]
+    page_ids = {row["session_id"] for row in value["agents"] if row["source"] != "delegation"}
+    synthetic = [row for row in value["agents"] if row["source"] == "delegation"]
+    assert synthetic  # a5 is on the first (descending) page
+    assert value["pagination"]["count"] == len(value["agents"])
+    assert value["pagination"]["synthetic_rows"] == len(synthetic)
+    # Synthetic rows are derived from the delivered session page only.
+    assert {row["parent_session_id"] for row in synthetic} <= page_ids
+    assert value["pagination"]["has_more"] is True
+    assert value["pagination"]["next_cursor"]
+
+
+def test_agents_synthetic_rows_fit_the_byte_budget(tmp_path: Path) -> None:
+    root = tmp_path / "hermes"
+    _write_db(
+        root / "profiles" / "alpha" / "state.db",
+        usage=[_usage("a1")],
+        sessions=[_session("a1", profile_name="alpha")],
+    )
+    _insert_delegations(root / "profiles" / "alpha" / "state.db", count=60, role="r" * 1500)
+    api = UsageApi(
+        root,
+        SessionsCfg(allow_profiles=("alpha",), response_budget_bytes=4096),
+    )
+    env = api.agents(include_delegation_rows=True, read_at=NOW)
+    value = env["value"]
+    size = len(json.dumps(value, sort_keys=True, separators=(",", ":")))
+    assert size <= 4096
+    pagination = value["pagination"]
+    assert pagination["truncated"] is True
+    assert pagination["synthetic_rows_omitted"] > 0
+    assert pagination["synthetic_rows"] + pagination["synthetic_rows_omitted"] == 50
+    assert pagination["count"] == len(value["agents"])
+    assert env["code"] == "E_AGENT_LIMIT_TRUNCATED"
+
+
+def test_agent_end_reason_is_bounded_and_flagged(home: Path) -> None:
+    db = home / "profiles" / "alpha" / "state.db"
+    conn = sqlite3.connect(db)
+    try:
+        conn.execute("UPDATE sessions SET end_reason = ? WHERE id = 'a1'", ("x" * 300,))
+        conn.commit()
+    finally:
+        conn.close()
+    rows = {row["session_id"]: row for row in _api(home).agents(read_at=NOW)["value"]["agents"]}
+    assert len(rows["a1"]["end_reason"]) == 256
+    assert rows["a1"]["end_reason_truncated"] is True
+    assert rows["a2"]["end_reason_truncated"] is False
+
+
 def test_agents_include_usage_false_omits_blocks(home: Path) -> None:
     env = _api(home).agents(include_usage=False, read_at=NOW)
     for row in env["value"]["agents"]:
@@ -619,10 +739,17 @@ def test_bad_period_is_a_coded_request_error(home: Path) -> None:
 
 def test_fleet_usage_is_read_only(home: Path) -> None:
     db = home / "profiles" / "alpha" / "state.db"
+    wal = db.parent / "state.db-wal"
     before = db.read_bytes()
+    wal_before = wal.read_bytes() if wal.exists() else None
     _api(home).usage(period="30d", read_at=NOW)
     assert db.read_bytes() == before
-    assert not (db.parent / "state.db-wal").exists() or True
+    # The reader must not create a WAL sidecar; if one was already there (an upstream
+    # writer left it), its bytes must be untouched.
+    if wal_before is None:
+        assert not wal.exists()
+    else:
+        assert wal.read_bytes() == wal_before
 
 
 def test_no_query_ever_names_a_sensitive_column() -> None:

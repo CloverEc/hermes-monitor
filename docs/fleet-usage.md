@@ -25,14 +25,14 @@ DESIGN §3.2 envelope. This document is the operator-facing contract for DESIGN 
 | --- | --- |
 | `node` | fleet node name; defaults to the local node |
 | `profile` / `profiles` | mutually exclusive scope, must be allow-listed |
-| `period` | relative window (`1h`, `24h`, `7d`, `30d`, `90d`, `all`; default `30d`); mutually exclusive with `since`/`until`. The applied window is always echoed in `period.label` |
+| `period` | relative window (`today`, `7d`, `30d`, `month`, `all`; default `30d`); mutually exclusive with `since`/`until`. The applied window is always echoed in `period.label` |
 | `since` / `until` | explicit window; `since` alone means "from then until now" |
 | `group_by` | `profile`, `host`, `provider`, `model`, `day`, `task` or `billing_mode` (default `profile`) |
 | `task_scope` | `main_loop` (`task = ''`), `auxiliary` (`task != ''`) or `all` (default) |
 | `host` | reporting node filter — see the limitation in §6 |
 | `provider` / `model` / `billing_mode` | exact-match filters |
 | `include_sessions` | attach the first 10 contributing session ids to each group |
-| `order` | `asc` or `desc` (default `desc`) on the group key |
+| `order` | `asc` or `desc` (default `asc`) on the group key |
 | `limit` / `cursor` | keyset pagination; a cursor is bound to the query fingerprint and the resolved window, so changing a filter mid-pagination is `E_CURSOR_INVALID` rather than a silent page shift |
 
 Payload keys: `period`, `filters`, `measurement`, `totals`, `coverage`, `reconciliation`,
@@ -89,7 +89,9 @@ Payload keys: `period`, `filters`, `agents`, `pagination`.
 Lifecycle is **durable-only**: `live_state` is always `null` with `NA_NOT_EVALUATED`, and a
 session whose end was never recorded reads `lifecycle: unknown` (basis
 `durable_proxy`) rather than being guessed open or ended. `agent_id` is
-`node|profile|session`, stable across reads.
+`node|profile|session`, stable across reads. `end_reason` is verbatim (§6.6.3) up to 256
+characters; a longer value is cut and flagged with `end_reason_truncated: true` rather than
+carrying unbounded text into the payload.
 
 The per-agent `usage` block uses the ledger's own column vocabulary — `input_tokens`,
 `output_tokens`, `cache_read_tokens`, `cache_write_tokens`, `reasoning_tokens`,
@@ -108,8 +110,12 @@ table records no child session id, so a delegation can never be linked to an inv
 `include_delegation_rows: true` additionally appends synthetic agent rows for those workers:
 `agent_id = node|profile|delegation:<delegation_id>`, `session_id: null`,
 `why.session_id = NA_DELEGATION_SESSION_UNLINKED`, `source: "delegation"`, capped at
-`DELEGATION_ROW_LIMIT = 50` per parent and counted in `pagination.synthetic_rows`. The flag is
-**off by default** because those rows extend the §6.5 identity space; treat it as owner-gated.
+`DELEGATION_ROW_LIMIT = 50` per parent and counted in `pagination.synthetic_rows`. Synthetic
+rows are appended after the session page and are counted against the 64 KiB response budget: if
+they do not fit they are dropped, `pagination.truncated` is set, and
+`pagination.synthetic_rows_omitted` reports how many were cut (they have no session cursor
+anchor, so `has_more` is not fabricated for them). The flag is **off by default** because those
+rows extend the §6.5 identity space; treat it as owner-gated.
 
 ## 6. Limitations and measured reality
 
@@ -122,8 +128,8 @@ table records no child session id, so a delegation can never be linked to an inv
   without timestamps are counted in totals and reconciliation but never bucketed into `day`.
 - **Unmeasurable is `null`, never `0`.** Every `null` names a `why` token; every measured zero
   is `0` with no `why`. `NA_*` codes are the closed vocabulary in DESIGN §6.6.8 (the agent
-  group key adds `NA_MODEL_UNRECORDED` for a null model — the one vocabulary gap flagged for
-  owner review).
+  group key adds `NA_MODEL_UNRECORDED` for a null model — spec-annotated in DESIGN v0.9
+  §6.6.8).
 - **`sessions` are the reconciliation anchor.** `reconciliation` compares session counters to
   ledger sums so a silent double-count or a missing ledger shows up as a number, not a hunch.
 - **No config keys yet.** `DEFAULT_PERIOD` and `AGENT_DEFAULT_PERIOD` are code constants;

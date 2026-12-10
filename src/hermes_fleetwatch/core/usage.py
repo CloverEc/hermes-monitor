@@ -104,6 +104,10 @@ GROUP_BY: Final[tuple[str, ...]] = (
 #: a page; the roll-up counters stay complete.
 DELEGATION_ROW_LIMIT: Final = 50
 
+#: ``end_reason`` is taken verbatim (§6.6.3) but bounded so a corrupt/oversized column value
+#: cannot bloat the response; truncation is disclosed with ``end_reason_truncated: true``.
+END_REASON_LIMIT: Final = 256
+
 #: Lifecycle labels for historical agents (§6.6.3).
 AGENT_STATES: Final[tuple[str, ...]] = ("open", "ended", "reaped", "archived", "unknown")
 
@@ -119,7 +123,8 @@ ACTIVITY_WINDOW_S: Final = 900
 
 #: Closed vocabulary of field-level missing reasons (§6.6.2 rule 4). These are values of
 #: a ``why`` object, never envelope codes; the only envelope code this module can add is
-#: ``E_AGENT_LIMIT_TRUNCATED`` (§6.6.8), and that one already exists in the taxonomy.
+#: ``E_AGENT_LIMIT_TRUNCATED`` (§6.6.8), defined in DESIGN §6.5.4 and first registered in
+#: the runtime taxonomy by this change (M3.4a).
 NA_CODES: Final[tuple[str, ...]] = (
     "NA_PROVIDER_UNATTRIBUTED",
     "NA_MODEL_UNRECORDED",
@@ -130,6 +135,7 @@ NA_CODES: Final[tuple[str, ...]] = (
     "NA_ERRORS_NOT_RECORDED",
     "NA_USAGE_NOT_COLLECTED",
     "NA_ROLE_UNLINKED",
+    "NA_DELEGATION_SESSION_UNLINKED",
     "NA_COST_INCLUDED_NO_INVOICE",
     "NA_NOT_EVALUATED",
     "NA_END_REASON_UNRECORDED",
@@ -1468,6 +1474,9 @@ def _agent_row(
     provider = clean(session.get("billing_provider"), limit=120)
     model = clean(session.get("model"), limit=120)
     mode = clean(session.get("billing_mode"), limit=64)
+    end_reason_text = clean(session.get("end_reason"))
+    end_reason = end_reason_text[:END_REASON_LIMIT] if end_reason_text is not None else None
+    end_reason_truncated = end_reason_text is not None and len(end_reason_text) > END_REASON_LIMIT
     why: dict[str, str] = {}
     if provider is None:
         why["provider"] = "NA_PROVIDER_UNATTRIBUTED"
@@ -1493,7 +1502,8 @@ def _agent_row(
         "ended_at": _iso(session.get("ended_at")),
         "last_activity_at": _iso(activity),
         "last_activity_epoch_s": round(activity, 3) if activity is not None else None,
-        "end_reason": clean(session.get("end_reason"), limit=64),
+        "end_reason": end_reason,
+        "end_reason_truncated": end_reason_truncated,
         "lifecycle": lifecycle,
         "lifecycle_basis": "durable_proxy",
         "live_state": None,
@@ -1807,10 +1817,16 @@ def fleet_agents(
         ]
         value: dict[str, Any] = {
             "period": _period_block(label, t_from, t_to, None),
-            "filters": {
-                **filters,
-                "order": direction,
-            },
+            # §6.6.9: the filter echo is caller input and passes the same redactor as the
+            # ``fleet_usage`` echo (a credential-shaped ``provider`` argument must not be
+            # reflected back in cleartext).
+            "filters": _redacted_filters(
+                {
+                    **filters,
+                    "order": direction,
+                },
+                redact,
+            ),
             "agents": rows,
             "pagination": {
                 "limit": eff_limit,
@@ -1853,6 +1869,8 @@ def fleet_agents(
             value["pagination"]["truncated"] = True
 
         synthetic_count = 0
+        synthetic_omitted = 0
+        session_rows_on_page = len(value["agents"])
         if include_delegation_rows and delegation_index:
             synthetic_rows: list[dict[str, Any]] = []
             for (name, parent_id), items in sorted(delegation_index.items()):
@@ -1861,9 +1879,27 @@ def fleet_agents(
                 )
             if synthetic_rows:
                 value["agents"].extend(synthetic_rows)
-                value["pagination"]["count"] = len(value["agents"])
-                value["pagination"]["synthetic_rows"] = len(synthetic_rows)
                 synthetic_count = len(synthetic_rows)
+                # §6.6.2 rule 8: synthetic rows live in the same ``agents`` array as the
+                # session page, so they are counted against the byte budget too. The
+                # accounting keys are part of the payload, so they are written before the
+                # size check and updated as rows are dropped, tail-first (synthetic rows
+                # are appended last). A dropped synthetic row has no session cursor anchor,
+                # so ``has_more`` is not fabricated; ``truncated`` + the omission count
+                # carry the disclosure instead of a silent over-budget response.
+                value["pagination"]["count"] = len(value["agents"])
+                value["pagination"]["synthetic_rows"] = synthetic_count
+                value["pagination"]["synthetic_rows_omitted"] = 0
+                while _payload_size(value) > budget and len(value["agents"]) > session_rows_on_page:
+                    value["agents"].pop()
+                    trimmed = True
+                    synthetic_count -= 1
+                    synthetic_omitted += 1
+                    value["pagination"]["count"] = len(value["agents"])
+                    value["pagination"]["synthetic_rows"] = synthetic_count
+                    value["pagination"]["synthetic_rows_omitted"] = synthetic_omitted
+                if synthetic_omitted:
+                    value["pagination"]["truncated"] = True
 
         if failures:
             return _ok_envelope(
