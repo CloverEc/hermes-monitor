@@ -368,6 +368,45 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     the state — closing the gap where `docs/fleet-status.md` listed the key and
     `_agent_row()` omitted it.
 
+- **M3.4b — configured providers and the limits that cannot be observed (DESIGN v0.9 §6.6.4,
+  §6.6.7, §6.6.8).** Two more read-only tools; the server now advertises eleven.
+  - `core.providers` — `fleet_providers` reports, per allow-listed profile, what local
+    `config.yaml` says the fleet is wired to: a `global`/`profile` row from `model:`, one
+    `provider_entry` row per `providers.<name>` (with `api`, `models`, `default_model`), and
+    optional `route` rows from `delegation.backends.model_map.options`. A top-level section
+    outside those three is never parsed, so an unrelated `gateway.providers` block cannot
+    surface as a provider. `base_url` is reduced to `host[:port]` (userinfo, path and query
+    dropped) with a loopback flag.
+  - **Credential state is off-limits, by name.** Keys matching
+    `(key|token|secret|password|passwd|credential|auth|bearer|cookie)` are dropped before
+    their values are compared, and `auth_method`/`credential_present` are always `null` with
+    `NA_AUTH_NOT_OBSERVABLE`/`NA_CRED_NOT_OBSERVABLE` — no `auth.json`, `.env`, keychain or
+    environment value is ever read.
+  - **Evidence, not attribution.** A provider's `observed` block (`api_calls`,
+    `billing_modes`, `models_seen`, `last_seen`) comes only from that profile's read-only
+    usage ledger; a provider the ledger never saw is `null` + `NA_USAGE_NOT_COLLECTED`, never
+    a zeroed counter, and unattributed ledger rows are never reassigned.
+  - `fleet_provider_limits` returns one row per `(profile, provider)` whose limit, remaining,
+    reset, quota and plan fields are all `null` with `NA_LIMITS_NOT_PERSISTED` /
+    `NA_PLAN_NOT_PERSISTED`, because Hermes persists no durable quota source (§6.6.1 lists
+    "none"). The envelope is always `unknown` with the new `E_LIMITS_NOT_OBSERVABLE` code: the
+    read succeeded and proved the absence of a source. No number is derived from config and no
+    external quota API is called.
+  - Shared §5.9 keyset pagination (default 200, max 500 for both tools) bound to the filter
+    fingerprint and to a revision folding `config.yaml` mtime with the ledger high-water
+    rowid, so a config edit mid-pagination is `E_CURSOR_INVALID`; the 64 KiB budget drops
+    whole rows and keeps `E_AGENT_LIMIT_TRUNCATED` even when the same page also carries an
+    exclusion note.
+  - `schema/fleet_providers.json` and `schema/fleet_provider_limits.json`
+    (`additionalProperties: false`, `x-payload-keys`), registered with `readOnlyHint: true`,
+    contract in `docs/fleet-providers.md`, and the nine→eleven tool count updated in
+    `README.md` and `docs/chatgpt-connect.md`.
+  - Tests: 923 total (base-only 825, ignoring `tests/test_mcp_server.py`), adding
+    `tests/test_providers.py` — credential-shaped key/value non-leakage, null-not-zero,
+    default-deny refusal without echoing the denied name, endpoint reduction, cursor
+    invalidation on config edit, budget truncation without a partial row, and the
+    limits-are-declared-unavailable invariants.
+
 ## [0.0.1] - 2026-12-09
 
 ### Added

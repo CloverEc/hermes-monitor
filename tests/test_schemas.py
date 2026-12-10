@@ -45,6 +45,13 @@ USAGE_TOOLS = (
     "fleet_agents",
 )
 
+#: M3.4b provider tools (DESIGN §6.6.4/§6.6.7). Same profile scoping as the usage tools, but
+#: they read config.yaml first and never declare a window or a board.
+PROVIDER_TOOLS = (
+    "fleet_providers",
+    "fleet_provider_limits",
+)
+
 
 def _load(name: str) -> dict:
     return json.loads((SCHEMA_DIR / f"{name}.json").read_text(encoding="utf-8"))
@@ -56,7 +63,12 @@ CONFIG_SCHEMA = "fleetwatch-config.schema"
 
 def test_exactly_the_tool_list_exists() -> None:
     assert {path.stem for path in SCHEMA_DIR.glob("*.json")} == (
-        set(TOOLS) | set(SESSION_TOOLS) | set(USAGE_TOOLS) | set(MCP_DOC_TOOLS) | {CONFIG_SCHEMA}
+        set(TOOLS)
+        | set(SESSION_TOOLS)
+        | set(USAGE_TOOLS)
+        | set(PROVIDER_TOOLS)
+        | set(MCP_DOC_TOOLS)
+        | {CONFIG_SCHEMA}
     )
 
 
@@ -64,7 +76,9 @@ def test_envelope_schema_exists() -> None:
     assert (SCHEMA_DIR / "core" / "envelope.schema.json").is_file()
 
 
-@pytest.mark.parametrize("name", TOOLS + SESSION_TOOLS + USAGE_TOOLS + MCP_DOC_TOOLS)
+@pytest.mark.parametrize(
+    "name", TOOLS + SESSION_TOOLS + USAGE_TOOLS + PROVIDER_TOOLS + MCP_DOC_TOOLS
+)
 def test_tool_schema_parses(name: str) -> None:
     doc = _load(name)
     assert doc["name"] == name
@@ -90,12 +104,16 @@ def test_status_schema_declares_only_what_it_honours() -> None:
     assert set(props) == {"node", "board", "limit"}
 
 
-@pytest.mark.parametrize("name", TOOLS + SESSION_TOOLS + USAGE_TOOLS + MCP_DOC_TOOLS)
+@pytest.mark.parametrize(
+    "name", TOOLS + SESSION_TOOLS + USAGE_TOOLS + PROVIDER_TOOLS + MCP_DOC_TOOLS
+)
 def test_tool_output_schema_refs_envelope(name: str) -> None:
     assert _load(name)["outputSchema"] == {"$ref": "core/envelope.schema.json"}
 
 
-@pytest.mark.parametrize("name", TOOLS + SESSION_TOOLS + USAGE_TOOLS + MCP_DOC_TOOLS)
+@pytest.mark.parametrize(
+    "name", TOOLS + SESSION_TOOLS + USAGE_TOOLS + PROVIDER_TOOLS + MCP_DOC_TOOLS
+)
 def test_tool_payload_keys_documented(name: str) -> None:
     doc = _load(name)
     assert doc["x-payload-keys"]
@@ -203,7 +221,7 @@ def test_session_relations_is_minimal() -> None:
     assert set(schema["properties"]) == {"profile", "session"}
 
 
-@pytest.mark.parametrize("name", USAGE_TOOLS)
+@pytest.mark.parametrize("name", USAGE_TOOLS + PROVIDER_TOOLS)
 def test_usage_tools_are_profile_scoped_not_board_scoped(name: str) -> None:
     schema = _load(name)["inputSchema"]
     assert "board" not in schema["properties"]
@@ -275,3 +293,50 @@ def test_usage_group_by_is_the_closed_design_set() -> None:
         "billing_mode",
     ]
     assert props["task_scope"]["enum"] == ["main_loop", "auxiliary", "all"]
+
+
+def test_providers_payload_keys_match_collector() -> None:
+    assert set(_load("fleet_providers")["x-payload-keys"]) == {
+        "filters",
+        "providers",
+        "pagination",
+    }
+
+
+def test_provider_limits_payload_keys_match_collector() -> None:
+    assert set(_load("fleet_provider_limits")["x-payload-keys"]) == {
+        "filters",
+        "limits",
+        "pagination",
+    }
+
+
+def test_providers_params_are_the_closed_design_set() -> None:
+    """§6.6.4 lists the provider parameters exhaustively; extension is a design change."""
+    schema = _load("fleet_providers")["inputSchema"]
+    assert set(schema["properties"]) == {
+        "node",
+        "profile",
+        "profiles",
+        "include_routes",
+        "provider",
+        "limit",
+        "cursor",
+    }
+    assert schema["additionalProperties"] is False
+    assert schema["properties"]["limit"]["maximum"] == 500
+
+
+def test_provider_limits_params_are_the_closed_design_set() -> None:
+    """§6.6.7 lists five parameters; the limits tool takes no window and no order."""
+    schema = _load("fleet_provider_limits")["inputSchema"]
+    assert set(schema["properties"]) == {
+        "node",
+        "profile",
+        "profiles",
+        "provider",
+        "limit",
+        "cursor",
+    }
+    assert schema["additionalProperties"] is False
+    assert schema["properties"]["limit"]["maximum"] == 500

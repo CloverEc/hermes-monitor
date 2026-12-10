@@ -70,6 +70,9 @@ EXPECTED_ERROR_CODES = (
     # §6.5.4 code, defined in the design table; first registered in the runtime taxonomy
     # by M3.4a (it was never in ``core/__init__.py`` at the base commit).
     "E_AGENT_LIMIT_TRUNCATED",
+    # §6.6.8 code: the limits read succeeded and established that no durable source exists,
+    # so it is an ``unknown``-state code, not a defect. Registered by M3.4b.
+    "E_LIMITS_NOT_OBSERVABLE",
 )
 
 #: DESIGN §3.3 (state -> the code a coded state must carry in these tests).

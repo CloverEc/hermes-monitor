@@ -99,6 +99,10 @@ ERROR_STATES: Final[dict[str, tuple[str, ...]]] = {
     # read itself succeeded and the returned rows are real, so this annotates ``ok`` —
     # it is a scope disclosure ("more exists"), not a defect.
     "E_AGENT_LIMIT_TRUNCATED": ("ok",),
+    # M3.4 / FM-34b (DESIGN §6.6.8): no durable quota, credit or plan store exists anywhere
+    # in local state, so ``fleet_provider_limits`` cannot observe a limit at all. The read
+    # itself succeeded — it proved absence of a source — hence ``unknown``, not a defect.
+    "E_LIMITS_NOT_OBSERVABLE": ("unknown",),
 }
 
 #: Closed vocabulary of codes, derived from the matrix so the two can never drift.

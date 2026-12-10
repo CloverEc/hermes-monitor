@@ -376,6 +376,54 @@ def build_server(
             cursor=cursor,
         )
 
+    @server.tool(
+        name="fleet_providers",
+        description=documents["fleet_providers"]["description"],
+        annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False),
+    )
+    def fleet_providers(
+        node: str | None = None,
+        profile: str | None = None,
+        profiles: list[str] | None = None,
+        include_routes: bool = True,
+        provider: str | None = None,
+        limit: int | None = None,
+        cursor: str | None = None,
+    ) -> dict[str, Any]:
+        return tool_impl.providers_document(
+            cfg,
+            node=node,
+            profile=profile,
+            profiles=profiles,
+            include_routes=include_routes,
+            provider=provider,
+            limit=limit,
+            cursor=cursor,
+        )
+
+    @server.tool(
+        name="fleet_provider_limits",
+        description=documents["fleet_provider_limits"]["description"],
+        annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False),
+    )
+    def fleet_provider_limits(
+        node: str | None = None,
+        profile: str | None = None,
+        profiles: list[str] | None = None,
+        provider: str | None = None,
+        limit: int | None = None,
+        cursor: str | None = None,
+    ) -> dict[str, Any]:
+        return tool_impl.provider_limits_document(
+            cfg,
+            node=node,
+            profile=profile,
+            profiles=profiles,
+            provider=provider,
+            limit=limit,
+            cursor=cursor,
+        )
+
     _bind_published_descriptors(server)
     for bound in _declared_tools(server):
         bound.fn = tool_impl.guard_internal_errors(bound.fn, cfg)
