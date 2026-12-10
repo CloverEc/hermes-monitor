@@ -31,6 +31,7 @@ from typing import Any, Final
 from hermes_fleetwatch.core import envelope
 from hermes_fleetwatch.core.config import Config
 from hermes_fleetwatch.core.ops_view import build_ops_view
+from hermes_fleetwatch.core.providers import ProvidersApi
 from hermes_fleetwatch.core.redact import REDACTED, redact_obj, redact_text
 from hermes_fleetwatch.core.sessions import SessionsApi
 from hermes_fleetwatch.core.snapshot import (
@@ -52,6 +53,8 @@ __all__ = [
     "sessions_list_document",
     "usage_document",
     "agents_document",
+    "providers_document",
+    "provider_limits_document",
     "snapshot_document",
     "status_document",
 ]
@@ -68,6 +71,8 @@ TOOL_NAMES: Final[tuple[str, ...]] = (
     "fleet_session_relations",
     "fleet_usage",
     "fleet_agents",
+    "fleet_providers",
+    "fleet_provider_limits",
 )
 
 #: States that make a whole-document read "not clean" even when the document is returned.
@@ -624,6 +629,80 @@ def _usage_api(cfg: Config, node: str | None = None) -> tuple[UsageApi | None, s
             redaction=cfg.redaction,
         ),
         None,
+    )
+
+
+def _providers_api(cfg: Config, node: str | None = None) -> tuple[ProvidersApi | None, str | None]:
+    """Configured-provider reads never leave the one local home the server watches."""
+    api, reason = _usage_api(cfg, node)
+    if api is None:
+        return None, reason
+    return (
+        ProvidersApi(
+            api.home,
+            api.cfg,
+            redaction=api.redaction,
+            tmp_root=api.tmp_root,
+        ),
+        None,
+    )
+
+
+def providers_document(
+    cfg: Config,
+    *,
+    node: str | None = None,
+    profile: str | None = None,
+    profiles: Sequence[str] | None = None,
+    include_routes: bool = True,
+    provider: str | None = None,
+    limit: int | None = None,
+    cursor: str | None = None,
+) -> dict[str, Any]:
+    """Configured provider and role-route inventory read from local config only.
+
+    Endpoints are reduced to ``host[:port]``; credential and auth facts are always null with
+    ``NA_AUTH_NOT_OBSERVABLE`` / ``NA_CRED_NOT_OBSERVABLE``; an unobserved provider carries
+    ``observed: null`` plus ``NA_USAGE_NOT_COLLECTED`` rather than zeroed counters.
+    """
+    api, reason = _providers_api(cfg, node)
+    if api is None:
+        return _refused("fleet.providers", reason or "no home")
+    return api.providers(
+        profile=profile,
+        profiles=profiles,
+        include_routes=include_routes,
+        provider=provider,
+        limit=limit,
+        cursor=cursor,
+    )
+
+
+def provider_limits_document(
+    cfg: Config,
+    *,
+    node: str | None = None,
+    profile: str | None = None,
+    profiles: Sequence[str] | None = None,
+    provider: str | None = None,
+    limit: int | None = None,
+    cursor: str | None = None,
+) -> dict[str, Any]:
+    """Declared-unavailable limits: every field null with a closed ``NA_*`` reason.
+
+    Hermes persists no quota source, so the envelope is ``unknown`` with
+    ``E_LIMITS_NOT_OBSERVABLE``. This tool never calls an external quota API and never derives
+    a limit from a config entry.
+    """
+    api, reason = _providers_api(cfg, node)
+    if api is None:
+        return _refused("fleet.provider_limits", reason or "no home")
+    return api.limits(
+        profile=profile,
+        profiles=profiles,
+        provider=provider,
+        limit=limit,
+        cursor=cursor,
     )
 
 
