@@ -218,6 +218,10 @@ python -m hermes_fleetwatch.mcp_server --stdio --homes ~/.hermes   # same server
 | `fleet_session_messages` | one session's messages (role/date filters, capped bodies) |
 | `fleet_session_search` | keyword search inside one session or one profile |
 | `fleet_session_relations` | the delegation/parent links the database actually records |
+| `fleet_usage` | token/cost aggregates over the usage ledger, grouped and paginated |
+| `fleet_agents` | agent inventory from durable session columns, with usage and delegation roll-ups |
+| `fleet_providers` | configured providers and role routes for allow-listed profiles, from local config only |
+| `fleet_provider_limits` | declared-unavailable limit surface: rows carry `null` plus a closed `NA_*` reason |
 
 `fleet_findings` separates live problems from cleared ones: every finding carries `status`
 (`ongoing` / `resolved` / `indeterminate`) plus a `first_observed_ts` / `last_observed_ts`
@@ -275,6 +279,10 @@ Exit codes, so a wrapper script can tell the two launcher failures apart:
 
 The ChatGPT/connector walkthrough — Secure MCP Tunnel, the auth options ChatGPT actually
 offers, and a paging example — is in [`docs/chatgpt-connect.md`](docs/chatgpt-connect.md).
+Token/cost aggregation and the agent inventory are specified in
+[`docs/fleet-usage.md`](docs/fleet-usage.md); the configured-provider inventory and why
+provider limits cannot be observed are in
+[`docs/fleet-providers.md`](docs/fleet-providers.md).
 
 ## Quickstart — native plugin (arrives in M4)
 

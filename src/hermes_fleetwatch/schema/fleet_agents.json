@@ -1,0 +1,95 @@
+{
+ "name": "fleet_agents",
+ "description": "Historical agent inventory from allow-listed profile sessions tables: durable lifecycle, recorded model/provider, token counters, optional usage and delegation rollup. Not a liveness probe (live_state is always null with NA_NOT_EVALUATED).",
+ "inputSchema": {
+  "type": "object",
+  "properties": {
+   "node": {
+    "type": "string",
+    "description": "Node name from config. Usage tools read exactly one HERMES_HOME; a node that does not name that local home is refused with a coded envelope."
+   },
+   "profile": {
+    "type": "string",
+    "description": "Single HERMES profile name; must appear in sessions.allow_profiles."
+   },
+   "profiles": {
+    "type": "array",
+    "items": {
+     "type": "string"
+    },
+    "description": "Explicit profile list; every name must appear in sessions.allow_profiles. Omit both profile and profiles to use the whole allowlist."
+   },
+   "since": {
+    "type": "string",
+    "description": "ISO-8601 timestamp or duration (e.g. 24h); half-open window start."
+   },
+   "until": {
+    "type": "string",
+    "description": "ISO-8601 timestamp or duration; half-open window end."
+   },
+   "state": {
+    "type": "array",
+    "items": {
+     "type": "string",
+     "enum": [
+      "open",
+      "ended",
+      "reaped",
+      "archived",
+      "unknown"
+     ]
+    },
+    "description": "Filter on durable lifecycle label."
+   },
+   "provider": {
+    "type": "string",
+    "description": "Filter on recorded billing_provider (never inferred)."
+   },
+   "model": {
+    "type": "string",
+    "description": "Filter on recorded model."
+   },
+   "source": {
+    "type": "string",
+    "description": "Filter on recorded session source."
+   },
+   "include_usage": {
+    "type": "boolean",
+    "description": "Join per-session usage counters and delegation rollups (default true)."
+   },
+   "include_delegation_rows": {
+    "type": "boolean",
+    "description": "Emit synthetic agent rows for delegation-only workers (async_delegations) with session_id null and NA_DELEGATION_SESSION_UNLINKED (default false; extends the agent identity space, owner approval pending)."
+   },
+   "order": {
+    "type": "string",
+    "enum": [
+     "asc",
+     "desc"
+    ],
+    "description": "Last-activity order; default desc."
+   },
+   "limit": {
+    "type": "integer",
+    "minimum": 1,
+    "maximum": 500,
+    "description": "Maximum agents per page (default 100, clamped at 500)."
+   },
+   "cursor": {
+    "type": "string",
+    "description": "Opaque next_cursor from a previous page of the same query."
+   }
+  },
+  "required": [],
+  "additionalProperties": false
+ },
+ "outputSchema": {
+  "$ref": "core/envelope.schema.json"
+ },
+ "x-payload-keys": [
+  "period",
+  "filters",
+  "agents",
+  "pagination"
+ ]
+}

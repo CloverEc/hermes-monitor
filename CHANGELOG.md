@@ -378,6 +378,76 @@ belongs to the entry that changed it; earlier, still-correct counts stay as reco
     CI-tested `ac12dee` (CI run 48422278297, attempt 1, every job green). The 794/696
     figure above stays bound to 87d7e46 by the record policy at the top of this file.
 
+- **M3.4a — `fleet_usage` and `fleet_agents` (DESIGN §6.6).** Two read-only per-profile
+  tools; the server advertised nine until the follow-up release grew it to eleven. Both are
+  bound to the §5.9 keyset-cursor contract (default 200, cap 500, revision folding the ledger
+  high-water rowid), carry the 64 KiB envelope budget that drops whole rows tail-first, and
+  register the first runtime use of `E_AGENT_LIMIT_TRUNCATED` (defined in DESIGN §6.5.4 — this
+  change is its first registration; the code was not present in `core/__init__.py` before).
+  - `core.usage` — `fleet_usage` aggregates one profile's sessions ledger rows
+    (`model`, `api_calls`, token and cost fields) over a `today|7d|30d|month|all` period
+    (`30d` default, code constants `DEFAULT_PERIOD`/`AGENT_DEFAULT_PERIOD`, ordered `asc`),
+    with `unrecorded` cost/model emitted as `null` plus a reason code — never a zero, never an
+    estimate. `fleet_agents` answers "what is this profile's agent doing right now":
+    verdict rows over the same evidence classes as the `fleet_status` agent rows, scoped by
+    `sessions.allow_profiles`.
+  - Closure review F1–F10 at `21d0e40`: the `fleet_agents` filter echo passes through
+    `_redacted_filters`, so a credential-shaped `provider` argument is never reflected in
+    cleartext (HIGH); `NA_DELEGATION_SESSION_UNLINKED` joined `NA_CODES`; `include_delegation_rows`
+    is covered for the 50-row per-parent cap and pagination accounting; synthetic rows live
+    inside the same byte budget, and rows that do not fit set `pagination.truncated` with
+    `synthetic_rows_omitted` rather than a fabricated `has_more`; `end_reason` is clamped to
+    256 chars with `end_reason_truncated` instead of storing unbounded user text.
+  - `schema/fleet_usage.json` and `schema/fleet_agents.json` (`additionalProperties: false`,
+    `x-payload-keys`), contract in `docs/fleet-usage.md`, registered with `readOnlyHint: true`.
+  - Tests: 870 total (base-only 772, ignoring `tests/test_mcp_server.py`) (at 21d0e40), adding
+    `tests/test_usage.py` — closed-vocabulary `NA_*` invariants, cursor/revision invalidation,
+    budget truncation without partial rows, read-only proof (no WAL bytes written), and the
+    delegation-row cap accounting.
+
+- **M3.4b — configured providers and the limits that cannot be observed (DESIGN v0.9 §6.6.4,
+  §6.6.7, §6.6.8).** Two more read-only tools; the server now advertises eleven.
+  - `core.providers` — `fleet_providers` reports, per allow-listed profile, what local
+    `config.yaml` says the fleet is wired to: a `global`/`profile` row from `model:`, one
+    `provider_entry` row per `providers.<name>` (with `api`, `models`, `default_model`), and
+    optional `route` rows from `delegation.backends.model_map.options`. A top-level section
+    outside those three is never parsed, so an unrelated `gateway.providers` block cannot
+    surface as a provider. `base_url` is reduced to `host[:port]` (userinfo, path and query
+    dropped) with a loopback flag.
+  - **Credential state is off-limits, by name.** Keys matching
+    `(key|token|secret|password|passwd|credential|auth|bearer|cookie)` are dropped before
+    their values are compared, and `auth_method`/`credential_present` are always `null` with
+    `NA_AUTH_NOT_OBSERVABLE`/`NA_CRED_NOT_OBSERVABLE` — no `auth.json`, `.env`, keychain or
+    environment value is ever read.
+  - **Evidence, not attribution.** A provider's `observed` block (`api_calls`,
+    `billing_modes`, `models_seen`, `last_seen`) comes only from that profile's read-only
+    usage ledger; a provider the ledger never saw is `null` + `NA_USAGE_NOT_COLLECTED`, never
+    a zeroed counter, and unattributed ledger rows are never reassigned.
+  - `fleet_provider_limits` returns one row per `(profile, provider)` whose limit, remaining,
+    reset, quota and plan fields are all `null` with `NA_LIMITS_NOT_PERSISTED` /
+    `NA_PLAN_NOT_PERSISTED`, because Hermes persists no durable quota source (§6.6.1 lists
+    "none"). The envelope is always `unknown` with the new `E_LIMITS_NOT_OBSERVABLE` code: the
+    read succeeded and proved the absence of a source. No number is derived from config and no
+    external quota API is called.
+  - Shared §5.9 keyset pagination (default 200, max 500 for both tools) bound to the filter
+    fingerprint and to a revision folding `config.yaml` mtime with the ledger high-water
+    rowid, so a config edit mid-pagination is `E_CURSOR_INVALID`; the 64 KiB budget drops
+    whole rows and keeps `E_AGENT_LIMIT_TRUNCATED` even when the same page also carries an
+    exclusion note.
+  - `schema/fleet_providers.json` and `schema/fleet_provider_limits.json`
+    (`additionalProperties: false`, `x-payload-keys`), registered with `readOnlyHint: true`,
+    contract in `docs/fleet-providers.md`, and the nine→eleven tool count updated in
+    `README.md` and `docs/chatgpt-connect.md`.
+  - Tests: 923 total (base-only 825, ignoring `tests/test_mcp_server.py`) (at ca1714d), adding
+    `tests/test_providers.py` — credential-shaped key/value non-leakage, null-not-zero,
+    default-deny refusal without echoing the denied name, endpoint reduction, cursor
+    invalidation on config edit, budget truncation without a partial row, and the
+    limits-are-declared-unavailable invariants.
+  - Follow-up `ac0dbad` (closure review F1–F3) added two `fleet_provider_limits` regressions
+    — cursor invalidation on a config edit, and budget truncation that keeps both the
+    `E_LIMITS_NOT_OBSERVABLE` envelope code and the pagination flags — taking the branch to
+    925 tests (base-only 827) (at ac0dbad).
+
 ## [0.0.1] - 2026-12-09
 
 ### Added

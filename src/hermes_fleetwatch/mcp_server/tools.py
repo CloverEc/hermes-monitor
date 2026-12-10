@@ -31,6 +31,7 @@ from typing import Any, Final
 from hermes_fleetwatch.core import envelope
 from hermes_fleetwatch.core.config import Config
 from hermes_fleetwatch.core.ops_view import build_ops_view
+from hermes_fleetwatch.core.providers import ProvidersApi
 from hermes_fleetwatch.core.redact import REDACTED, redact_obj, redact_text
 from hermes_fleetwatch.core.sessions import SessionsApi
 from hermes_fleetwatch.core.snapshot import (
@@ -40,6 +41,7 @@ from hermes_fleetwatch.core.snapshot import (
     collect_local,
     iter_envelopes,
 )
+from hermes_fleetwatch.core.usage import UsageApi
 
 __all__ = [
     "TOOL_NAMES",
@@ -49,6 +51,10 @@ __all__ = [
     "session_relations_document",
     "session_search_document",
     "sessions_list_document",
+    "usage_document",
+    "agents_document",
+    "providers_document",
+    "provider_limits_document",
     "snapshot_document",
     "status_document",
 ]
@@ -63,6 +69,10 @@ TOOL_NAMES: Final[tuple[str, ...]] = (
     "fleet_session_messages",
     "fleet_session_search",
     "fleet_session_relations",
+    "fleet_usage",
+    "fleet_agents",
+    "fleet_providers",
+    "fleet_provider_limits",
 )
 
 #: States that make a whole-document read "not clean" even when the document is returned.
@@ -591,3 +601,198 @@ def session_relations_document(cfg: Config, profile: str, session: str) -> dict[
     if api is None:
         return _refused("fleet.session.relations", reason or "no home")
     return api.relations(profile, session)
+
+
+# --- usage / agent inventory ---------------------------------------------------------
+
+
+def _usage_api(cfg: Config, node: str | None = None) -> tuple[UsageApi | None, str | None]:
+    """Usage reads aggregate over profile DBs of exactly one local home.
+
+    The profile *scope* is resolved inside the core collector from
+    ``sessions.allow_profiles`` (default-deny); this helper only refuses a node that does not
+    name the one local home the server watches.
+    """
+    scoped, reason = _scope_home(cfg, node)
+    if scoped is None:
+        return None, reason
+    homes = list(scoped.homes)
+    if len(homes) != 1:
+        return None, (
+            "usage tools read exactly one HERMES_HOME; this server is configured with "
+            f"{len(homes)}. Use a single-home config."
+        )
+    return (
+        UsageApi(
+            homes[0].expanduser(),
+            cfg.sessions,
+            redaction=cfg.redaction,
+        ),
+        None,
+    )
+
+
+def _providers_api(cfg: Config, node: str | None = None) -> tuple[ProvidersApi | None, str | None]:
+    """Configured-provider reads never leave the one local home the server watches."""
+    api, reason = _usage_api(cfg, node)
+    if api is None:
+        return None, reason
+    return (
+        ProvidersApi(
+            api.home,
+            api.cfg,
+            redaction=api.redaction,
+            tmp_root=api.tmp_root,
+        ),
+        None,
+    )
+
+
+def providers_document(
+    cfg: Config,
+    *,
+    node: str | None = None,
+    profile: str | None = None,
+    profiles: Sequence[str] | None = None,
+    include_routes: bool = True,
+    provider: str | None = None,
+    limit: int | None = None,
+    cursor: str | None = None,
+) -> dict[str, Any]:
+    """Configured provider and role-route inventory read from local config only.
+
+    Endpoints are reduced to ``host[:port]``; credential and auth facts are always null with
+    ``NA_AUTH_NOT_OBSERVABLE`` / ``NA_CRED_NOT_OBSERVABLE``; an unobserved provider carries
+    ``observed: null`` plus ``NA_USAGE_NOT_COLLECTED`` rather than zeroed counters.
+    """
+    api, reason = _providers_api(cfg, node)
+    if api is None:
+        return _refused("fleet.providers", reason or "no home")
+    return api.providers(
+        profile=profile,
+        profiles=profiles,
+        include_routes=include_routes,
+        provider=provider,
+        limit=limit,
+        cursor=cursor,
+    )
+
+
+def provider_limits_document(
+    cfg: Config,
+    *,
+    node: str | None = None,
+    profile: str | None = None,
+    profiles: Sequence[str] | None = None,
+    provider: str | None = None,
+    limit: int | None = None,
+    cursor: str | None = None,
+) -> dict[str, Any]:
+    """Declared-unavailable limits: every field null with a closed ``NA_*`` reason.
+
+    Hermes persists no quota source, so the envelope is ``unknown`` with
+    ``E_LIMITS_NOT_OBSERVABLE``. This tool never calls an external quota API and never derives
+    a limit from a config entry.
+    """
+    api, reason = _providers_api(cfg, node)
+    if api is None:
+        return _refused("fleet.provider_limits", reason or "no home")
+    return api.limits(
+        profile=profile,
+        profiles=profiles,
+        provider=provider,
+        limit=limit,
+        cursor=cursor,
+    )
+
+
+def usage_document(
+    cfg: Config,
+    *,
+    node: str | None = None,
+    profile: str | None = None,
+    profiles: Sequence[str] | None = None,
+    period: str | None = None,
+    since: str | None = None,
+    until: str | None = None,
+    group_by: str | None = None,
+    host: str | None = None,
+    provider: str | None = None,
+    model: str | None = None,
+    billing_mode: str | None = None,
+    task_scope: str | None = None,
+    include_sessions: bool = False,
+    order: str = "asc",
+    limit: int | None = None,
+    cursor: str | None = None,
+) -> dict[str, Any]:
+    """Fleet-wide ``session_model_usage`` aggregation over permitted profiles.
+
+    Measured counters and estimated/actual cost stay in distinct fields; an unmeasured field
+    is null with an ``NA_*`` reason in the row's ``why`` map, never 0. The response always
+    discloses its aggregation window, coverage ratio and skipped (unreadable) profiles.
+    """
+    api, reason = _usage_api(cfg, node)
+    if api is None:
+        return _refused("fleet.usage", reason or "no home")
+    return api.usage(
+        profile=profile,
+        profiles=profiles,
+        period=period,
+        since=since,
+        until=until,
+        group_by=group_by,
+        host=host,
+        provider=provider,
+        model=model,
+        billing_mode=billing_mode,
+        task_scope=task_scope,
+        include_sessions=include_sessions,
+        order=order,
+        limit=limit,
+        cursor=cursor,
+    )
+
+
+def agents_document(
+    cfg: Config,
+    *,
+    node: str | None = None,
+    profile: str | None = None,
+    profiles: Sequence[str] | None = None,
+    since: str | None = None,
+    until: str | None = None,
+    state: Sequence[str] | None = None,
+    provider: str | None = None,
+    model: str | None = None,
+    source: str | None = None,
+    include_usage: bool = True,
+    include_delegation_rows: bool = False,
+    order: str = "desc",
+    limit: int | None = None,
+    cursor: str | None = None,
+) -> dict[str, Any]:
+    """Historical agent inventory from the permitted ``sessions`` tables.
+
+    This is a durable-columns read, not a liveness probe: ``live_state`` is always null with
+    ``NA_NOT_EVALUATED``, and a session whose end was never recorded reads ``lifecycle:
+    unknown`` rather than being guessed open or ended.
+    """
+    api, reason = _usage_api(cfg, node)
+    if api is None:
+        return _refused("fleet.agents", reason or "no home")
+    return api.agents(
+        profile=profile,
+        profiles=profiles,
+        since=since,
+        until=until,
+        state=list(state) if state is not None else None,
+        provider=provider,
+        model=model,
+        source=source,
+        include_usage=include_usage,
+        include_delegation_rows=include_delegation_rows,
+        order=order,
+        limit=limit,
+        cursor=cursor,
+    )
