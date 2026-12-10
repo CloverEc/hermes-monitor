@@ -178,10 +178,10 @@ belongs to the entry that changed it; earlier, still-correct counts stay as reco
     verdicts land in M3 or per DESIGN.
   - `schema/fleet_resources.json` publishes `cpu|memory|disk|usage`; `fleet_status`
     payload keys gain `resources`.
-  - Tests: 387 -> 431, adding hermetic `ps`/`hw.memsize`/`/proc/meminfo`/`statvfs`
-    doubles, the entry-budget cap, symlink-loop and FIFO safety, unreadable-dir `partial`,
-    in-memory cache TTL behaviour, config rejection, and the `sysctl` AST confinement
-    (at 7e497bb).
+  - Tests: 387 -> 431 (at 7e497bb), adding hermetic `ps`/`hw.memsize`/`/proc/meminfo`/
+    `statvfs` doubles, the entry-budget cap, symlink-loop and FIFO safety, unreadable-dir
+    `partial`, in-memory cache TTL behaviour, config rejection, and the `sysctl` AST
+    confinement.
 
 - **M3b — MCP server (DESIGN §6.2/§6.3).** The same read-only core behind a standard MCP
   surface; the `mcp` SDK (>=1.9,<2) is an optional `[mcp]` extra, never a base dependency.
