@@ -275,6 +275,8 @@ Exit codes, so a wrapper script can tell the two launcher failures apart:
 
 The ChatGPT/connector walkthrough — Secure MCP Tunnel, the auth options ChatGPT actually
 offers, and a paging example — is in [`docs/chatgpt-connect.md`](docs/chatgpt-connect.md).
+Token/cost aggregation and the agent inventory are specified in
+[`docs/fleet-usage.md`](docs/fleet-usage.md).
 
 ## Quickstart — native plugin (arrives in M4)
 

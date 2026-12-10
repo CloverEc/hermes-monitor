@@ -50,7 +50,7 @@ asserted here. Codex stdio is the shortest path regardless; §4.2 has the exact 
 
 ## 1. What the connector gets
 
-Seven read-only tools, each answering with one DESIGN §3.2 envelope:
+Nine read-only tools, each answering with one DESIGN §3.2 envelope:
 
 | tool | what it reads |
 | --- | --- |
@@ -61,6 +61,8 @@ Seven read-only tools, each answering with one DESIGN §3.2 envelope:
 | `fleet_session_messages` | one session's transcript, redacted, char-capped |
 | `fleet_session_search` | keyword search over messages (FTS), scoped to a profile |
 | `fleet_session_relations` | parent/child and delegation edges the database actually records |
+| `fleet_usage` | token/cost aggregates over the usage ledger, grouped and paginated ([contract](fleet-usage.md)) |
+| `fleet_agents` | agent inventory from durable session columns, with usage and delegation roll-ups ([contract](fleet-usage.md)) |
 
 There is no write path, no shell, no process control, and no file access. Every tool also
 declares the MCP `readOnlyHint` annotation, which matters on ChatGPT: **VERIFIED** — "Read-only
@@ -68,7 +70,7 @@ detection: We respect the `readOnlyHint` tool annotation… Tools without this h
 write actions", and write actions require confirmation (the approval can be remembered for a
 conversation)
 ([custom MCP server docs](https://developers.openai.com/api/docs/guides/custom-mcp-server.md)).
-So the seven tools are not treated as writes at all; a tool that lacked the hint would be.
+So the nine tools are not treated as writes at all; a tool that lacked the hint would be.
 
 ## 2. The authentication reality check (read this before anything else)
 

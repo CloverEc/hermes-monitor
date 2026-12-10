@@ -67,6 +67,8 @@ EXPECTED_ERROR_CODES = (
     "E_LOOP_SECTION_UNREADABLE",
     "E_TASK_INDEX_UNREADABLE",
     "E_AGENT_EVIDENCE_INSUFFICIENT",
+    # §6.5.4 (pre-existing): agents capped at ``agents_limit``.
+    "E_AGENT_LIMIT_TRUNCATED",
 )
 
 #: DESIGN §3.3 (state -> the code a coded state must carry in these tests).

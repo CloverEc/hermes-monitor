@@ -95,6 +95,10 @@ ERROR_STATES: Final[dict[str, tuple[str, ...]]] = {
     "E_LOOP_SECTION_UNREADABLE": ("unknown", "stale"),
     "E_TASK_INDEX_UNREADABLE": ("unknown", "stale"),
     "E_AGENT_EVIDENCE_INSUFFICIENT": ("unknown",),
+    # M3.4 (DESIGN §6.6.8): the agent inventory enforces a hard row limit per page. The
+    # read itself succeeded and the returned rows are real, so this annotates ``ok`` —
+    # it is a scope disclosure ("more exists"), not a defect.
+    "E_AGENT_LIMIT_TRUNCATED": ("ok",),
 }
 
 #: Closed vocabulary of codes, derived from the matrix so the two can never drift.

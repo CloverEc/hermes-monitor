@@ -38,6 +38,13 @@ SESSION_TOOLS = (
     "fleet_session_relations",
 )
 
+#: M3.4 usage/inventory tools (DESIGN §6.6). They aggregate over permit-listed profile DBs
+#: and deliberately take no board parameter.
+USAGE_TOOLS = (
+    "fleet_usage",
+    "fleet_agents",
+)
+
 
 def _load(name: str) -> dict:
     return json.loads((SCHEMA_DIR / f"{name}.json").read_text(encoding="utf-8"))
@@ -49,7 +56,7 @@ CONFIG_SCHEMA = "fleetwatch-config.schema"
 
 def test_exactly_the_tool_list_exists() -> None:
     assert {path.stem for path in SCHEMA_DIR.glob("*.json")} == (
-        set(TOOLS) | set(SESSION_TOOLS) | set(MCP_DOC_TOOLS) | {CONFIG_SCHEMA}
+        set(TOOLS) | set(SESSION_TOOLS) | set(USAGE_TOOLS) | set(MCP_DOC_TOOLS) | {CONFIG_SCHEMA}
     )
 
 
@@ -57,7 +64,7 @@ def test_envelope_schema_exists() -> None:
     assert (SCHEMA_DIR / "core" / "envelope.schema.json").is_file()
 
 
-@pytest.mark.parametrize("name", TOOLS + SESSION_TOOLS + MCP_DOC_TOOLS)
+@pytest.mark.parametrize("name", TOOLS + SESSION_TOOLS + USAGE_TOOLS + MCP_DOC_TOOLS)
 def test_tool_schema_parses(name: str) -> None:
     doc = _load(name)
     assert doc["name"] == name
@@ -83,12 +90,12 @@ def test_status_schema_declares_only_what_it_honours() -> None:
     assert set(props) == {"node", "board", "limit"}
 
 
-@pytest.mark.parametrize("name", TOOLS + SESSION_TOOLS + MCP_DOC_TOOLS)
+@pytest.mark.parametrize("name", TOOLS + SESSION_TOOLS + USAGE_TOOLS + MCP_DOC_TOOLS)
 def test_tool_output_schema_refs_envelope(name: str) -> None:
     assert _load(name)["outputSchema"] == {"$ref": "core/envelope.schema.json"}
 
 
-@pytest.mark.parametrize("name", TOOLS + SESSION_TOOLS + MCP_DOC_TOOLS)
+@pytest.mark.parametrize("name", TOOLS + SESSION_TOOLS + USAGE_TOOLS + MCP_DOC_TOOLS)
 def test_tool_payload_keys_documented(name: str) -> None:
     doc = _load(name)
     assert doc["x-payload-keys"]
@@ -194,3 +201,77 @@ def test_session_relations_is_minimal() -> None:
     schema = _load("fleet_session_relations")["inputSchema"]
     assert set(schema["required"]) == {"profile", "session"}
     assert set(schema["properties"]) == {"profile", "session"}
+
+
+@pytest.mark.parametrize("name", USAGE_TOOLS)
+def test_usage_tools_are_profile_scoped_not_board_scoped(name: str) -> None:
+    schema = _load(name)["inputSchema"]
+    assert "board" not in schema["properties"]
+    assert schema["additionalProperties"] is False
+    assert "profile" in schema["properties"] and "profiles" in schema["properties"]
+
+
+def test_usage_payload_keys_match_collector() -> None:
+    assert set(_load("fleet_usage")["x-payload-keys"]) == {
+        "period",
+        "filters",
+        "measurement",
+        "totals",
+        "coverage",
+        "reconciliation",
+        "errors",
+        "groups",
+        "pagination",
+    }
+
+
+def test_agents_payload_keys_match_collector() -> None:
+    assert set(_load("fleet_agents")["x-payload-keys"]) == {
+        "period",
+        "filters",
+        "agents",
+        "pagination",
+    }
+
+
+def test_agents_params_are_the_closed_design_set() -> None:
+    """§6.6.3 lists the agent parameters exhaustively; extension is a design change."""
+    schema = _load("fleet_agents")["inputSchema"]
+    assert set(schema["properties"]) == {
+        "node",
+        "profile",
+        "profiles",
+        "since",
+        "until",
+        "state",
+        "provider",
+        "model",
+        "source",
+        "include_usage",
+        "include_delegation_rows",
+        "order",
+        "limit",
+        "cursor",
+    }
+    assert schema["additionalProperties"] is False
+    assert set(schema["properties"]["state"]["items"]["enum"]) == {
+        "open",
+        "ended",
+        "reaped",
+        "archived",
+        "unknown",
+    }
+
+
+def test_usage_group_by_is_the_closed_design_set() -> None:
+    props = _load("fleet_usage")["inputSchema"]["properties"]
+    assert props["group_by"]["enum"] == [
+        "profile",
+        "host",
+        "provider",
+        "model",
+        "day",
+        "task",
+        "billing_mode",
+    ]
+    assert props["task_scope"]["enum"] == ["main_loop", "auxiliary", "all"]

@@ -294,6 +294,88 @@ def build_server(
     def fleet_session_relations(profile: str, session: str) -> dict[str, Any]:
         return tool_impl.session_relations_document(cfg, profile, session)
 
+    @server.tool(
+        name="fleet_usage",
+        description=documents["fleet_usage"]["description"],
+        annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False),
+    )
+    def fleet_usage(
+        node: str | None = None,
+        profile: str | None = None,
+        profiles: list[str] | None = None,
+        period: str | None = None,
+        since: str | None = None,
+        until: str | None = None,
+        group_by: str | None = None,
+        host: str | None = None,
+        provider: str | None = None,
+        model: str | None = None,
+        billing_mode: str | None = None,
+        task_scope: str | None = None,
+        include_sessions: bool = False,
+        order: Literal["asc", "desc"] | None = None,
+        limit: int | None = None,
+        cursor: str | None = None,
+    ) -> dict[str, Any]:
+        return tool_impl.usage_document(
+            cfg,
+            node=node,
+            profile=profile,
+            profiles=profiles,
+            period=period,
+            since=since,
+            until=until,
+            group_by=group_by,
+            host=host,
+            provider=provider,
+            model=model,
+            billing_mode=billing_mode,
+            task_scope=task_scope,
+            include_sessions=include_sessions,
+            order=order or "asc",
+            limit=limit,
+            cursor=cursor,
+        )
+
+    @server.tool(
+        name="fleet_agents",
+        description=documents["fleet_agents"]["description"],
+        annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False),
+    )
+    def fleet_agents(
+        node: str | None = None,
+        profile: str | None = None,
+        profiles: list[str] | None = None,
+        since: str | None = None,
+        until: str | None = None,
+        state: list[str] | None = None,
+        provider: str | None = None,
+        model: str | None = None,
+        source: str | None = None,
+        include_usage: bool = True,
+        include_delegation_rows: bool = False,
+        order: Literal["asc", "desc"] | None = None,
+        limit: int | None = None,
+        cursor: str | None = None,
+    ) -> dict[str, Any]:
+        return tool_impl.agents_document(
+            cfg,
+            node=node,
+            profile=profile,
+            profiles=profiles,
+            since=since,
+            until=until,
+            state=state,
+            provider=provider,
+            model=model,
+            source=source,
+            include_usage=include_usage,
+            include_delegation_rows=include_delegation_rows,
+            order=order or "desc",
+            limit=limit,
+            cursor=cursor,
+        )
+
     _bind_published_descriptors(server)
     for bound in _declared_tools(server):
         bound.fn = tool_impl.guard_internal_errors(bound.fn, cfg)
