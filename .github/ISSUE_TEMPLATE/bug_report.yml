@@ -15,7 +15,7 @@ body:
     attributes:
       label: FleetWatch version
       description: "Output of `uv run hermes-fleetwatch-mcp --version`, or the commit sha you ran."
-      placeholder: "hermes-fleetwatch 0.0.1 (commit 465d50d)"
+      placeholder: "hermes-fleetwatch 0.0.1"
     validations:
       required: true
   - type: input
@@ -90,7 +90,8 @@ body:
           `<HERMES_HOME>/profiles/<profile>`; keep only the suffix that matters.
         - Prefer a synthetic reproduction against a fixture home over a real snapshot. If
           you must use a real `--json` document, cut it down to the offending envelope and
-          pass it through `core.redact` first.
+          pass it through FleetWatch's redaction helpers (`redact_text` / `redact_obj` in
+          `core/redact.py`) first.
         - FleetWatch never reads `auth.json` or the keychain. If a field could only have
           come from a credential store, that is itself the bug - say so without pasting the
           value.
@@ -108,7 +109,7 @@ body:
       label: Severity
       description: These mirror the severities FleetWatch itself emits on a finding.
       options:
-        - critical - wrong verdict about a live fleet, a crash or hang, or a read that touched something read-only must not
+        - critical - wrong verdict about a live fleet, a crash or hang, or a read-only invariant was violated (a write, or a read outside the allowlist)
         - error - a documented read returns the wrong answer and fails reproducibly
         - warning - a real defect with a workaround (one signal, one edge case, formatting)
         - info - cosmetic or documentation-level

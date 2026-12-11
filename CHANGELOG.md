@@ -293,9 +293,12 @@ belongs to the entry that changed it; earlier, still-correct counts stay as reco
     read-only invariants and the `sessions.allow_profiles`/`boards.include` allowlists, and a
     test-and-docs plan.
   - `config.yml` disables blank issues and links the README read-path disclosure, so a report
-    cannot skip the form. README gains a four-line "Reporting issues" section.
+    cannot skip the form. README gains a "Reporting issues" section.
   - Tests: 0 new tests (documentation only); full suite 1002 passed, including
     `tests/test_mcp_server.py` (at `02d7bdf`).
+  - A follow-up polish commit (independent-review fixes) tightens the copy — the `critical`
+    severity definition, the `--version` placeholder, the keychain mention in `config.yml`, and
+    the redaction-helper pointer — without changing behavior. No test count changes.
 
 ### Changed
 
