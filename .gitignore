@@ -15,3 +15,6 @@ venv/
 # Local artifacts
 *.pyz
 .DS_Store
+
+# Ops update journal (created at runtime; never committed)
+ops/update-log.jsonl
