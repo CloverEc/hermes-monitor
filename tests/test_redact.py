@@ -6,7 +6,7 @@ import json
 
 import pytest
 
-from hermes_fleetwatch.core.redact import REDACTED, redact_obj, redact_text
+from hermes_fleetwatch.core.redact import PEM_REDACTED, REDACTED, redact_obj, redact_text
 
 
 @pytest.mark.parametrize(
@@ -140,3 +140,76 @@ def test_bare_jwt_is_replaced() -> None:
 )
 def test_new_rules_do_not_mangle_prose(prose: str) -> None:
     assert redact_text(prose) == prose
+
+
+# --- PEM private-key blocks (issue #19) -------------------------------------------
+#
+# Fixtures are synthetic: the bodies are obviously fake strings, never real key
+# material. The label variants match what OpenSSL/ssh-keygen actually emit.
+
+
+def _pem_block(label: str, body: str = "MIIEowIBAAKCAQEAfakekeymaterial") -> str:
+    return f"-----BEGIN {label}-----\n{body}\n-----END {label}-----"
+
+
+@pytest.mark.parametrize(
+    "label",
+    [
+        "PRIVATE KEY",
+        "RSA PRIVATE KEY",
+        "EC PRIVATE KEY",
+        "DSA PRIVATE KEY",
+        "ENCRYPTED PRIVATE KEY",
+        "OPENSSH PRIVATE KEY",
+    ],
+)
+def test_pem_private_key_block_is_masked(label: str) -> None:
+    block = _pem_block(label)
+    out = redact_text(f"pasted key follows\n{block}\nend of comment")
+    assert out == f"pasted key follows\n{PEM_REDACTED}\nend of comment"
+    assert "fakekeymaterial" not in out
+    assert "BEGIN" not in out and "END" not in out
+
+
+def test_pem_label_is_case_insensitive() -> None:
+    block = (
+        "-----begin rsa private key-----\n"
+        "MIIEowIBAAKCAQEAfakekeymaterial\n"
+        "-----end rsa private key-----"
+    )
+    assert redact_text(block) == PEM_REDACTED
+
+
+def test_pem_unterminated_block_is_masked_fail_closed() -> None:
+    """Truncated evidence has no END line; the whole tail must still disappear."""
+    text = "evidence:\n-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAA"
+    out = redact_text(text)
+    assert out == f"evidence:\n{PEM_REDACTED}"
+    assert "b3BlbnNzaC1rZXktdjEAAAAA" not in out
+
+
+def test_pem_masking_stops_at_the_matching_end_and_keeps_surrounding_text() -> None:
+    block = _pem_block("PRIVATE KEY")
+    text = f"a {block} b {PEM_REDACTED} c"
+    assert redact_text(text) == f"a {PEM_REDACTED} b {PEM_REDACTED} c"
+
+
+def test_pem_block_inside_redact_obj_is_masked_at_every_depth() -> None:
+    block = _pem_block("RSA PRIVATE KEY")
+    payload = {
+        "comment": {"body": f"key: {block}"},
+        "events": [{"payload": block}, "fine"],
+        "n": 7,
+    }
+    cleaned = redact_obj(payload)
+    assert cleaned["comment"]["body"] == f"key: {PEM_REDACTED}"
+    assert cleaned["events"][0]["payload"] == PEM_REDACTED
+    assert cleaned["events"][1] == "fine"
+    assert cleaned["n"] == 7
+
+
+def test_pem_mask_is_idempotent_and_the_marker_survives() -> None:
+    block = _pem_block("EC PRIVATE KEY")
+    once = redact_text(f"x\n{block}\ny")
+    assert redact_text(once) == once
+    assert redact_text(PEM_REDACTED) == PEM_REDACTED

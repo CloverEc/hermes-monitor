@@ -1,12 +1,18 @@
 """Secret scrubbing applied to emitted strings (DESIGN §7 invariant 2).
 
-Patterns are deliberately narrow: known credential shapes (OpenAI-style ``sk-``,
-GitHub ``ghp_``/``gho_``, Slack ``xox?-``, AWS ``AKIA``, bare JWTs), ``Bearer`` and
-``Basic`` Authorization headers, credentials embedded in URLs
+Patterns are deliberately narrow: whole PEM private-key blocks, known credential shapes
+(OpenAI-style ``sk-``, GitHub ``ghp_``/``gho_``, Slack ``xox?-``, AWS ``AKIA``, bare
+JWTs), ``Bearer`` and ``Basic`` Authorization headers, credentials embedded in URLs
 (``scheme://user:pass@host``), and ``password``/``secret``/``token``/``api_key``
 key-value pairs (shell, ``k=v`` and JSON forms). A match is replaced by the fixed marker
 ``REDACTED``; quoting is preserved so redacted JSON stays valid. Normal prose is left
 untouched.
+
+PEM blocks are the one multi-line rule and are handled first: everything from a
+``-----BEGIN … PRIVATE KEY-----`` line through the matching ``-----END … PRIVATE KEY-----``
+line becomes ``[REDACTED:PEM]``. An unterminated block (a BEGIN with no END, as happens
+when evidence is itself truncated) is masked to the end of the string: missing an END
+must not let key material survive.
 """
 
 from __future__ import annotations
@@ -14,9 +20,25 @@ from __future__ import annotations
 import re
 from typing import Any, Final
 
-__all__ = ["REDACTED", "redact_obj", "redact_text"]
+__all__ = ["PEM_REDACTED", "REDACTED", "redact_obj", "redact_text"]
 
 REDACTED: Final = "REDACTED"
+#: Fixed marker for a masked PEM private-key block. It deliberately contains no
+#: ``-----BEGIN``-shaped text, so a second redaction pass cannot re-match it.
+PEM_REDACTED: Final = "[REDACTED:PEM]"
+
+#: A complete PEM private-key block: any ``PRIVATE KEY`` label (RSA/EC/DSA/ENCRYPTED/
+#: OPENSSH/plain), case-insensitive, non-greedy across newlines. Applied before every
+#: single-token rule so key material is gone before any slicing can expose a fragment.
+_PEM_BLOCK_RE: Final = re.compile(
+    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
+    re.IGNORECASE | re.DOTALL,
+)
+
+#: Fail-closed companion: a BEGIN with no END (truncated evidence) masks to end of string.
+_PEM_UNTERMINATED_RE: Final = re.compile(
+    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*\Z", re.IGNORECASE | re.DOTALL
+)
 
 #: Bare credential shapes. The match is replaced wholesale.
 _TOKEN_PATTERNS: Final[tuple[re.Pattern[str], ...]] = (
@@ -56,8 +78,14 @@ _KV_RE: Final = re.compile(
 
 
 def redact_text(text: str) -> str:
-    """Return ``text`` with credential-like substrings replaced by ``REDACTED``."""
-    redacted = text
+    """Return ``text`` with credential-like substrings replaced by ``REDACTED``.
+
+    PEM private-key blocks are masked wholesale to ``[REDACTED:PEM]`` first; an
+    unterminated BEGIN masks through the end of the string. The marker contains no
+    BEGIN token, so repeated calls are idempotent.
+    """
+    redacted = _PEM_BLOCK_RE.sub(PEM_REDACTED, text)
+    redacted = _PEM_UNTERMINATED_RE.sub(PEM_REDACTED, redacted)
     for pattern in _TOKEN_PATTERNS:
         redacted = pattern.sub(REDACTED, redacted)
     redacted = _AUTH_SCHEME_RE.sub(lambda m: f"{m.group(1)} {REDACTED}", redacted)

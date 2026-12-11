@@ -100,6 +100,7 @@ def test_schema_mirrors_the_config_surface() -> None:
     [
         ("sessions.max_limit", "maximum", 100),
         ("sessions.response_budget_bytes", "minimum", 1024),
+        ("kanban.comment_body_budget_bytes", "maximum", 1048576),
         ("http.port", "minimum", 1),
         ("resources.min_free_percent", "maximum", 100.0),
     ],

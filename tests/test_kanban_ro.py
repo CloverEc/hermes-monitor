@@ -22,9 +22,12 @@ from typing import Any, Final
 
 import pytest
 
-from hermes_fleetwatch.core.config import Config, ConfigError
+from hermes_fleetwatch.core.config import Config, ConfigError, KanbanCfg
 from hermes_fleetwatch.core.kanban_ro import (
+    COMMENT_BODY_BUDGET_BYTES,
+    COMMENT_PAGE_LIMIT,
     DEFAULT_LIMIT,
+    MAX_COMMENT_CHARS,
     MAX_LIMIT,
     BoardRef,
     KanbanError,
@@ -35,6 +38,7 @@ from hermes_fleetwatch.core.kanban_ro import (
     list_tasks,
     read_board_snapshot,
 )
+from hermes_fleetwatch.core.redact import redact_text
 
 BASE_TS: Final = 1_796_700_000
 
@@ -296,12 +300,17 @@ def test_default_board_uses_the_root_database(tmp_path: Path) -> None:
     assert refs[0].db_path == home / "kanban.db"
 
 
-def test_kanban_config_is_parsed_but_not_wired(tmp_path: Path) -> None:
+def test_kanban_config_defaults_and_overrides(tmp_path: Path) -> None:
     home = _home(tmp_path)
     assert _cfg(home).kanban.enabled is True
     assert _cfg(home, enabled=False).kanban.enabled is False
-    assert Config.from_mapping({"homes": [str(home)]}).kanban.enabled is True
-    assert Config.from_mapping({"homes": [str(home)]}).boards.include == ()
+    defaults = Config.from_mapping({"homes": [str(home)]})
+    assert defaults.kanban.enabled is True
+    assert defaults.kanban.include_comment_body is False
+    assert defaults.kanban.comment_page_limit == 20
+    assert defaults.kanban.comment_body_budget_bytes == 32768
+    assert defaults.kanban.max_comment_chars == 4000
+    assert defaults.boards.include == ()
 
 
 # ---------------------------------------------------------------------------
@@ -658,14 +667,21 @@ def test_comments_are_truncated_redacted_and_paged(tmp_path: Path) -> None:
     )
     writer.commit()
     writer.close()
-    page = list_comments("t_0001", board=board, limit=1, cfg=_cfg(home))
+    page = list_comments("t_0001", board=board, limit=1, include_body=True, cfg=_cfg(home))
     row = page.rows[0]
     assert row["body_chars"] == 9000
     assert row["body_truncated"] is True
     assert len(row["body"]) == 4000
     assert row["author"] == "review"
     assert page.has_more is True
-    older = list_comments("t_0001", board=board, limit=5, cursor=page.next_cursor, cfg=_cfg(home))
+    older = list_comments(
+        "t_0001",
+        board=board,
+        limit=5,
+        include_body=True,
+        cursor=page.next_cursor,
+        cfg=_cfg(home),
+    )
     assert [item["id"] for item in older.rows] == [2, 1]
 
 
@@ -702,6 +718,259 @@ def test_fetch_task_rejects_bad_caps(tmp_path: Path) -> None:
     home = _home(tmp_path)
     with pytest.raises(ValueError):
         fetch_task(_board(home), "t_0001", max_chars=0, cfg=_cfg(home))
+
+
+# ---------------------------------------------------------------------------
+# comments: body opt-in, budgets, limit_code (FM-32a.3)
+# ---------------------------------------------------------------------------
+
+
+def _add_comments(home: Path, task: str, bodies: list[str]) -> None:
+    conn = sqlite3.connect(home / "kanban" / "boards" / "alpha" / "kanban.db")
+    for offset, body in enumerate(bodies, start=1):
+        conn.execute(
+            "INSERT INTO task_comments (task_id, author, body, created_at) VALUES (?, ?, ?, ?)",
+            (task, "review", body, BASE_TS + 100 + offset),
+        )
+    conn.commit()
+    conn.close()
+
+
+def _cfg_kanban(home: Path, **kanban: Any) -> Config:
+    return Config.from_mapping(
+        {
+            "homes": [str(home)],
+            "boards": {"include": ["alpha"]},
+            "kanban": {"enabled": True, **kanban},
+        }
+    )
+
+
+def test_module_defaults_derive_from_kanban_cfg() -> None:
+    defaults = KanbanCfg()
+    assert defaults.include_comment_body is False
+    assert COMMENT_PAGE_LIMIT == defaults.comment_page_limit == 20
+    assert COMMENT_BODY_BUDGET_BYTES == defaults.comment_body_budget_bytes == 32768
+    assert MAX_COMMENT_CHARS == defaults.max_comment_chars == 4000
+
+
+def test_comment_bodies_are_off_by_default_and_text_never_leaks(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    page = list_comments("t_0001", board=_board(home), cfg=_cfg(home))
+    assert [row["id"] for row in page.rows] == [2, 1]
+    expected_keys = {"id", "task_id", "author", "created_at", "body_chars", "has_body"}
+    for row in page.rows:
+        assert set(row) == expected_keys
+        assert row["has_body"] is True
+    dumped = json.dumps(page.rows)
+    assert "hello" not in dumped and "second" not in dumped
+    assert page.rows[0]["body_chars"] == len("second")
+    assert page.limit_code is None
+
+
+def test_comment_body_opt_in_redacts_and_reports_post_redaction_length(
+    tmp_path: Path,
+) -> None:
+    home = _home(tmp_path)
+    _add_comments(home, "t_0003", ["note password=hunter2supersecret end"])
+    page = list_comments("t_0003", board=_board(home), include_body=True, cfg=_cfg(home))
+    row = page.rows[0]
+    assert "hunter2supersecret" not in row["body"]
+    assert "REDACTED" in row["body"]
+    assert row["body_chars"] == len(row["body"])
+    assert row["body_truncated"] is False
+    assert row["has_body"] is True
+
+
+def test_comment_max_chars_cfg_caps_body_and_is_a_field_clip_not_a_budget(
+    tmp_path: Path,
+) -> None:
+    home = _home(tmp_path)
+    _add_comments(home, "t_0003", ["y" * 300])
+    cfg = _cfg_kanban(home, max_comment_chars=50)
+    page = list_comments("t_0003", board=_board(home), include_body=True, cfg=cfg)
+    row = page.rows[0]
+    assert len(row["body"]) == 50
+    assert row["body_chars"] == 300 and row["body_truncated"] is True
+    assert page.truncated_reason == "body"
+    assert page.limit_code is None
+    assert page.has_more is False
+
+
+def test_comment_body_budget_stops_mid_page_and_cursor_walk_has_no_gap_or_dup(
+    tmp_path: Path,
+) -> None:
+    home = _home(tmp_path)
+    board = _board(home)
+    _add_comments(home, "t_0003", ["x" * 300] * 6)
+    cfg = _cfg_kanban(home, comment_body_budget_bytes=700)
+    all_ids = [row["id"] for row in list_comments("t_0003", board=board, cfg=cfg).rows]
+    assert len(all_ids) == 6
+
+    page = list_comments("t_0003", board=board, limit=5, include_body=True, cfg=cfg)
+    seen: list[int] = []
+    while True:
+        assert sum(len(row["body"]) for row in page.rows) <= 700
+        seen.extend(row["id"] for row in page.rows)
+        if not page.has_more:
+            break
+        assert page.next_cursor is not None
+        page = list_comments(
+            "t_0003",
+            board=board,
+            limit=5,
+            include_body=True,
+            cursor=page.next_cursor,
+            cfg=cfg,
+        )
+
+    assert len(page.rows) == 2  # last page: ids 2 and 1 at 300 each
+    assert sorted(seen) == sorted(all_ids)
+    assert len(set(seen)) == 6
+
+
+def test_comment_body_budget_flags_the_page_that_stopped_early(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    board = _board(home)
+    _add_comments(home, "t_0003", ["a" * 300] * 3)
+    cfg = _cfg_kanban(home, comment_body_budget_bytes=700)
+    page = list_comments("t_0003", board=board, limit=5, include_body=True, cfg=cfg)
+    assert len(page.rows) == 2  # 600 chars; the third row would overshoot
+    assert page.has_more is True and page.next_cursor is not None
+    assert page.limit_code == "E_KANBAN_LIMIT_TRUNCATED"
+    assert page.truncated_reason is not None
+    assert "body_bytes" in page.truncated_reason.split(",")
+    rest = list_comments(
+        "t_0003",
+        board=board,
+        limit=5,
+        include_body=True,
+        cursor=page.next_cursor,
+        cfg=cfg,
+    )
+    assert len(rest.rows) == 1 and rest.has_more is False
+    assert rest.limit_code is None
+
+
+def test_comment_budget_never_splits_a_body_and_still_advances(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    board = _board(home)
+    _add_comments(home, "t_0003", ["z" * 300, "w" * 300])
+    cfg = _cfg_kanban(home, comment_body_budget_bytes=100)
+    page = list_comments("t_0003", board=board, limit=5, include_body=True, cfg=cfg)
+    assert len(page.rows) == 1 and len(page.rows[0]["body"]) == 300
+    assert page.has_more is True
+    assert page.limit_code == "E_KANBAN_LIMIT_TRUNCATED"
+    assert page.truncated_reason is not None
+    assert "body_bytes" in page.truncated_reason.split(",")
+    rest = list_comments(
+        "t_0003",
+        board=board,
+        limit=5,
+        include_body=True,
+        cursor=page.next_cursor,
+        cfg=cfg,
+    )
+    assert len(rest.rows) == 1 and len(rest.rows[0]["body"]) == 300
+    assert rest.has_more is False
+
+
+def test_comment_page_limit_sets_the_default_and_explicit_limit_is_honoured(
+    tmp_path: Path,
+) -> None:
+    home = _home(tmp_path)
+    board = _board(home)
+    _add_comments(home, "t_0003", ["c" * 5] * 6)
+    cfg = _cfg_kanban(home, comment_page_limit=3)
+    default_page = list_comments("t_0003", board=board, cfg=cfg)
+    assert len(default_page.rows) == 3 and default_page.has_more is True
+    explicit = list_comments("t_0003", board=board, limit=5, cfg=cfg)
+    assert len(explicit.rows) == 5 and explicit.has_more is True
+
+
+def test_include_comment_body_config_is_the_default_and_can_be_overridden(
+    tmp_path: Path,
+) -> None:
+    home = _home(tmp_path)
+    board = _board(home)
+    cfg = _cfg_kanban(home, include_comment_body=True)
+    page = list_comments("t_0001", board=board, cfg=cfg)
+    assert page.rows[0]["body"] == "second"
+    denied = list_comments("t_0001", board=board, include_body=False, cfg=cfg)
+    assert "body" not in denied.rows[0]
+
+
+def test_cfg_none_uses_the_same_defaults_as_a_parsed_config(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    board = _board(home)
+    assert (
+        list_comments("t_0001", board=board).rows
+        == list_comments("t_0001", board=board, cfg=_cfg(home)).rows
+    )
+    assert "body" not in list_comments("t_0001", board=board).rows[0]
+
+
+def test_fetch_task_body_cap_follows_kanban_max_comment_chars(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    row = fetch_task(_board(home), "t_0002", cfg=_cfg_kanban(home, max_comment_chars=4))
+    assert row is not None
+    assert row["body_chars"] == len("body two")
+    assert len(row["body"]) == 4 and row["body_truncated"] is True
+
+
+@pytest.mark.parametrize(
+    "field", ["comment_page_limit", "comment_body_budget_bytes", "max_comment_chars"]
+)
+@pytest.mark.parametrize("bad", [0, -1])
+def test_kanban_config_rejects_non_positive_budgets(field: str, bad: int) -> None:
+    with pytest.raises(ConfigError) as caught:
+        Config.from_mapping({"homes": ["/tmp/hermes"], "kanban": {field: bad}})
+    assert f"$.kanban.{field}" in str(caught.value)
+    with pytest.raises(ConfigError) as caught:
+        KanbanCfg(**{field: bad})
+    assert f"$.kanban.{field}" in str(caught.value)
+
+
+def test_kanban_config_rejects_bad_types_and_unknown_keys() -> None:
+    with pytest.raises(ConfigError):
+        Config.from_mapping({"homes": ["/tmp/hermes"], "kanban": {"include_comment_body": "yes"}})
+    with pytest.raises(ConfigError):
+        Config.from_mapping({"homes": ["/tmp/hermes"], "kanban": {"bogus_budget": 1}})
+    with pytest.raises(ConfigError):
+        KanbanCfg(include_comment_body=1)  # type: ignore[arg-type]
+
+
+def test_event_payload_is_redacted_and_clipped_with_length_fields(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    board = _board(home)
+    small_raw = '{"token": "abcdefgh"}'
+    big_raw = '{"password": "hunter2supersecret", "pad": "' + "p" * 1700 + '"}'
+    conn = sqlite3.connect(board.db_path)
+    conn.execute(
+        "INSERT INTO task_events (task_id, kind, payload, created_at) VALUES (?, ?, ?, ?)",
+        ("t_0001", "secret", small_raw, BASE_TS + 900),
+    )
+    conn.execute(
+        "INSERT INTO task_events (task_id, kind, payload, created_at) VALUES (?, ?, ?, ?)",
+        ("t_0001", "bigsecret", big_raw, BASE_TS + 901),
+    )
+    conn.commit()
+    conn.close()
+
+    page = list_events("t_0001", board=board, limit=10, cfg=_cfg(home))
+    small = next(row for row in page.rows if row["kind"] == "secret")
+    assert small["payload"] == {"token": "REDACTED"}
+    assert small["payload_json"] is True
+    assert small["payload_chars"] == len(redact_text(small_raw))
+    assert small["payload_truncated"] is False
+
+    big = next(row for row in page.rows if row["kind"] == "bigsecret")
+    assert big["payload_truncated"] is True
+    assert big["payload_chars"] == len(redact_text(big_raw))
+    assert big["payload_chars"] > 1615
+    assert isinstance(big["payload"], str) and len(big["payload"]) == 1615
+    assert "hunter2supersecret" not in big["payload"]
+    assert "REDACTED" in big["payload"]
 
 
 # ---------------------------------------------------------------------------
@@ -836,3 +1105,33 @@ def test_query_guard_leaves_success_paths_unchanged(tmp_path: Path) -> None:
     assert list_comments("t_0001", board=board, limit=5, cfg=cfg).rows
     fetched = fetch_task(board, "t_0001", cfg=cfg)
     assert fetched is not None and fetched["id"] == "t_0001"
+
+
+def test_comment_body_budget_is_clamped_down_to_one_mib(tmp_path: Path) -> None:
+    """F-3: a huge budget is silently shrunk, never allowed to switch the cap off."""
+    home = _home(tmp_path)
+    cfg = _cfg_kanban(home, comment_body_budget_bytes=50_000_000)
+    assert cfg.kanban.comment_body_budget_bytes == 1_048_576
+    assert cfg.kanban.to_dict()["comment_body_budget_bytes"] == 1_048_576
+    at_cap = _cfg_kanban(home, comment_body_budget_bytes=1_048_576)
+    assert at_cap.kanban.comment_body_budget_bytes == 1_048_576
+
+
+def test_comment_body_masks_pem_key_before_the_char_cap(tmp_path: Path) -> None:
+    """Issue #19: a PEM block in an opted-in body is gone before slicing (no fragment)."""
+    home = _home(tmp_path)
+    pem = (
+        "-----BEGIN RSA PRIVATE KEY-----\n"
+        "MIIEowIBAAKCAQEAfakekeymaterial\n"
+        "-----END RSA PRIVATE KEY-----"
+    )
+    _add_comments(home, "t_0003", [f"intro {pem} outro"])
+    cfg = _cfg_kanban(home, max_comment_chars=20)
+    page = list_comments("t_0003", board=_board(home), include_body=True, cfg=cfg)
+    row = page.rows[0]
+    assert "fakekeymaterial" not in row["body"]
+    assert "BEGIN" not in row["body"] and "END" not in row["body"]
+    assert "[REDACTED:PEM]" in row["body"]
+    assert len(row["body"]) == 20
+    assert row["body_truncated"] is True
+    assert row["body_chars"] == len("intro [REDACTED:PEM] outro")
