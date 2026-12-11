@@ -1,0 +1,46 @@
+{
+  "name": "fleet_workers",
+  "description": "Read-only view of open task claims per allowlisted board, derived from task_runs (ended_at IS NULL when that column exists, else a non-terminal status) and joined to the task row. Every claim carries its host, home, board and run profile; boards are never merged across homes. Ages (claim_age_s, heartbeat_age_s) and claim_stale/heartbeat_stale/claim_expired stand in for liveness because kanban records claims and FleetWatch does not scan processes: a claim row proves a dispatch happened, not that a worker is alive. A board that cannot be read is reported as unreachable with a code; a board that was read and has no open claim is an empty list with the reason and run history it was derived from.",
+  "inputSchema": {
+    "type": "object",
+    "properties": {
+      "board": {
+        "type": "string",
+        "description": "Board slug to scope the read; must be listed in boards.include. Omitted means every allowlisted board."
+      },
+      "profile": {
+        "type": "string",
+        "description": "Exact run profile filter, compared case-insensitively after trimming; rows whose run carries no profile are excluded by a profile filter."
+      },
+      "limit": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 500,
+        "description": "Claims per board (default 100, clamped at the 500-row hard cap; the clamp is reported as limit_clamped, not an error)."
+      }
+    },
+    "required": [],
+    "additionalProperties": false
+  },
+  "outputSchema": {
+    "$ref": "core/envelope.schema.json"
+  },
+  "x-payload-keys": [
+    "filters",
+    "boards",
+    "claims",
+    "count",
+    "runs_total",
+    "runs_by_status",
+    "last_claim_at",
+    "last_claim_age_s",
+    "limit",
+    "limit_requested",
+    "limit_clamped",
+    "truncated",
+    "dropped",
+    "staleness",
+    "liveness_caveat",
+    "tier"
+  ]
+}

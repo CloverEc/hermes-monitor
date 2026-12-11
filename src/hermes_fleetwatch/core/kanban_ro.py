@@ -64,7 +64,7 @@ from pathlib import Path
 from typing import Any, Final, Literal
 
 from . import ERROR_STATES, envelope
-from .config import Config, KanbanCfg, literal_board_slugs
+from .config import Config, KanbanCfg, ThresholdsCfg, literal_board_slugs
 from .redact import redact_text
 from .sqlite_ro import read_db
 
@@ -76,10 +76,20 @@ __all__ = [
     "DEFAULT_LIMIT",
     "KANBAN_SIGNAL_BOARD",
     "KANBAN_SIGNAL_BOARDS",
+    "KANBAN_SIGNAL_TASK_DETAIL",
     "KANBAN_SIGNAL_TASKS",
+    "KANBAN_SIGNAL_WORKERS",
     "KanbanError",
     "MAX_LIMIT",
     "Page",
+    "TaskDetail",
+    "TaskPage",
+    "TASK_DETAIL_BODY_CHARS",
+    "TASK_PAGE_BUDGET_BYTES",
+    "TASK_PAGE_LIMIT",
+    "TERMINAL_RUN_STATUSES",
+    "WORKER_LIVENESS_CAVEAT",
+    "WorkerRead",
     "discover_boards",
     "fetch_task",
     "list_comments",
@@ -87,15 +97,38 @@ __all__ = [
     "list_task_page",
     "list_tasks",
     "read_board_snapshot",
-    "TaskPage",
-    "TASK_PAGE_BUDGET_BYTES",
-    "TASK_PAGE_LIMIT",
+    "read_task_detail",
+    "read_workers",
 ]
 
 #: Signal names the tool layer (FM-32a.3) puts on the envelopes.
 KANBAN_SIGNAL_BOARD: Final = "kanban.board"
 KANBAN_SIGNAL_BOARDS: Final = "kanban.boards"
 KANBAN_SIGNAL_TASKS: Final = "kanban.tasks"
+KANBAN_SIGNAL_TASK_DETAIL: Final = "kanban.task_detail"
+KANBAN_SIGNAL_WORKERS: Final = "kanban.workers"
+
+#: ``fleet_task_detail`` body excerpt budget (post-redaction characters). Comment bodies
+#: and event payloads stay out of this tool; only the task's own body is excerpted.
+TASK_DETAIL_BODY_CHARS: Final = 2000
+
+#: Run statuses that end a claim in the schema where ``task_runs.ended_at`` is absent and
+#: the open/dead decision can only be taken from ``status``. Unknown statuses count as
+#: **open** on purpose: a claim this reader cannot classify must not be reported as gone.
+TERMINAL_RUN_STATUSES: Final = frozenset(
+    {"completed", "crashed", "reclaimed", "blocked", "failed", "gave_up"}
+)
+
+#: The honest limit of ``fleet_workers``. Kanban records claims; it does not probe
+#: processes, and the live board's ``worker_pid``/``worker_started_at``/``claim_expires``
+#: columns are empty on every row, so a claim row proves a dispatch happened — never that
+#: a worker is alive now.
+WORKER_LIVENESS_CAVEAT: Final = (
+    "a claim row proves a run was dispatched, not that a worker process is alive: "
+    "kanban records claims (task_runs.status/ended_at, last_heartbeat_at, claim_expires) "
+    "and FleetWatch does not scan processes; judge liveness from last_claim_age_s/"
+    "heartbeat_age_s/claim_expired, never from an invented status field"
+)
 
 #: Cursor payload grammar. ``h``/``b`` bind the board, ``s`` the task scope, ``f`` the
 #: filter fingerprint and ``a`` the keyset anchor. ``k`` and ``d`` make a cursor from
@@ -267,6 +300,56 @@ class TaskPage:
     revision: dict[str, Any]
     tier: str
     read_at: int
+
+
+@dataclass(frozen=True, slots=True)
+class TaskDetail:
+    """One task's detail row (``fleet_task_detail``, FM-32a.4.2).
+
+    ``row`` carries the task fields plus a *redacted* body excerpt
+    (``TASK_DETAIL_BODY_CHARS`` max, ``body_truncated`` when clipped). ``parents`` and
+    ``children`` are ids from ``task_links`` (the live schema has no ``parent_id``
+    column — the relation is many-to-many, so a task can have several parents).
+    ``links_available`` is false when the board has no ``task_links`` table, and
+    ``comment_count``/``event_count`` are ``None`` (not ``0``) when the board has no
+    such table: a count that could not be taken is never reported as a zero.
+    Comment bodies and event payloads are deliberately **not** read here.
+    """
+
+    row: dict[str, Any]
+    parents: list[str]
+    children: list[str]
+    links_available: bool
+    comment_count: int | None
+    event_count: int | None
+    revision: dict[str, Any]
+    tier: str
+    read_at: int
+
+
+@dataclass(frozen=True, slots=True)
+class WorkerRead:
+    """One board's open worker claims (``fleet_workers``, FM-32a.4.2).
+
+    Every row is a ``task_runs`` row that the board still considers open — decided from
+    ``ended_at IS NULL`` when that column exists, else from ``status`` not being in
+    :data:`TERMINAL_RUN_STATUSES`. ``basis`` names the rule that was actually used so the
+    caller can tell a real "no open claim" from "this board has no claim ledger at all".
+    Ages are computed against ``read_at``; nothing here claims a process is alive
+    (see :data:`WORKER_LIVENESS_CAVEAT`).
+    """
+
+    rows: list[dict[str, Any]]
+    runs_total: int
+    runs_by_status: dict[str, int]
+    last_claim_at: int | None
+    basis: str
+    heartbeat_stale_s: int
+    claim_stale_s: int
+    tier: str
+    read_at: int
+    truncated: bool
+    dropped: int
 
 
 # ---------------------------------------------------------------------------
@@ -1431,3 +1514,343 @@ def _now(read_at: int | None) -> int:
     import time
 
     return int(time.time()) if read_at is None else int(read_at)
+
+
+# ---------------------------------------------------------------------------
+# task detail / worker claims (FM-32a.4.2)
+# ---------------------------------------------------------------------------
+
+
+def read_task_detail(
+    board: BoardRef,
+    task_id: str,
+    *,
+    cfg: Config | None = None,
+    tmp_root: str | Path | None = None,
+    read_at: int | None = None,
+    body_max_chars: int | None = None,
+    prefer: Literal["ro", "copy"] = "ro",
+) -> TaskDetail | None:
+    """Read one task's detail row, its body *excerpt* and its relation/count metadata.
+
+    ``None`` means the task does not exist on a board that **was** read — the tool layer
+    turns that into ``E_NOT_FOUND`` (a named id was asked for; an empty success would
+    claim the read happened when the row did not). Text handling matches
+    :func:`fetch_task`: ``redact_text`` first, then clip (title to
+    :data:`MAX_TITLE_CHARS`, body to ``body_max_chars``/``TASK_DETAIL_BODY_CHARS``), with
+    ``*_chars`` reporting the post-redaction length and ``*_truncated`` true only when
+    clipping happened.
+
+    Comment bodies and event payloads are **not** selected: this read returns
+    ``comment_count``/``event_count`` numbers only (``None`` when the board has no such
+    table), which keeps part 3's opt-in body work out of this tool.
+    """
+    if not isinstance(task_id, str) or not task_id.strip():
+        raise ValueError("task_id must be a non-empty string")
+    cap = _positive_int(
+        TASK_DETAIL_BODY_CHARS if body_max_chars is None else body_max_chars,
+        "body_max_chars",
+    )
+    stamp = _now(read_at)
+    with _query_open(
+        board, cfg, tmp_root=tmp_root, action="read task detail", prefer=prefer
+    ) as read:
+        available = set(_require_schema(read.conn, "tasks", _REQUIRED_SCHEMA["tasks"]))
+        select_parts = [
+            name if name in available else f"NULL AS {name}" for name in _TASK_LIST_COLUMNS
+        ]
+        for name in ("title", "body"):
+            if name in available:
+                select_parts.extend([name, f"length({name}) AS _{name}_chars"])
+            else:
+                select_parts.extend([f"NULL AS {name}", f"NULL AS _{name}_chars"])
+        sql = f"SELECT {', '.join(select_parts)} FROM tasks WHERE id = ? LIMIT 1"
+        cursor_obj = read.conn.execute(sql, (task_id,))
+        names = [description[0] for description in cursor_obj.description or ()]
+        raw = cursor_obj.fetchone()
+        if raw is None:
+            return None
+        raw_row = dict(zip(names, raw, strict=False))
+        row = {name: raw_row.get(name) for name in _TASK_LIST_COLUMNS}
+        row["id"] = raw_row.get("id")
+        row["status"] = _normalize_status(raw_row.get("status"))
+        row["status_known"] = row["status"] in KNOWN_TASK_STATUSES
+        for name, limit in (("title", MAX_TITLE_CHARS), ("body", cap)):
+            value = raw_row.get(name)
+            if value is None:
+                row[name] = None
+                row[f"{name}_chars"] = 0
+                row[f"{name}_truncated"] = False
+                continue
+            text = redact_text(str(value))
+            row[name] = text[:limit]
+            row[f"{name}_chars"] = len(text)
+            row[f"{name}_truncated"] = len(text) > limit
+        row["has_title"] = bool(row["title_chars"])
+        row["has_body"] = bool(row["body_chars"])
+        # The live tasks table has no ``updated_at``; derive it exactly as the list page
+        # does rather than inventing a column Hermes never writes.
+        row["updated_at"] = max(
+            _int_or_zero(raw_row.get(name))
+            for name in ("started_at", "completed_at", "last_heartbeat_at", "created_at")
+        ) or raw_row.get("created_at")
+
+        tables = {
+            table: set(_columns(read.conn, table))
+            for table in ("task_comments", "task_events", "task_links")
+        }
+
+        def _count(table: str) -> int | None:
+            if not {"id", "task_id"} <= tables[table]:
+                return None
+            result = read.conn.execute(
+                f"SELECT COUNT(*) FROM {table} WHERE task_id = ?", (task_id,)
+            ).fetchone()
+            return int(result[0]) if result is not None else None
+
+        links_available = {"parent_id", "child_id"} <= tables["task_links"]
+        parents: list[str] = []
+        children: list[str] = []
+        if links_available:
+            parents = [
+                str(record[0])
+                for record in read.conn.execute(
+                    "SELECT DISTINCT parent_id FROM task_links WHERE child_id = ? "
+                    "ORDER BY parent_id",
+                    (task_id,),
+                )
+                if record[0] is not None
+            ]
+            children = [
+                str(record[0])
+                for record in read.conn.execute(
+                    "SELECT DISTINCT child_id FROM task_links WHERE parent_id = ? "
+                    "ORDER BY child_id",
+                    (task_id,),
+                )
+                if record[0] is not None
+            ]
+
+        return TaskDetail(
+            row=row,
+            parents=parents,
+            children=children,
+            links_available=links_available,
+            comment_count=_count("task_comments"),
+            event_count=_count("task_events"),
+            revision=_revision(read.conn),
+            tier=read.tier,
+            read_at=stamp,
+        )
+
+
+def read_workers(
+    board: BoardRef,
+    *,
+    profile: str | None = None,
+    limit: int = TASK_PAGE_LIMIT,
+    cfg: Config | None = None,
+    tmp_root: str | Path | None = None,
+    read_at: int | None = None,
+    prefer: Literal["ro", "copy"] = "ro",
+) -> WorkerRead:
+    """List one board's **open claims** from ``task_runs`` (``fleet_workers``).
+
+    Openness is decided from the columns the board actually has: ``ended_at IS NULL``
+    when that column exists (the live schema), else ``status`` not being in
+    :data:`TERMINAL_RUN_STATUSES` (an older board), else there is no claim ledger and
+    ``basis`` says so with zero rows. Rows are never merged across boards or hosts: this
+    function reads exactly one :class:`BoardRef`, and the tool layer keeps one entry per
+    ref.
+
+    ``runs_total``/``runs_by_status``/``last_claim_at`` describe the board's whole run
+    history so ``last_claim_age_s`` stays answerable when nothing is open — an idle fleet
+    is a fact, not a failure. Nothing here asserts a worker is alive: see
+    :data:`WORKER_LIVENESS_CAVEAT`.
+    """
+    page_size = _validate_limit(limit)
+    stamp = _now(read_at)
+    profile_filter = None if profile is None else str(profile).strip()
+    if profile is not None and not profile_filter:
+        raise ValueError("profile must be a non-empty string")
+    thresholds = cfg.thresholds if cfg is not None else ThresholdsCfg()
+
+    with _query_open(
+        board, cfg, tmp_root=tmp_root, action="list worker claims", prefer=prefer
+    ) as read:
+        run_cols = set(_columns(read.conn, "task_runs"))
+        task_cols = set(_columns(read.conn, "tasks"))
+        if not run_cols:
+            return WorkerRead(
+                rows=[],
+                runs_total=0,
+                runs_by_status={},
+                last_claim_at=None,
+                basis="board has no task_runs table, so it records no run claims",
+                heartbeat_stale_s=thresholds.heartbeat_stale_s,
+                claim_stale_s=thresholds.claim_stale_s,
+                tier=read.tier,
+                read_at=stamp,
+                truncated=False,
+                dropped=0,
+            )
+        if "ended_at" in run_cols:
+            open_where = "r.ended_at IS NULL"
+            basis = "task_runs.ended_at IS NULL"
+            params: list[Any] = []
+        elif "status" in run_cols:
+            placeholders = ", ".join("?" for _ in TERMINAL_RUN_STATUSES)
+            open_where = f"lower(trim(r.status)) NOT IN ({placeholders})"
+            basis = "task_runs.status not terminal (no ended_at column)"
+            params = sorted(TERMINAL_RUN_STATUSES)
+        else:
+            return WorkerRead(
+                rows=[],
+                runs_total=int(
+                    read.conn.execute("SELECT COUNT(*) FROM task_runs").fetchone()[0] or 0
+                ),
+                runs_by_status={},
+                last_claim_at=None,
+                basis=(
+                    "task_runs exposes neither ended_at nor status, so a claim's "
+                    "open/closed state cannot be read"
+                ),
+                heartbeat_stale_s=thresholds.heartbeat_stale_s,
+                claim_stale_s=thresholds.claim_stale_s,
+                tier=read.tier,
+                read_at=stamp,
+                truncated=False,
+                dropped=0,
+            )
+
+        stamp_cols = [
+            name
+            for name in ("last_heartbeat_at", "worker_started_at", "started_at")
+            if name in run_cols
+        ]
+        stamp_sql = ", ".join(f"r.{name}" for name in stamp_cols) if stamp_cols else ""
+        order_sql = f"COALESCE({stamp_sql})" if stamp_sql else "r.id"
+        select_parts = ["r.id AS run_id", "r.task_id AS task_id"]
+        for name in (
+            "profile",
+            "step_key",
+            "status",
+            "claim_lock",
+            "claim_expires",
+            "worker_pid",
+            "worker_started_at",
+            "last_heartbeat_at",
+            "started_at",
+            "outcome",
+        ):
+            select_parts.append(f"r.{name} AS {name}" if name in run_cols else f"NULL AS {name}")
+        join_sql = ""
+        if "id" in task_cols:
+            join_sql = " LEFT JOIN tasks t ON t.id = r.task_id"
+            select_parts.append("t.id AS task_row_id")
+            for name in ("status", "assignee"):
+                select_parts.append(
+                    f"t.{name} AS task_{name}" if name in task_cols else f"NULL AS task_{name}"
+                )
+
+        clauses = [open_where]
+        if profile_filter is not None:
+            if "profile" in run_cols:
+                clauses.append("lower(trim(r.profile)) = lower(?)")
+                params.append(profile_filter)
+        where = " WHERE " + " AND ".join(clauses)
+        sql = (
+            f"SELECT {', '.join(select_parts)} FROM task_runs r{join_sql}{where} "
+            f"ORDER BY {order_sql} DESC, r.id DESC LIMIT ?"
+        )
+        cursor_obj = read.conn.execute(sql, [*params, page_size + 1])
+        names = [description[0] for description in cursor_obj.description or ()]
+        raws = cursor_obj.fetchall()
+        more = len(raws) > page_size
+        delivered = raws[:page_size]
+        rows = [
+            _worker_row(
+                dict(zip(names, raw, strict=False)),
+                now=stamp,
+                heartbeat_stale_s=thresholds.heartbeat_stale_s,
+                claim_stale_s=thresholds.claim_stale_s,
+            )
+            for raw in delivered
+        ]
+
+        runs_total = int(read.conn.execute("SELECT COUNT(*) FROM task_runs").fetchone()[0] or 0)
+        runs_by_status: dict[str, int] = {}
+        if "status" in run_cols:
+            for status_value, count in read.conn.execute(
+                "SELECT lower(trim(status)), COUNT(*) FROM task_runs GROUP BY 1 ORDER BY 1"
+            ):
+                key = "unknown" if status_value is None else str(status_value)
+                runs_by_status[key] = int(count)
+        last_claim_at: int | None = None
+        if stamp_sql:
+            plain = ", ".join(stamp_cols)
+            last_claim_at = read.conn.execute(
+                f"SELECT MAX(COALESCE({plain})) FROM task_runs"
+            ).fetchone()[0]
+
+        return WorkerRead(
+            rows=rows,
+            runs_total=runs_total,
+            runs_by_status=runs_by_status,
+            last_claim_at=_opt_int(last_claim_at),
+            basis=basis,
+            heartbeat_stale_s=thresholds.heartbeat_stale_s,
+            claim_stale_s=thresholds.claim_stale_s,
+            tier=read.tier,
+            read_at=stamp,
+            truncated=more,
+            dropped=len(raws) - len(delivered),
+        )
+
+
+def _worker_row(
+    raw: Mapping[str, Any], *, now: int, heartbeat_stale_s: int, claim_stale_s: int
+) -> dict[str, Any]:
+    """Shape one open ``task_runs`` row into a claim row with ages, never a verdict."""
+    started = _opt_int(raw.get("started_at"))
+    heartbeat = _opt_int(raw.get("last_heartbeat_at"))
+    expires = _opt_int(raw.get("claim_expires"))
+    claim_age = None if started is None else max(0, now - started)
+    heartbeat_age = None if heartbeat is None else max(0, now - heartbeat)
+    return {
+        "task_id": raw.get("task_id"),
+        "task_status": _normalize_status(raw.get("task_status")),
+        "task_assignee": raw.get("task_assignee"),
+        # ``profile`` is the run's profile (``NULL`` on the live board for 13 of 39 runs);
+        # it is never defaulted to a name the row does not carry.
+        "profile": raw.get("profile"),
+        "profile_known": raw.get("profile") is not None,
+        "run_id": raw.get("run_id"),
+        "run_status": _normalize_status(raw.get("status")),
+        "run_outcome": raw.get("outcome"),
+        "step_key": raw.get("step_key"),
+        "claimed_at": started,
+        "claimed_at_source": "task_runs.started_at",
+        "claim_age_s": claim_age,
+        "claim_stale": None if claim_age is None else claim_age > claim_stale_s,
+        "worker_pid": _opt_int(raw.get("worker_pid")),
+        "worker_started_at": _opt_int(raw.get("worker_started_at")),
+        "last_heartbeat_at": heartbeat,
+        "heartbeat_age_s": heartbeat_age,
+        "heartbeat_stale": (None if heartbeat_age is None else heartbeat_age > heartbeat_stale_s),
+        "claim_expires": expires,
+        "claim_expired": None if expires is None else expires < now,
+        "claim_lock_present": raw.get("claim_lock") is not None,
+        "liveness": "claim_open",
+        "liveness_proven": False,
+    }
+
+
+def _opt_int(value: Any) -> int | None:
+    """SQLite integer-or-``None``; anything unparseable is ``None``, never ``0``."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None

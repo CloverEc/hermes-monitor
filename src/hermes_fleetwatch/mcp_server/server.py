@@ -454,6 +454,32 @@ def build_server(
             tmp_root=tmp_root,
         )
 
+    @server.tool(
+        name="fleet_task_detail",
+        description=documents["fleet_task_detail"]["description"],
+        annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False),
+    )
+    def fleet_task_detail(board: str, task_id: str) -> dict[str, Any]:
+        return tool_impl.kanban_task_detail_document(cfg, board, task_id, tmp_root=tmp_root)
+
+    @server.tool(
+        name="fleet_workers",
+        description=documents["fleet_workers"]["description"],
+        annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False),
+    )
+    def fleet_workers(
+        board: str | None = None,
+        profile: str | None = None,
+        limit: int | None = None,
+    ) -> dict[str, Any]:
+        return tool_impl.kanban_workers_document(
+            cfg,
+            board=board,
+            profile=profile,
+            limit=limit,
+            tmp_root=tmp_root,
+        )
+
     _bind_published_descriptors(server)
     for bound in _declared_tools(server):
         bound.fn = tool_impl.guard_internal_errors(bound.fn, cfg)

@@ -34,14 +34,20 @@ from hermes_fleetwatch.core import envelope, is_platform_skip
 from hermes_fleetwatch.core.config import Config
 from hermes_fleetwatch.core.kanban_ro import (
     KANBAN_SIGNAL_BOARDS,
+    KANBAN_SIGNAL_TASK_DETAIL,
     KANBAN_SIGNAL_TASKS,
+    KANBAN_SIGNAL_WORKERS,
     MAX_LIMIT,
+    TASK_DETAIL_BODY_CHARS,
     TASK_PAGE_BUDGET_BYTES,
     TASK_PAGE_LIMIT,
+    WORKER_LIVENESS_CAVEAT,
     KanbanError,
     discover_boards,
     list_task_page,
     read_board_snapshot,
+    read_task_detail,
+    read_workers,
 )
 from hermes_fleetwatch.core.nodes import node_id
 from hermes_fleetwatch.core.ops_view import build_ops_view
@@ -62,7 +68,9 @@ __all__ = [
     "guard_internal_errors",
     "findings_document",
     "kanban_boards_document",
+    "kanban_task_detail_document",
     "kanban_tasks_document",
+    "kanban_workers_document",
     "session_messages_document",
     "session_relations_document",
     "session_search_document",
@@ -91,6 +99,8 @@ TOOL_NAMES: Final[tuple[str, ...]] = (
     "fleet_provider_limits",
     "fleet_boards",
     "fleet_tasks",
+    "fleet_task_detail",
+    "fleet_workers",
 )
 
 #: States that make a whole-document read "not clean" even when the document is returned.
@@ -100,6 +110,11 @@ _BAD_ORDER: Final[tuple[str, ...]] = ("unreachable", "unknown", "stale")
 #: board), but bounded for the same reason as task pages: a document's size must not
 #: depend on how the operator wrote the config.
 _KANBAN_BOARDS_BUDGET_BYTES: Final = 65536
+
+#: Response byte budget for one ``fleet_task_detail`` document. The body excerpt is
+#: already capped at :data:`TASK_DETAIL_BODY_CHARS`; this is the outer guard for the whole
+#: row, and the body is dropped (not silently clipped again) when the row alone exceeds it.
+_KANBAN_DETAIL_BUDGET_BYTES: Final = 65536
 
 
 def _now(read_at: int | None = None) -> int:
@@ -1109,7 +1124,420 @@ def kanban_tasks_document(
     )
 
 
-def _kanban_forbidden(slug: str) -> dict[str, Any]:
+def kanban_task_detail_document(
+    cfg: Config,
+    board: str,
+    task_id: str,
+    *,
+    tmp_root: str | Path | None = None,
+    read_at: int | None = None,
+) -> dict[str, Any]:
+    """``fleet_task_detail``: one task's row, body *excerpt*, counts and links.
+
+    The board gate is ``fleet_tasks``' gate, word for word: an out-of-policy slug is
+    ``E_FORBIDDEN`` with the one policy sentence (it never confirms whether the board
+    exists), a slug that resolves under two homes is ``E_KANBAN_SCOPE_AMBIGUOUS``, and an
+    allowed board whose ``kanban.db`` is missing is ``E_NOT_FOUND``. A named task id that
+    is not on a readable board is ``E_NOT_FOUND`` too, with a task-not-found reason: an
+    explicit id answered with an empty success would claim the row was read when it was
+    not.
+
+    The body is an *excerpt*: redacted first, then clipped to
+    :data:`TASK_DETAIL_BODY_CHARS`, with ``body_chars`` (post-redaction length) and
+    ``body_truncated``. Comment bodies and event payloads are not read at all — only
+    their counts (``None``, never ``0``, when the board has no such table).
+    """
+    stamp = _now(read_at)
+    empty_value: dict[str, Any] = {"board": None, "task_id": task_id, "task": None}
+    if not cfg.kanban.enabled:
+        return envelope(
+            KANBAN_SIGNAL_TASK_DETAIL,
+            value=empty_value,
+            state="unknown",
+            code="E_KANBAN_DISABLED",
+            reason="kanban tools are disabled (kanban.enabled=false); no board was read",
+            source="",
+            read_at=stamp,
+        )
+    if not isinstance(task_id, str) or not task_id.strip():
+        return envelope(
+            KANBAN_SIGNAL_TASK_DETAIL,
+            value=empty_value,
+            state="unknown",
+            code="E_PARSE",
+            reason="task_id must be a non-empty string",
+            source="",
+            read_at=stamp,
+        )
+
+    slug = board.strip()
+    refs = [ref for ref in discover_boards(cfg) if ref.slug == slug]
+    if not refs:
+        return _kanban_forbidden(
+            slug, signal=KANBAN_SIGNAL_TASK_DETAIL, value=empty_value, read_at=stamp
+        )
+    if len(refs) > 1:
+        return envelope(
+            KANBAN_SIGNAL_TASK_DETAIL,
+            value=empty_value,
+            state="unknown",
+            code="E_KANBAN_SCOPE_AMBIGUOUS",
+            reason=(
+                f"board {slug!r} is allowlisted under more than one home; "
+                "the task read cannot choose one for the caller"
+            ),
+            source="",
+            read_at=stamp,
+        )
+    ref = refs[0]
+    if not ref.db_present:
+        return envelope(
+            KANBAN_SIGNAL_TASK_DETAIL,
+            value={**empty_value, "board": slug, "home": ref.home},
+            state="unreachable",
+            code="E_NOT_FOUND",
+            reason=f"board {slug!r} has no kanban.db under {ref.home}",
+            source=str(ref.db_path),
+            read_at=stamp,
+        )
+
+    try:
+        detail = read_task_detail(
+            ref, task_id, cfg=cfg, tmp_root=tmp_root, read_at=stamp, prefer="copy"
+        )
+    except ValueError as exc:
+        return envelope(
+            KANBAN_SIGNAL_TASK_DETAIL,
+            value={**empty_value, "board": slug, "home": ref.home},
+            state="unknown",
+            code="E_PARSE",
+            reason=str(exc),
+            source=str(ref.db_path),
+            read_at=stamp,
+        )
+    except KanbanError as exc:
+        code = "E_UNAVAILABLE" if exc.state == "unreachable" and ref.db_present else exc.code
+        return envelope(
+            KANBAN_SIGNAL_TASK_DETAIL,
+            value={**empty_value, "board": slug, "home": ref.home},
+            state=exc.state,
+            code=code,
+            reason=exc.reason,
+            source=str(ref.db_path),
+            read_at=stamp,
+        )
+
+    if detail is None:
+        return envelope(
+            KANBAN_SIGNAL_TASK_DETAIL,
+            value={**empty_value, "board": slug, "home": ref.home},
+            state="unreachable",
+            code="E_NOT_FOUND",
+            reason=f"task {task_id!r} does not exist on board {slug!r}",
+            source=str(ref.db_path),
+            read_at=stamp,
+        )
+
+    row = dict(detail.row)
+    value: dict[str, Any] = {
+        "board": slug,
+        "home": ref.home,
+        "path": str(ref.db_path),
+        "task_id": task_id,
+        "task": row,
+        "parents": detail.parents,
+        "children": detail.children,
+        "links_available": detail.links_available,
+        "comment_count": detail.comment_count,
+        "event_count": detail.event_count,
+        "body_budget_chars": TASK_DETAIL_BODY_CHARS,
+        "body_omitted": False,
+        "revision": detail.revision,
+        "tier": detail.tier,
+    }
+    final_code: str | None = None
+    final_reason = ""
+    size = len(json.dumps(value, separators=(",", ":"), default=str).encode("utf-8"))
+    if size > _KANBAN_DETAIL_BUDGET_BYTES:
+        # One document, one row: the byte budget cannot drop another row, so the excerpt
+        # is withheld rather than re-clipped. The id, status and counts stay answerable.
+        row["body"] = None
+        row["body_omitted"] = True
+        row["body_truncated"] = True
+        value["body_omitted"] = True
+        final_code = "E_KANBAN_LIMIT_TRUNCATED"
+        final_reason = (
+            f"the task row exceeds the {_KANBAN_DETAIL_BUDGET_BYTES}-byte response budget; "
+            "the body excerpt was withheld"
+        )
+    return envelope(
+        KANBAN_SIGNAL_TASK_DETAIL,
+        value=_redactor(cfg)(value),
+        state="ok",
+        code=final_code,
+        reason=final_reason,
+        source=str(ref.db_path),
+        read_at=stamp,
+    )
+
+
+def kanban_workers_document(
+    cfg: Config,
+    board: str | None = None,
+    profile: str | None = None,
+    limit: int | None = None,
+    *,
+    tmp_root: str | Path | None = None,
+    read_at: int | None = None,
+) -> dict[str, Any]:
+    """``fleet_workers``: open task claims, one entry per board/home, per-run rows.
+
+    Scope is the same allowlist as the other kanban tools, but every board is read
+    separately and every row carries its own ``host``/``home``/``board`` identity, so a
+    claim is never silently merged across homes or boards. Duplicate homes are listed
+    per home (with ``duplicate_homes: true`) because a claim belongs to the board copy
+    that recorded it.
+
+    Two answers that must not collapse: a board whose data cannot be read produces a
+    board entry with ``state="unreachable"`` and its code (and the envelope carries the
+    worst state), while a board that **was** read and has no open claim produces an empty
+    list plus a reason that says so and the run history it was derived from. Liveness is
+    never invented: rows carry ``liveness: "claim_open"``, ``liveness_proven: false``,
+    claim/heartbeat ages and a document-level caveat.
+    """
+    stamp = _now(read_at)
+    if not cfg.kanban.enabled:
+        return envelope(
+            KANBAN_SIGNAL_WORKERS,
+            value={"boards": [], "claims": [], "count": 0},
+            state="unknown",
+            code="E_KANBAN_DISABLED",
+            reason="kanban tools are disabled (kanban.enabled=false); no board was read",
+            source="",
+            read_at=stamp,
+        )
+
+    refs = discover_boards(cfg)
+    slug: str | None = None
+    if board is not None:
+        slug = board.strip()
+        refs = [ref for ref in refs if ref.slug == slug]
+        if not refs:
+            return _kanban_forbidden(
+                slug,
+                signal=KANBAN_SIGNAL_WORKERS,
+                value={"board": None, "boards": [], "claims": [], "count": 0},
+                read_at=stamp,
+            )
+
+    requested = TASK_PAGE_LIMIT if limit is None else limit
+    if isinstance(requested, bool) or not isinstance(requested, int) or requested < 1:
+        return envelope(
+            KANBAN_SIGNAL_WORKERS,
+            value={"board": slug, "boards": [], "claims": [], "count": 0},
+            state="unknown",
+            code="E_PARSE",
+            reason="limit must be a positive integer",
+            source="",
+            read_at=stamp,
+        )
+    clamped = requested > MAX_LIMIT
+    effective = min(requested, MAX_LIMIT)
+
+    homes_per_slug: dict[str, int] = {}
+    for ref in refs:
+        homes_per_slug[ref.slug] = homes_per_slug.get(ref.slug, 0) + 1
+
+    entries: list[dict[str, Any]] = []
+    claims: list[dict[str, Any]] = []
+    for ref in refs:
+        identity = node_id(ref.home).get("value") or {}
+        host = {
+            "node_id": identity.get("node_id"),
+            "install_id": identity.get("install_id"),
+            "hostname": identity.get("hostname"),
+            "durable": bool(identity.get("durable")),
+        }
+        entry: dict[str, Any] = {
+            "host": host,
+            "home": ref.home,
+            "profile": Path(ref.home).name,
+            "board": ref.slug,
+            "workspace": str(ref.path),
+            "db_present": ref.db_present,
+            "duplicate_homes": homes_per_slug.get(ref.slug, 1) > 1,
+            "state": "unreachable",
+            "code": None,
+            "reason": "",
+            "claims": 0,
+            "runs_total": None,
+            "runs_by_status": None,
+            "last_claim_at": None,
+            "last_claim_age_s": None,
+            "claim_basis": None,
+            "tier": None,
+            "truncated": False,
+            "dropped": 0,
+        }
+        if not ref.db_present:
+            entry["code"] = "E_NOT_FOUND"
+            entry["reason"] = f"board {ref.slug!r} has no kanban.db under {ref.home}"
+            entries.append(entry)
+            continue
+        try:
+            read = read_workers(
+                ref,
+                profile=profile,
+                limit=effective,
+                cfg=cfg,
+                tmp_root=tmp_root,
+                read_at=stamp,
+                prefer="copy",
+            )
+        except ValueError as exc:
+            entry["state"] = "unknown"
+            entry["code"] = "E_PARSE"
+            entry["reason"] = str(exc)
+            entries.append(entry)
+            continue
+        except KanbanError as exc:
+            entry["state"] = exc.state
+            entry["code"] = (
+                "E_UNAVAILABLE" if exc.state == "unreachable" and ref.db_present else exc.code
+            )
+            entry["reason"] = exc.reason
+            entries.append(entry)
+            continue
+
+        entry["state"] = "ok" if read.rows else "empty"
+        entry["claims"] = len(read.rows)
+        entry["runs_total"] = read.runs_total
+        entry["runs_by_status"] = read.runs_by_status
+        entry["last_claim_at"] = read.last_claim_at
+        entry["last_claim_age_s"] = (
+            None if read.last_claim_at is None else max(0, stamp - read.last_claim_at)
+        )
+        entry["claim_basis"] = read.basis
+        entry["tier"] = read.tier
+        entry["truncated"] = read.truncated
+        entry["dropped"] = read.dropped
+        for row in read.rows:
+            claims.append(
+                {
+                    "host": host,
+                    "home": ref.home,
+                    "home_profile": Path(ref.home).name,
+                    "board": ref.slug,
+                    "duplicate_homes": entry["duplicate_homes"],
+                    "tier": read.tier,
+                    **row,
+                }
+            )
+        entries.append(entry)
+
+    states = [str(entry.get("state")) for entry in entries]
+    state = _worst_state(states)
+    code: str | None = None
+    reason = ""
+    if state in _BAD_ORDER:
+        worst = next(entry for entry in entries if entry.get("state") == state)
+        code = worst.get("code")
+        reason = str(worst.get("reason") or "")
+    elif state == "empty":
+        if not entries:
+            reason = (
+                "boards.include names no board, so no board was read "
+                "(an empty allowlist is a successful read, not a failure)"
+            )
+        else:
+            reasons = []
+            for entry in entries:
+                if entry.get("claim_basis") and "no task_runs" in str(entry["claim_basis"]):
+                    reasons.append(
+                        f"{entry['board']} has no task_runs table, so it records no run claims"
+                    )
+                else:
+                    reasons.append(
+                        f"{entry['board']} was read successfully with 0 open claims "
+                        f"({entry.get('runs_total')} run(s) on record; basis: "
+                        f"{entry.get('claim_basis')})"
+                    )
+            reason = "; ".join(reasons)
+
+    dropped = sum(int(entry.get("dropped") or 0) for entry in entries)
+    truncated = clamped or any(bool(entry.get("truncated")) for entry in entries)
+    if clamped and not reason:
+        reason = (
+            f"limit {requested} clamped to the {MAX_LIMIT}-row cap; "
+            "narrow with board/profile instead of paging past the cap"
+        )
+
+    value: dict[str, Any] = {
+        "filters": {"board": slug, "profile": profile},
+        "boards": entries,
+        "claims": claims,
+        "count": len(claims),
+        "runs_total": sum(int(entry.get("runs_total") or 0) for entry in entries),
+        "runs_by_status": _merge_status_counts(entries),
+        "last_claim_at": _max_stamp(entries),
+        "last_claim_age_s": _last_claim_age(entries, stamp),
+        "limit": effective,
+        "limit_requested": requested,
+        "limit_clamped": clamped,
+        "truncated": bool(truncated),
+        "dropped": dropped,
+        "staleness": {
+            "heartbeat_stale_s": cfg.thresholds.heartbeat_stale_s,
+            "claim_stale_s": cfg.thresholds.claim_stale_s,
+        },
+        "liveness_caveat": WORKER_LIVENESS_CAVEAT,
+        "tier": next((entry["tier"] for entry in entries if entry.get("tier")), None),
+    }
+    return envelope(
+        KANBAN_SIGNAL_WORKERS,
+        value=_redactor(cfg)(value),
+        state=state,
+        code=code,
+        reason=reason,
+        source=",".join(str(home) for home in cfg.homes),
+        read_at=stamp,
+    )
+
+
+def _merge_status_counts(entries: list[dict[str, Any]]) -> dict[str, int]:
+    """Sum per-board ``runs_by_status`` maps; a board that could not be read adds nothing."""
+    merged: dict[str, int] = {}
+    for entry in entries:
+        counts = entry.get("runs_by_status")
+        if not isinstance(counts, dict):
+            continue
+        for key, value in counts.items():
+            merged[str(key)] = merged.get(str(key), 0) + int(value)
+    return dict(sorted(merged.items()))
+
+
+def _max_stamp(entries: list[dict[str, Any]]) -> int | None:
+    """Newest ``last_claim_at`` across readable boards; ``None`` when none recorded one."""
+    stamps = [
+        int(entry["last_claim_at"])
+        for entry in entries
+        if isinstance(entry.get("last_claim_at"), int)
+    ]
+    return max(stamps) if stamps else None
+
+
+def _last_claim_age(entries: list[dict[str, Any]], now: int) -> int | None:
+    newest = _max_stamp(entries)
+    return None if newest is None else max(0, now - newest)
+
+
+def _kanban_forbidden(
+    slug: str,
+    *,
+    signal: str = KANBAN_SIGNAL_TASKS,
+    value: dict[str, Any] | None = None,
+    read_at: int | None = None,
+) -> dict[str, Any]:
     """Refuse a board that board policy does not allow, without confirming it exists.
 
     One wording covers "never named", "subtracted by ``boards.exclude``" and "there is
@@ -1117,14 +1545,15 @@ def _kanban_forbidden(slug: str) -> dict[str, Any]:
     the filesystem and not which list did the subtraction.
     """
     return envelope(
-        KANBAN_SIGNAL_TASKS,
-        value={"board": None, "tasks": [], "count": 0},
+        signal,
+        value=({"board": None, "tasks": [], "count": 0} if value is None else dict(value)),
         state="unreachable",
         code="E_FORBIDDEN",
         reason=(
             f"board {slug!r} is not allowed by board policy; only allowlisted boards are readable"
         ),
         source="",
+        read_at=read_at,
     )
 
 
