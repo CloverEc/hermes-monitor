@@ -284,6 +284,27 @@ Token/cost aggregation and the agent inventory are specified in
 provider limits cannot be observed are in
 [`docs/fleet-providers.md`](docs/fleet-providers.md).
 
+## Ops update (M3.3)
+
+`ops/update_fleetwatch.py` updates a checkout safely and proves the MCP surface afterwards:
+plan the ordered steps, fast-forward pull, locked sync, validate `--check` plus a stdio
+`initialize`/`tools/list` probe, then append one secret-free line to `ops/update-log.jsonl`.
+It is standard-library-only and never restarts a service.
+
+```bash
+uv run python ops/update_fleetwatch.py --plan          # default; no side effects
+uv run python ops/update_fleetwatch.py --run --config ~/.config/hermes-fleetwatch/config.json
+```
+
+A dirty checkout aborts before any pull. A failed sync/validation rolls back to the recorded
+pre-update commit. The tunnel restart is double-gated (`--restart-service` **and**
+`FLEETWATCH_OWNER_APPROVED=1`) and even then only prints the `launchctl kickstart` command —
+it is never executed by the script, because the tunnel client is shared production
+infrastructure. Tunnel ID/auth and Claude/ChatGPT connector configuration are untouched, so
+re-registration is not required in principle; clients pick up new tools on their next
+`tools/list` (reconnect the connector or restart a stdio client). Usage, journal schema,
+exit codes and rollback are documented in [`docs/ops-update.md`](docs/ops-update.md).
+
 ## Quickstart — native plugin (arrives in M4)
 
 Not yet available. M4 ships the `hermes-fleetwatch` plugin (`plugin.yaml` + `register(ctx)`)

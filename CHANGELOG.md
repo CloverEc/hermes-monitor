@@ -14,6 +14,29 @@ belongs to the entry that changed it; earlier, still-correct counts stay as reco
 
 ### Added
 
+- **M3.2 — kanban comment bodies are opt-in, budgeted and redacted (FM-32a.3).**
+  `core.kanban_ro.list_comments` now returns `body_chars`/`has_body` only by default;
+  `include_body=True` (or `kanban.include_comment_body`) adds a redacted body capped at
+  `kanban.max_comment_chars`. When bodies are requested a page stops before exceeding
+  `kanban.comment_body_budget_bytes`, keeping `has_more`, anchoring `next_cursor` at the
+  last delivered row, adding `body_bytes` to `truncated_reason` and setting
+  `Page.limit_code=E_KANBAN_LIMIT_TRUNCATED`. Comment pages default to
+  `kanban.comment_page_limit` (20). Event payloads are redacted before their existing
+  1615-character clip and expose `payload_chars`/`payload_truncated`. The new `kanban`
+  config keys are validated (`>= 1`) and documented. No MCP tool surface changes yet.
+
+- **PEM private-key redaction; comment-body budget bounded above (issue #19).**
+  `core.redact.redact_text` masks a whole PEM private-key block — `-----BEGIN … PRIVATE
+  KEY-----` through the matching END line, any RSA/EC/DSA/ENCRYPTED/OPENSSH/plain label —
+  to `[REDACTED:PEM]` before the single-token rules; an unterminated BEGIN masks through
+  the end of the string (fail-closed), so truncated evidence cannot leak key material.
+  Comment bodies and event payloads are redacted before their character caps, so slicing
+  can never expose a fragment. `kanban.comment_body_budget_bytes` is clamped down to 1 MiB
+  at load time (schema `maximum` plus docs), and the default-mode `body_chars`/`has_body`
+  fields are documented as post-redaction metadata, not body text. Tests: 1035 passed
+  (at 2ac4e01), adding all PEM label variants plus unterminated, nested-object and
+  idempotence cases, the comment-body cap path, and the budget clamp.
+
 - **M1a — core engine.** A read-only, stdlib-only engine that every surface shares:
   - `core.sqlite_ro` — DESIGN §3.4 tier engine. Prefers a consistent
     `Connection.backup()` snapshot when a live `-shm` proves the DB is open; otherwise
@@ -278,27 +301,70 @@ belongs to the entry that changed it; earlier, still-correct counts stay as reco
     `schema/fleetwatch-config.schema.json` document every config section, validated by a
     stdlib-only test.
 
-- **FM-33c — issue forms that ask for sanitized evidence.** `.github/ISSUE_TEMPLATE/` gains a
-  bug report and a feature request, both as GitHub issue forms (`name`/`description`/`labels`
-  plus typed `body` fields):
-  - **Bug report** collects the FleetWatch version (`hermes-fleetwatch-mcp --version`), the
-    Hermes Agent version, OS/Python, and the transport (stdio, StreamableHTTP, or CLI only),
-    then repro steps, expected/actual, severity, acceptance criteria, a regression-test note
-    and a live-verification note. Its **sanitized evidence** section states the rules — no
-    secrets, no raw transcripts, no private board contents, no full paths under the user's
-    home, and never a PEM block or `auth.json` value — and a pre-submit checklist repeats
-    them.
-  - **Feature request** asks for the problem statement, the smallest proposed solution,
-    alternatives, acceptance criteria, a security/permission-impact field naming the
-    read-only invariants and the `sessions.allow_profiles`/`boards.include` allowlists, and a
-    test-and-docs plan.
-  - `config.yml` disables blank issues and links the README read-path disclosure, so a report
-    cannot skip the form. README gains a "Reporting issues" section.
-  - Tests: 0 new tests (documentation only); full suite 1002 passed, including
-    `tests/test_mcp_server.py` (at `02d7bdf`).
-  - A follow-up polish commit (independent-review fixes) tightens the copy — the `critical`
-    severity definition, the `--version` placeholder, the keychain mention in `config.yml`, and
-    the redaction-helper pointer — without changing behavior. No test count changes.
+- **M3.3 — owner-gated ops update script (`ops/update_fleetwatch.py`, card `t_f2f45e94`).**
+  A stdlib-only operator tool that updates an ops checkout, proves the MCP surface, and can
+  roll back without touching monitored state. It imports only the stdlib-only redactor from the
+  package, so it still plans or recovers when the package itself is broken; no dependency was
+  added. Stacked on the FM-32a.3 branch (`a9be1fb`) for the shared issue #19 PEM redaction fix.
+  - Modes: `--plan` (default, ordered steps, no side effects, no journal), `--run`,
+    `--check-after`, and `--rollback [--sha]`. `--json` makes any mode machine-readable.
+  - `--run` order: record the checked-out branch → record `HEAD` → `git status --porcelain`
+    clean check (untracked own journal exempt) → `git pull --ff-only` →
+    `uv sync --extra mcp --locked` → `--check` plus an `initialize`/`tools/list` stdio probe
+    asserting the eleven tool names → tunnel restart step → connectivity check when
+    `http.enabled`. A dirty checkout aborts before any pull and is journalled as `aborted`; a
+    diverged branch fails the ff-only pull without merging or resetting; a detached HEAD is
+    refused up front with a message naming `--rollback` and `git switch`. A failed
+    sync/validation/connectivity rolls back and is journalled as `rolled_back` with
+    `rollback_sha`.
+  - **Rollback re-attaches the branch.** `--rollback` aborts on a dirty tree without touching a
+    file, checks out the anchor detached, moves only the local branch pointer with
+    `git branch -f <branch> <pre_sha>` (no history rewrite, no `reset --hard`, no push), and
+    checks the branch out again so HEAD is attached at `pre_sha`. The checkout is therefore
+    immediately re-updatable instead of failing the next `--run` at `git pull --ff-only`. The
+    branch comes from the journal's `pre_branch`; a detached HEAD with no recoverable branch
+    exits `2` without moving anything. `docs/ops-update.md` documents how to recover a checkout
+    that a previous (old-behaviour) rollback left detached.
+  - **Restart is print-only.** The step is skipped unless `--restart-service` and
+    `FLEETWATCH_OWNER_APPROVED=1` are both present; even then the script only prints
+    `launchctl kickstart -k gui/$(id -u)/sh.brew.tunnel-client` and never executes it. The
+    tunnel client is shared production infrastructure and its restart stays owner-operated;
+    tunnel ID/auth and Claude/ChatGPT connector configuration are not touched, so
+    re-registration is not required in principle and clients re-list tools on reconnect.
+  - **`--json` purity.** With `--json`, stdout carries exactly one JSON document — the plan,
+    the run/rollback journal entry, the check result, or a usage error — and every human line
+    (usage banner, restart notice, progress notes, `update result: …`, errors) goes to stderr,
+    in all four modes. A parse-time refusal (missing `--config`, `--config` that is not a file,
+    `--ops` that is not a directory) now also writes exactly one document to stdout,
+    `{"ok": false, "result": "usage_error", "error": {"code": "E_USAGE", "message": …}}`, and
+    still exits `2`, instead of leaving stdout empty.
+  - Every run appends one JSON line to `ops/update-log.jsonl` (`ts_utc`, `repo`, `pre_sha`,
+    `pre_branch`, `post_sha`, `steps[].{name,status,duration_ms,reason?}`, `result`,
+    `rollback_sha?`). Output and journal pass through the shared redactor
+    `hermes_fleetwatch.core.redact.redact_text` (resolved via a `sys.path` bootstrap next to the
+    script; a full local mirror of the same rules — AKIA, JWT, `Basic`, URL userinfo and
+    `key=value` credentials included, pinned against the shared redactor by a test — is used if
+    the import fails): `$HOME` becomes `~`,
+    token shapes become `REDACTED`, and complete PEM private-key blocks (OPENSSH/RSA/EC/
+    ENCRYPTED, fail-closed when unterminated) become `[REDACTED:PEM]`. `~/.hermes/auth.json`
+    and `.env` files are never opened. The journal is git-ignored.
+  - Usage, the owner-approval boundary, journal schema, rollback/re-attach design, `--json`
+    contract, exit codes, limits and the ChatGPT/Claude tool re-discovery note are in
+    `docs/ops-update.md`, linked from `README.md`.
+  - Tests: 1058 total (base-only 960, ignoring `tests/test_mcp_server.py`) (at this commit, up
+    from 1055 at `34a2d44`), adding
+    `tests/test_ops_update.py` — throwaway git repositories plus fake `uv`/`launchctl` PATH shims
+    assert plan order, dirty abort, ff-only pull (including a diverged branch), journal schema
+    and redaction, rollback of a failed `--check` and a failed stdio probe, a full
+    run→rollback→run cycle with `symbolic-ref`/HEAD assertions after rollback, the dirty-tree
+    rollback abort, the detached-HEAD refusal, JSON-only stdout in all four modes, the restart
+    double gate (print-only even when approved, `launchctl` never invoked), a raw synthetic
+    `OPENSSH PRIVATE KEY` block that must become `[REDACTED:PEM]` with no key-body fragment
+    leaking into the journal or the script's output, the absence of `reset --hard`/push/
+    force in both the git log and the source, a table-driven check that the PEM-first local
+    fallback redactor masks exactly what the shared redactor masks (AKIA, JWT, `Basic`, URL
+    userinfo, `key=value` credentials), and the `E_USAGE` document for each of the three
+    argparse refusals under `--json` with stderr-only, empty-stdout behaviour without it.
 
 ### Changed
 
