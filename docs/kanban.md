@@ -241,7 +241,10 @@ table"` and an empty list, not a silent zero.
 
 Each board gets its own entry in `boards[]` with `state`, `code`, `reason`, `host`, `home`,
 `profile`, `board`, `duplicate_homes`, `claims`, `runs_total`, `runs_by_status`, `claim_basis`,
-`last_claim_at` and `last_claim_age_s`:
+`profile_filter`, `last_claim_at` and `last_claim_age_s`. `profile_filter` is the profile the
+rows were *actually* filtered by — `null` when no filter was asked for, and also `null` when the
+board's `task_runs` has no `profile` column, because a filter that could not be applied is never
+reported as applied:
 
 - **A board that was read and has no open claim is `state: "empty"`** with a reason naming the
   board, the run history it was derived from and the claim basis — and, when a `profile` filter
