@@ -44,6 +44,9 @@ PEM_HEADER = f"{PEM_DASHES}BEGIN OPENSSH PRIVATE KEY{PEM_DASHES}"
 PEM_TRAILER = f"{PEM_DASHES}END OPENSSH PRIVATE KEY{PEM_DASHES}"
 PEM_BODY = "b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZWQyNTUxOQ"
 PEM_BLOCK = "\n".join([PEM_HEADER, PEM_BODY, PEM_BODY, PEM_TRAILER])
+#: A block truncated mid-body: BEGIN header plus partial base64, no END line. Evidence that
+#: was cut off must not let key material survive, so this pins the fail-closed rule.
+PEM_TRUNCATED = "\n".join([PEM_HEADER, PEM_BODY])
 PEM_FRAGMENTS = (PEM_HEADER, PEM_TRAILER, PEM_BODY)
 
 SECRET_MARKERS = ("sk-", "ghp_", "xoxb", "PRIVATE KEY")
@@ -723,6 +726,7 @@ def test_the_fallback_redactor_is_a_full_mirror_of_the_shared_redactor() -> None
     basic = base64.b64encode(b"admin:pass").decode()  # contains "==" so the guard accepts it
     fixtures = [
         PEM_BLOCK,
+        PEM_TRUNCATED,
         "sk-" + "a" * 24,
         "ghp_" + "b" * 30,
         "xoxb-" + "c" * 20,
@@ -743,6 +747,17 @@ def test_the_fallback_redactor_is_a_full_mirror_of_the_shared_redactor() -> None
     for fixture in fixtures:
         assert fallback(fixture) != fixture, fixture
     assert fallback(prose) == prose
+
+    # The truncated block is the only fixture that pins the fail-closed companion rule: a
+    # BEGIN with no END masks through the end of the string, so a cut-off block cannot leak
+    # its body. Deleting that rule keeps every other fixture green.
+    for redactor in (redact_text, fallback):
+        masked = redactor(PEM_TRUNCATED)
+        assert masked == "[REDACTED:PEM]", masked
+        assert PEM_BODY not in masked
+        assert PEM_HEADER not in masked
+        assert PEM_TRAILER not in PEM_TRUNCATED  # the fixture really has no END line
+
     combined_fallback = fallback("\n".join(fixtures))
     for secret in (akia, "s3cr3t", "hunter2", "abc123", jwt.split(".")[0]):
         assert secret not in combined_fallback, secret

@@ -351,7 +351,7 @@ belongs to the entry that changed it; earlier, still-correct counts stay as reco
   - Usage, the owner-approval boundary, journal schema, rollback/re-attach design, `--json`
     contract, exit codes, limits and the ChatGPT/Claude tool re-discovery note are in
     `docs/ops-update.md`, linked from `README.md`.
-  - Tests: 1058 total (base-only 919, ignoring `tests/test_mcp_server.py`) (at this commit, up
+  - Tests: 1058 total (base-only 960, ignoring `tests/test_mcp_server.py`) (at this commit, up
     from 1055 at `34a2d44`), adding
     `tests/test_ops_update.py` — throwaway git repositories plus fake `uv`/`launchctl` PATH shims
     assert plan order, dirty abort, ff-only pull (including a diverged branch), journal schema
