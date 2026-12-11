@@ -1864,6 +1864,76 @@ def test_task_detail_unreadable_database_is_unavailable(home: Home, tmp_path: Pa
     assert payload["code"] == "E_UNAVAILABLE"
 
 
+def test_task_detail_caps_each_link_list_and_reports_what_it_withheld(
+    home: Home, tmp_path: Path
+) -> None:
+    """6,000 edges per direction: the lists are capped, counted, and the document stays small.
+
+    The reviewer's fixture produced an 85,665-byte document while the byte guard only dropped
+    the body, so the cap has to be a count on the list itself: ``task_links`` is many-to-many
+    and a synthetic board can hold arbitrarily many edges on either side of one task.
+    """
+    _kanban(home, "alpha", [_task(1)])
+    links = [("t1", f"c{index:05d}") for index in range(6000)]
+    links += [(f"p{index:05d}", "t1") for index in range(6000)]
+    _extend_board(home, "alpha", links=links)
+    cfg = _kanban_cfg(home, ["alpha"])
+    _, payload, _ = _call(cfg, "fleet_task_detail", {"board": "alpha", "task_id": "t1"}, tmp_path)
+    value = payload["value"]
+    assert payload["state"] == "ok"
+    assert payload["code"] == "E_KANBAN_LIMIT_TRUNCATED"
+    assert value["links_limit"] == 500
+    assert len(value["parents"]) == len(value["children"]) == 500
+    assert value["parents"][0] == "p00000"
+    assert value["parents_total"] == value["children_total"] == 6000
+    assert value["parents_truncated"] is True
+    assert value["children_truncated"] is True
+    assert value["parents_dropped"] == value["children_dropped"] == 5500
+    assert value["links_truncated"] is True
+    assert "withheld" in payload["reason"]
+    assert str(value["parents_total"]) not in payload["reason"]
+    # The document, not just the body, is within the guard the docs promise.
+    size = len(json.dumps(payload, separators=(",", ":"), default=str).encode("utf-8"))
+    assert size < 65536
+
+
+def test_task_detail_withholds_the_body_and_then_trims_links_past_the_guard(
+    home: Home, tmp_path: Path
+) -> None:
+    """A capped document can still be too large: the excerpt goes first, then link ids.
+
+    The cap is a count, not a byte bound. Long ids under the cap still overshoot 65,536, so
+    the body is withheld (``body_omitted``) and the tail ids are trimmed; the delivered
+    document must land at or under the guard without silently re-clipping the excerpt.
+    """
+    body = "a body that must be withheld, not re-clipped"
+    _kanban(home, "alpha", [_task(1)])
+    long_id = "x" * 130
+    _extend_board(
+        home,
+        "alpha",
+        body=("t1", body),
+        links=[("t1", f"{index:04d}{long_id}") for index in range(500)],
+    )
+    cfg = _kanban_cfg(home, ["alpha"])
+    _, payload, _ = _call(cfg, "fleet_task_detail", {"board": "alpha", "task_id": "t1"}, tmp_path)
+    value = payload["value"]
+    assert payload["state"] == "ok"
+    assert payload["code"] == "E_KANBAN_LIMIT_TRUNCATED"
+    assert value["body_omitted"] is True
+    assert value["task"]["body"] is None
+    assert value["task"]["body_omitted"] is True
+    assert value["task"]["body_truncated"] is True
+    # The length of what was withheld is still reported; the excerpt itself is gone.
+    assert value["task"]["body_chars"] == len(body)
+    assert value["children_total"] == 500
+    assert len(value["children"]) < 500
+    assert value["children_dropped"] > 0
+    assert "body excerpt was withheld" in payload["reason"]
+    size = len(json.dumps(payload, separators=(",", ":"), default=str).encode("utf-8"))
+    assert size <= 65536
+
+
 def test_workers_board_with_no_claim_ledger_is_empty_with_a_reason(
     home: Home, tmp_path: Path
 ) -> None:
@@ -1950,6 +2020,43 @@ def test_workers_profile_filter_is_exact_and_can_empty_the_list(home: Home, tmp_
     assert none["state"] == "empty"
     assert none["value"]["claims"] == []
     assert "0 open claims" in none["reason"]
+    # The empty reason names the filter it matched, so "no claims" is never ambiguous about
+    # whose claims: a profile-filtered emptiness must say which profile came up empty.
+    assert "0 open claims matching profile='never-used'" in none["reason"]
+    assert none["value"]["boards"][0]["profile_filter"] == "never-used"
+
+    _, unfiltered, _ = _call(cfg, "fleet_workers", {}, tmp_path)
+    assert "matching profile" not in unfiltered["reason"]
+
+
+def test_workers_empty_reason_never_names_a_filter_the_board_could_not_apply(
+    home: Home, tmp_path: Path
+) -> None:
+    """A ``task_runs`` without a ``profile`` column cannot filter; the reason must not pretend.
+
+    The filter is silently unapplicable on an old board, so ``profile_filter`` stays ``None``
+    and the empty reason omits the clause — claiming a match that never happened would be a
+    worse answer than admitting the column is missing.
+    """
+    path = _kanban(home, "alpha", [_task(1)])
+    con = sqlite3.connect(path)
+    try:
+        con.execute(
+            "CREATE TABLE task_runs (id INTEGER PRIMARY KEY, task_id TEXT, status TEXT,"
+            " started_at INTEGER, ended_at INTEGER)"
+        )
+        con.execute(
+            "INSERT INTO task_runs (task_id, status, started_at, ended_at) VALUES"
+            " ('t1', 'completed', 1700000000, 1700000060)"
+        )
+        con.commit()
+    finally:
+        con.close()
+    cfg = _kanban_cfg(home, ["alpha"])
+    _, payload, _ = _call(cfg, "fleet_workers", {"profile": "never-used"}, tmp_path)
+    assert payload["state"] == "empty", payload["reason"]
+    assert "matching profile" not in payload["reason"]
+    assert "0 open claims" in payload["reason"]
 
 
 def test_workers_unreadable_board_is_unreachable_not_an_empty_list(

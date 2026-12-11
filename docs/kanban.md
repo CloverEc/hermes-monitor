@@ -180,13 +180,28 @@ has no `parent_id` column) and `links_available`, plus `comment_count` and `even
 **numbers only**. Comment bodies and event payloads belong to a later surface and are never
 selected.
 
+`parents` and `children` are **each capped at `TASK_DETAIL_LINK_LIMIT` (500) distinct ids per
+direction**: `task_links` is many-to-many, so either side of one task can hold arbitrarily many
+edges, and an uncapped list would let a synthetic board outgrow the budget guard on its own.
+`parents_total`/`children_total` carry the full distinct counts the board holds,
+`parents_truncated`/`children_truncated` say whether the cap fired, and
+`parents_dropped`/`children_dropped` count the withheld ids — the `truncated`/`dropped` vocabulary
+`fleet_tasks` uses — with a document-level `links_truncated` and `links_limit` echoing the cap.
+When `links_available` is false the counts are `0` and the flags `false`, never `null`-looking.
+
 The body is an excerpt: redacted first, then clipped to **`TASK_DETAIL_BODY_CHARS` (2,000)**
 characters. `body_chars` is the post-redaction length, `body_truncated` says whether the clip
 fired, and `body_budget_chars` repeats the budget so a reader does not have to guess. A
-PEM-like block in the body comes out as `[REDACTED...]`, same as everywhere else. The whole
-document is bounded by `TASK_DETAIL_BUDGET_BYTES` (65,536): if a single row with its excerpt
-would exceed it, the excerpt is withheld (`task.body: null`, `body_omitted: true`, code
-`E_KANBAN_LIMIT_TRUNCATED`) and the id, status and counts stay answerable.
+PEM-like block in the body comes out as `[REDACTED...]`, same as everywhere else.
+
+The whole document is bounded by `TASK_DETAIL_BUDGET_BYTES` (**65,536**), and the bound holds by
+construction, in this order: (1) the per-direction link cap above; (2) if the capped document
+still exceeds the guard, the excerpt is withheld (`task.body: null`, `task.body_truncated: true`,
+`body_omitted: true`) while the id, status and counts stay answerable; (3) if it *still* would not
+fit, link ids are trimmed from the tail (the longer side first) and the `*_dropped` counts follow,
+so the delivered document never exceeds 65,536 bytes. Either withholding step sets code
+`E_KANBAN_LIMIT_TRUNCATED` with a reason naming what was withheld; `state` stays `ok` because the
+read itself succeeded.
 
 Counts are `null`, never `0`, when the board has no `task_comments`/`task_events` table — missing
 is not empty. `tier` is always `copy`: the read uses the copy rung, never the live file.
@@ -229,8 +244,10 @@ Each board gets its own entry in `boards[]` with `state`, `code`, `reason`, `hos
 `last_claim_at` and `last_claim_age_s`:
 
 - **A board that was read and has no open claim is `state: "empty"`** with a reason naming the
-  board, the run history it was derived from and the claim basis. An empty board and a quiet
-  board are different answers and are worded differently.
+  board, the run history it was derived from and the claim basis — and, when a `profile` filter
+  was applied, the profile the empty list was matched against (`… with 0 open claims matching
+  profile='maint-lead' …`), so an empty answer never hides whose claims it is empty of. An empty
+  board and a quiet board are different answers and are worded differently.
 - **A board whose data cannot be read is `state: "unreachable"`** with its code
   (`E_UNAVAILABLE`, `E_NOT_FOUND`, `E_SCHEMA_MISMATCH`…). `claims: 0` there means "none could be
   listed", and the reason says so — the two are never conflated.

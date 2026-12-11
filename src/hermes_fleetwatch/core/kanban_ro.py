@@ -85,6 +85,7 @@ __all__ = [
     "TaskDetail",
     "TaskPage",
     "TASK_DETAIL_BODY_CHARS",
+    "TASK_DETAIL_LINK_LIMIT",
     "TASK_PAGE_BUDGET_BYTES",
     "TASK_PAGE_LIMIT",
     "TERMINAL_RUN_STATUSES",
@@ -111,6 +112,13 @@ KANBAN_SIGNAL_WORKERS: Final = "kanban.workers"
 #: ``fleet_task_detail`` body excerpt budget (post-redaction characters). Comment bodies
 #: and event payloads stay out of this tool; only the task's own body is excerpted.
 TASK_DETAIL_BODY_CHARS: Final = 2000
+
+#: Parent/child ids ``fleet_task_detail`` returns per direction. ``task_links`` is a
+#: many-to-many edge table, so either side of one task can hold arbitrarily many rows — a
+#: synthetic board with 6,000 edges produced an 85,665-byte document while the detail tool's
+#: byte guard only dropped the body. The list itself is capped here, and the full distinct
+#: count is reported beside it so the caller sees how much was withheld.
+TASK_DETAIL_LINK_LIMIT: Final = 500
 
 #: Run statuses that end a claim in the schema where ``task_runs.ended_at`` is absent and
 #: the open/dead decision can only be taken from ``status``. Unknown statuses count as
@@ -309,7 +317,9 @@ class TaskDetail:
     ``row`` carries the task fields plus a *redacted* body excerpt
     (``TASK_DETAIL_BODY_CHARS`` max, ``body_truncated`` when clipped). ``parents`` and
     ``children`` are ids from ``task_links`` (the live schema has no ``parent_id``
-    column — the relation is many-to-many, so a task can have several parents).
+    column — the relation is many-to-many, so a task can have several parents), capped at
+    :data:`TASK_DETAIL_LINK_LIMIT` per direction; ``parents_total``/``children_total``
+    carry the full distinct counts so the caller can see what the cap withheld.
     ``links_available`` is false when the board has no ``task_links`` table, and
     ``comment_count``/``event_count`` are ``None`` (not ``0``) when the board has no
     such table: a count that could not be taken is never reported as a zero.
@@ -320,6 +330,8 @@ class TaskDetail:
     parents: list[str]
     children: list[str]
     links_available: bool
+    parents_total: int
+    children_total: int
     comment_count: int | None
     event_count: int | None
     revision: dict[str, Any]
@@ -335,6 +347,9 @@ class WorkerRead:
     ``ended_at IS NULL`` when that column exists, else from ``status`` not being in
     :data:`TERMINAL_RUN_STATUSES`. ``basis`` names the rule that was actually used so the
     caller can tell a real "no open claim" from "this board has no claim ledger at all".
+    ``profile_filter`` echoes the profile the rows were actually filtered by — ``None``
+    when no filter was asked for *and* when the board's ``task_runs`` has no ``profile``
+    column, because a filter that could not be applied must never be reported as applied.
     Ages are computed against ``read_at``; nothing here claims a process is alive
     (see :data:`WORKER_LIVENESS_CAVEAT`).
     """
@@ -344,6 +359,7 @@ class WorkerRead:
     runs_by_status: dict[str, int]
     last_claim_at: int | None
     basis: str
+    profile_filter: str | None
     heartbeat_stale_s: int
     claim_stale_s: int
     tier: str
@@ -1541,6 +1557,11 @@ def read_task_detail(
     ``*_chars`` reporting the post-redaction length and ``*_truncated`` true only when
     clipping happened.
 
+    ``parents``/``children`` are each capped at :data:`TASK_DETAIL_LINK_LIMIT` distinct
+    ids per direction, with ``parents_total``/``children_total`` reporting the full count
+    the cap withheld: ``task_links`` is many-to-many, so an unbounded list would put the
+    document's size at the mercy of the board's edge count.
+
     Comment bodies and event payloads are **not** selected: this read returns
     ``comment_count``/``event_count`` numbers only (``None`` when the board has no such
     table), which keeps part 3's opt-in body work out of this tool.
@@ -1611,37 +1632,53 @@ def read_task_detail(
         links_available = {"parent_id", "child_id"} <= tables["task_links"]
         parents: list[str] = []
         children: list[str] = []
+        parents_total = children_total = 0
         if links_available:
-            parents = [
-                str(record[0])
-                for record in read.conn.execute(
-                    "SELECT DISTINCT parent_id FROM task_links WHERE child_id = ? "
-                    "ORDER BY parent_id",
-                    (task_id,),
-                )
-                if record[0] is not None
-            ]
-            children = [
-                str(record[0])
-                for record in read.conn.execute(
-                    "SELECT DISTINCT child_id FROM task_links WHERE parent_id = ? "
-                    "ORDER BY child_id",
-                    (task_id,),
-                )
-                if record[0] is not None
-            ]
+            parents_total = _link_total(read.conn, "parent_id", "child_id", task_id)
+            children_total = _link_total(read.conn, "child_id", "parent_id", task_id)
+            parents = _link_ids(read.conn, "parent_id", "child_id", task_id)
+            children = _link_ids(read.conn, "child_id", "parent_id", task_id)
 
         return TaskDetail(
             row=row,
             parents=parents,
             children=children,
             links_available=links_available,
+            parents_total=parents_total,
+            children_total=children_total,
             comment_count=_count("task_comments"),
             event_count=_count("task_events"),
             revision=_revision(read.conn),
             tier=read.tier,
             read_at=stamp,
         )
+
+
+def _link_ids(conn: sqlite3.Connection, column: str, match: str, task_id: str) -> list[str]:
+    """One direction's distinct link ids, ordered and capped at ``TASK_DETAIL_LINK_LIMIT``.
+
+    ``column``/``match`` are literal identifiers chosen by the caller (:func:`read_task_detail`),
+    never caller input, so the f-string injects no data.
+    """
+    rows = conn.execute(
+        f"SELECT DISTINCT {column} FROM task_links WHERE {match} = ? ORDER BY {column} LIMIT ?",
+        (task_id, TASK_DETAIL_LINK_LIMIT),
+    )
+    return [str(record[0]) for record in rows if record[0] is not None]
+
+
+def _link_total(conn: sqlite3.Connection, column: str, match: str, task_id: str) -> int:
+    """Exact distinct link count in one direction, so a capped list can report the remainder.
+
+    ``NULL`` ids are excluded on purpose: :func:`_link_ids` drops them, and a total that
+    counted edges the payload cannot carry would overstate what was withheld.
+    """
+    row = conn.execute(
+        f"SELECT COUNT(DISTINCT {column}) FROM task_links "
+        f"WHERE {match} = ? AND {column} IS NOT NULL",
+        (task_id,),
+    ).fetchone()
+    return int(row[0]) if row is not None else 0
 
 
 def read_workers(
@@ -1687,6 +1724,7 @@ def read_workers(
                 runs_by_status={},
                 last_claim_at=None,
                 basis="board has no task_runs table, so it records no run claims",
+                profile_filter=None,
                 heartbeat_stale_s=thresholds.heartbeat_stale_s,
                 claim_stale_s=thresholds.claim_stale_s,
                 tier=read.tier,
@@ -1715,6 +1753,7 @@ def read_workers(
                     "task_runs exposes neither ended_at nor status, so a claim's "
                     "open/closed state cannot be read"
                 ),
+                profile_filter=None,
                 heartbeat_stale_s=thresholds.heartbeat_stale_s,
                 claim_stale_s=thresholds.claim_stale_s,
                 tier=read.tier,
@@ -1729,7 +1768,11 @@ def read_workers(
             if name in run_cols
         ]
         stamp_sql = ", ".join(f"r.{name}" for name in stamp_cols) if stamp_cols else ""
-        order_sql = f"COALESCE({stamp_sql})" if stamp_sql else "r.id"
+        # ``coalesce()`` needs at least two arguments in SQLite; with a single timestamp
+        # column the bare ``COALESCE(r.started_at)`` raised "wrong number of arguments" and
+        # turned a readable board into an E_PARSE. The trailing NULL keeps one argument
+        # shape for one-or-many stamp columns alike.
+        order_sql = f"COALESCE({stamp_sql}, NULL)" if stamp_sql else "r.id"
         select_parts = ["r.id AS run_id", "r.task_id AS task_id"]
         for name in (
             "profile",
@@ -1790,7 +1833,7 @@ def read_workers(
         if stamp_sql:
             plain = ", ".join(stamp_cols)
             last_claim_at = read.conn.execute(
-                f"SELECT MAX(COALESCE({plain})) FROM task_runs"
+                f"SELECT MAX(COALESCE({plain}, NULL)) FROM task_runs"
             ).fetchone()[0]
 
         return WorkerRead(
@@ -1799,6 +1842,7 @@ def read_workers(
             runs_by_status=runs_by_status,
             last_claim_at=_opt_int(last_claim_at),
             basis=basis,
+            profile_filter=profile_filter if "profile" in run_cols else None,
             heartbeat_stale_s=thresholds.heartbeat_stale_s,
             claim_stale_s=thresholds.claim_stale_s,
             tier=read.tier,

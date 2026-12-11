@@ -443,7 +443,13 @@ belongs to the entry that changed it; earlier, still-correct counts stay as reco
   `null`, never `0`. The body is an excerpt: `redact_text` first, then clipped to the documented
   `TASK_DETAIL_BODY_CHARS` (2,000) budget with `body_chars` (post-redaction length) and
   `body_truncated`; a PEM block comes out as `[REDACTED...]`; a single row over the 65,536-byte
-  document budget withholds the excerpt (`body_omitted`) instead of dropping the answer.
+  document budget withholds the excerpt (`body_omitted`) instead of dropping the answer. The
+  `parents`/`children` lists are **capped at `TASK_DETAIL_LINK_LIMIT` (500) ids per direction**,
+  with `parents_total`/`children_total`, `*_truncated`/`*_dropped` counts and a document-level
+  `links_truncated`, so a synthetic board with thousands of `task_links` rows cannot outgrow the
+  guard on the edge table alone; if the capped document still exceeds the guard the excerpt is
+  withheld first and then link ids are trimmed tail-first, and the 65,536-byte bound is applied
+  to the delivered envelope rather than to `value` alone.
   `fleet_workers(board?, profile?, limit?)` reports **open claims** as the board records them and
   is explicit about what the schema cannot prove. Grounding it on a copy of the live board changed
   the design: the claim/lease data is on `task_runs` (`profile`, `step_key`, `status`,
@@ -460,8 +466,11 @@ belongs to the entry that changed it; earlier, still-correct counts stay as reco
   the document's `staleness` windows stand in for liveness; `liveness` is `claim_open`,
   `liveness_proven` is `false`, and a `liveness_caveat` string states that kanban records claims
   and FleetWatch does not scan processes. A board that was read and has no open claim is
-  `state="empty"` with a reason naming the board, its run history and the claim basis; a board
+  `state="empty"` with a reason naming the board, its run history, the claim basis and — when a
+  `profile` filter was actually applied — the profile the empty list matched; a board
   that could not be read is `state="unreachable"` with its code — the two are never conflated.
+  A `task_runs` table with a single timestamp column orders on `COALESCE(col, NULL)` (SQLite
+  rejects one-argument `coalesce`, which had turned that old-schema board into an `E_PARSE`).
   Both tools are copy-tier only (`prefer="copy"`), read no auth/env file, and add no dependency.
   The reviewer follow-up on #23 is folded in: `docs/kanban.md`'s "Duplicate homes" section now
   states that when the first resolved home's directory has no `kanban.db` but a later duplicate
@@ -469,13 +478,17 @@ belongs to the entry that changed it; earlier, still-correct counts stay as reco
   `state="unreachable"`, `code=E_NOT_FOUND` and `null` counts instead of borrowing the later
   copy's database, and a synthetic two-home test asserts exactly that. `README.md` and
   `docs/chatgpt-connect.md` gain a row for each tool, and `docs/kanban.md` gains a section for
-  each, including the real `task_runs`/`tasks` column findings. Tests: 1108 passed (at this
+  each, including the real `task_runs`/`tasks` column findings. Tests: 1111 passed (at this
   commit), covering the detail gate (forbidden wording identical to `fleet_tasks`, no-database,
   ambiguity), unknown-id `E_NOT_FOUND`, redaction + excerpt budget + PEM masking, counts without
-  bodies, `E_UNAVAILABLE` on an unreadable database, workers empty-vs-unreachable, the
+  bodies, a 6,000-edge board whose link lists are capped at 500 per direction with the
+  totals/dropped flags set and the document under 65,536 bytes, the over-budget branch that
+  withholds the excerpt and then trims ids to the guard, `E_UNAVAILABLE` on an unreadable
+  database, workers empty-vs-unreachable, the
   live-shaped `task_runs` fixture with an open and a closed run, the status-only basis of an
-  older schema, a board with no `task_runs` table, the exact profile filter, and the two-home
-  first-home-without-database fixture.
+  older schema, a board with no `task_runs` table, the exact profile filter plus the empty
+  reason naming the profile it matched (and not naming one the board could not apply), and the
+  two-home first-home-without-database fixture.
 
 ### Changed
 

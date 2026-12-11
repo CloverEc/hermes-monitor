@@ -39,6 +39,7 @@ from hermes_fleetwatch.core.kanban_ro import (
     KANBAN_SIGNAL_WORKERS,
     MAX_LIMIT,
     TASK_DETAIL_BODY_CHARS,
+    TASK_DETAIL_LINK_LIMIT,
     TASK_PAGE_BUDGET_BYTES,
     TASK_PAGE_LIMIT,
     WORKER_LIVENESS_CAVEAT,
@@ -1144,8 +1145,13 @@ def kanban_task_detail_document(
 
     The body is an *excerpt*: redacted first, then clipped to
     :data:`TASK_DETAIL_BODY_CHARS`, with ``body_chars`` (post-redaction length) and
-    ``body_truncated``. Comment bodies and event payloads are not read at all — only
-    their counts (``None``, never ``0``, when the board has no such table).
+    ``body_truncated``. ``parents``/``children`` are capped at
+    :data:`TASK_DETAIL_LINK_LIMIT` ids per direction (``parents_total``/``children_total``
+    report the full counts, ``*_truncated``/``*_dropped`` what was withheld); if the capped
+    document still exceeds the 65,536-byte guard the body excerpt is withheld first and
+    then link ids are trimmed, so the delivered document never exceeds the guard. Comment
+    bodies and event payloads are not read at all — only their counts (``None``, never
+    ``0``, when the board has no such table).
     """
     stamp = _now(read_at)
     empty_value: dict[str, Any] = {"board": None, "task_id": task_id, "task": None}
@@ -1239,15 +1245,18 @@ def kanban_task_detail_document(
         )
 
     row = dict(detail.row)
+    parents = list(detail.parents)
+    children = list(detail.children)
     value: dict[str, Any] = {
         "board": slug,
         "home": ref.home,
         "path": str(ref.db_path),
         "task_id": task_id,
         "task": row,
-        "parents": detail.parents,
-        "children": detail.children,
+        "parents": parents,
+        "children": children,
         "links_available": detail.links_available,
+        "links_limit": TASK_DETAIL_LINK_LIMIT,
         "comment_count": detail.comment_count,
         "event_count": detail.event_count,
         "body_budget_chars": TASK_DETAIL_BODY_CHARS,
@@ -1255,30 +1264,94 @@ def kanban_task_detail_document(
         "revision": detail.revision,
         "tier": detail.tier,
     }
-    final_code: str | None = None
-    final_reason = ""
-    size = len(json.dumps(value, separators=(",", ":"), default=str).encode("utf-8"))
-    if size > _KANBAN_DETAIL_BUDGET_BYTES:
-        # One document, one row: the byte budget cannot drop another row, so the excerpt
-        # is withheld rather than re-clipped. The id, status and counts stay answerable.
+
+    body_omitted = False
+
+    def _withholding_reason() -> str:
+        parts: list[str] = []
+        if body_omitted:
+            parts.append(
+                f"the task row exceeds the {_KANBAN_DETAIL_BUDGET_BYTES}-byte response budget; "
+                "the body excerpt was withheld"
+            )
+        if value["links_truncated"]:
+            parts.append(
+                f"parents/children are bounded to {TASK_DETAIL_LINK_LIMIT} ids per direction and "
+                f"the {_KANBAN_DETAIL_BUDGET_BYTES}-byte document budget; "
+                f"{value['parents_dropped']} parent(s) and {value['children_dropped']} child(s) "
+                "withheld (parents_total/children_total carry the full counts)"
+            )
+        return "; ".join(parts)
+
+    def _document(reason: str, code: str | None) -> dict[str, Any]:
+        return envelope(
+            KANBAN_SIGNAL_TASK_DETAIL,
+            value=_redactor(cfg)(value),
+            state="ok",
+            code=code,
+            reason=reason,
+            source=str(ref.db_path),
+            read_at=stamp,
+        )
+
+    def _size() -> int:
+        """Bytes of the response the caller would receive with the value as it stands now.
+
+        Measured over the whole envelope (``reason`` and ``source`` are part of the document
+        the docs bound, not free bytes) and at the truncation code, the longest one; the
+        reason is recomputed from the current flags so the measurement never understates it.
+        """
+        return len(
+            json.dumps(
+                _document(_withholding_reason(), "E_KANBAN_LIMIT_TRUNCATED"),
+                separators=(",", ":"),
+                default=str,
+            ).encode("utf-8")
+        )
+
+    def _withhold_body() -> bool:
+        """Drop the excerpt rather than re-clip it; the id, status and counts stay answerable."""
+        nonlocal body_omitted
+        if row.get("body") is None:
+            return False  # no excerpt to withhold: the guard falls through to the link list
         row["body"] = None
         row["body_omitted"] = True
         row["body_truncated"] = True
         value["body_omitted"] = True
-        final_code = "E_KANBAN_LIMIT_TRUNCATED"
-        final_reason = (
-            f"the task row exceeds the {_KANBAN_DETAIL_BUDGET_BYTES}-byte response budget; "
-            "the body excerpt was withheld"
-        )
-    return envelope(
-        KANBAN_SIGNAL_TASK_DETAIL,
-        value=_redactor(cfg)(value),
-        state="ok",
-        code=final_code,
-        reason=final_reason,
-        source=str(ref.db_path),
-        read_at=stamp,
-    )
+        body_omitted = True
+        return True
+
+    def _link_flags() -> None:
+        """Restate each direction's cap flags after the list or the byte guard changed it.
+
+        ``*_total`` is the exact distinct count ``read_task_detail`` saw, so ``*_dropped``
+        stays truthful whether the cap or the document budget withheld the ids.
+        """
+        withheld = {
+            "parents": detail.parents_total - len(parents),
+            "children": detail.children_total - len(children),
+        }
+        value["parents_total"] = detail.parents_total
+        value["children_total"] = detail.children_total
+        for name, count in withheld.items():
+            value[f"{name}_dropped"] = count
+            value[f"{name}_truncated"] = count > 0
+        value["links_truncated"] = any(count > 0 for count in withheld.values())
+
+    _link_flags()
+    if _size() > _KANBAN_DETAIL_BUDGET_BYTES:
+        _withhold_body()
+    # The per-direction cap is a count, not a byte bound: 500 ids of pathological length can
+    # still overshoot. Trim tail-first (longer side first) until the document fits, so the
+    # budget is true by construction and not by luck of the ids the board happens to hold.
+    while parents or children:
+        if _size() <= _KANBAN_DETAIL_BUDGET_BYTES:
+            break
+        (parents if len(parents) >= len(children) else children).pop()
+        _link_flags()
+    final_reason = _withholding_reason()
+    final_code = "E_KANBAN_LIMIT_TRUNCATED" if final_reason else None
+    return _document(final_reason, final_code)
 
 
 def kanban_workers_document(
@@ -1301,7 +1374,8 @@ def kanban_workers_document(
     Two answers that must not collapse: a board whose data cannot be read produces a
     board entry with ``state="unreachable"`` and its code (and the envelope carries the
     worst state), while a board that **was** read and has no open claim produces an empty
-    list plus a reason that says so and the run history it was derived from. Liveness is
+    list plus a reason that says so, the run history it was derived from and — when a
+    ``profile`` filter was actually applied — the profile it matched. Liveness is
     never invented: rows carry ``liveness: "claim_open"``, ``liveness_proven: false``,
     claim/heartbeat ages and a document-level caveat.
     """
@@ -1375,6 +1449,7 @@ def kanban_workers_document(
             "last_claim_at": None,
             "last_claim_age_s": None,
             "claim_basis": None,
+            "profile_filter": None,
             "tier": None,
             "truncated": False,
             "dropped": 0,
@@ -1418,6 +1493,10 @@ def kanban_workers_document(
             None if read.last_claim_at is None else max(0, stamp - read.last_claim_at)
         )
         entry["claim_basis"] = read.basis
+        # The profile the rows were really filtered by; ``None`` when none was asked for or
+        # the board's ``task_runs`` has no profile column. The empty reason below must not
+        # name a filter the read could not apply.
+        entry["profile_filter"] = read.profile_filter
         entry["tier"] = read.tier
         entry["truncated"] = read.truncated
         entry["dropped"] = read.dropped
@@ -1457,8 +1536,13 @@ def kanban_workers_document(
                         f"{entry['board']} has no task_runs table, so it records no run claims"
                     )
                 else:
+                    matched = (
+                        f" matching profile={entry['profile_filter']!r}"
+                        if entry.get("profile_filter") is not None
+                        else ""
+                    )
                     reasons.append(
-                        f"{entry['board']} was read successfully with 0 open claims "
+                        f"{entry['board']} was read successfully with 0 open claims{matched} "
                         f"({entry.get('runs_total')} run(s) on record; basis: "
                         f"{entry.get('claim_basis')})"
                     )
