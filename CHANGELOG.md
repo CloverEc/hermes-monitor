@@ -303,36 +303,58 @@ belongs to the entry that changed it; earlier, still-correct counts stay as reco
 
 - **M3.3 — owner-gated ops update script (`ops/update_fleetwatch.py`, card `t_f2f45e94`).**
   A stdlib-only operator tool that updates an ops checkout, proves the MCP surface, and can
-  roll back without touching monitored state. It deliberately does not import the package, so
-  it still plans or recovers when the package itself is broken; no dependency was added.
+  roll back without touching monitored state. It imports only the stdlib-only redactor from the
+  package, so it still plans or recovers when the package itself is broken; no dependency was
+  added. Stacked on the FM-32a.3 branch (`a9be1fb`) for the shared issue #19 PEM redaction fix.
   - Modes: `--plan` (default, ordered steps, no side effects, no journal), `--run`,
     `--check-after`, and `--rollback [--sha]`. `--json` makes any mode machine-readable.
-  - `--run` order: record `HEAD` → `git status --porcelain` clean check (untracked own journal
-    exempt) → `git pull --ff-only` → `uv sync --extra mcp --locked` → `--check` plus an
-    `initialize`/`tools/list` stdio probe asserting the eleven tool names → tunnel restart step
-    → connectivity check when `http.enabled`. A dirty checkout aborts before any pull and is
-    journalled as `aborted`; a diverged branch fails the ff-only pull without merging or
-    resetting. A failed sync/validation/connectivity rolls back with `git checkout <pre_sha>`
-    and a locked sync, journalled as `rolled_back` with `rollback_sha`.
+  - `--run` order: record the checked-out branch → record `HEAD` → `git status --porcelain`
+    clean check (untracked own journal exempt) → `git pull --ff-only` →
+    `uv sync --extra mcp --locked` → `--check` plus an `initialize`/`tools/list` stdio probe
+    asserting the eleven tool names → tunnel restart step → connectivity check when
+    `http.enabled`. A dirty checkout aborts before any pull and is journalled as `aborted`; a
+    diverged branch fails the ff-only pull without merging or resetting; a detached HEAD is
+    refused up front with a message naming `--rollback` and `git switch`. A failed
+    sync/validation/connectivity rolls back and is journalled as `rolled_back` with
+    `rollback_sha`.
+  - **Rollback re-attaches the branch.** `--rollback` aborts on a dirty tree without touching a
+    file, checks out the anchor detached, moves only the local branch pointer with
+    `git branch -f <branch> <pre_sha>` (no history rewrite, no `reset --hard`, no push), and
+    checks the branch out again so HEAD is attached at `pre_sha`. The checkout is therefore
+    immediately re-updatable instead of failing the next `--run` at `git pull --ff-only`. The
+    branch comes from the journal's `pre_branch`; a detached HEAD with no recoverable branch
+    exits `2` without moving anything. `docs/ops-update.md` documents how to recover a checkout
+    that a previous (old-behaviour) rollback left detached.
   - **Restart is print-only.** The step is skipped unless `--restart-service` and
     `FLEETWATCH_OWNER_APPROVED=1` are both present; even then the script only prints
     `launchctl kickstart -k gui/$(id -u)/sh.brew.tunnel-client` and never executes it. The
     tunnel client is shared production infrastructure and its restart stays owner-operated;
     tunnel ID/auth and Claude/ChatGPT connector configuration are not touched, so
     re-registration is not required in principle and clients re-list tools on reconnect.
+  - **`--json` purity.** With `--json`, stdout carries exactly one JSON document — the plan,
+    the run/rollback journal entry, or the check result — and every human line (restart notice,
+    progress notes, `update result: …`, errors) goes to stderr, in all four modes.
   - Every run appends one JSON line to `ops/update-log.jsonl` (`ts_utc`, `repo`, `pre_sha`,
-    `post_sha`, `steps[].{name,status,duration_ms}`, `result`, `rollback_sha?`). Output and
-    journal pass through redaction: `$HOME` becomes `~`, and key/token/PEM shapes become
-    `[redacted-credential]`/`[redacted-private-key]`. `~/.hermes/auth.json` and `.env` files
-    are never opened. The journal is git-ignored.
-  - Usage, the owner-approval boundary, journal schema, exit codes, limits and the
-    ChatGPT/Claude tool re-discovery note are in `docs/ops-update.md`, linked from `README.md`.
-  - Tests: 1017 total (base-only 919, ignoring `tests/test_mcp_server.py`) (at 32670b3), adding
-    `tests/test_ops_update.py` — throwaway git repositories plus a fake `uv` PATH shim assert
-    plan order, dirty abort, ff-only pull (including a diverged branch), journal schema and
-    redaction, rollback of a failed `--check` and a failed stdio probe, the restart double gate
-    (print-only even when approved, `launchctl` never invoked), and secret-free journal content
-    for crafted `sk-`/`ghp_`/`xoxb`/PEM failures.
+    `pre_branch`, `post_sha`, `steps[].{name,status,duration_ms,reason?}`, `result`,
+    `rollback_sha?`). Output and journal pass through the shared redactor
+    `hermes_fleetwatch.core.redact.redact_text` (resolved via a `sys.path` bootstrap next to the
+    script; an identical local fallback is used if the import fails): `$HOME` becomes `~`,
+    token shapes become `REDACTED`, and complete PEM private-key blocks (OPENSSH/RSA/EC/
+    ENCRYPTED, fail-closed when unterminated) become `[REDACTED:PEM]`. `~/.hermes/auth.json`
+    and `.env` files are never opened. The journal is git-ignored.
+  - Usage, the owner-approval boundary, journal schema, rollback/re-attach design, `--json`
+    contract, exit codes, limits and the ChatGPT/Claude tool re-discovery note are in
+    `docs/ops-update.md`, linked from `README.md`.
+  - Tests: 1055 total (base-only 919, ignoring `tests/test_mcp_server.py`) (at 70d9cb8), adding
+    `tests/test_ops_update.py` — throwaway git repositories plus fake `uv`/`launchctl` PATH shims
+    assert plan order, dirty abort, ff-only pull (including a diverged branch), journal schema
+    and redaction, rollback of a failed `--check` and a failed stdio probe, a full
+    run→rollback→run cycle with `symbolic-ref`/HEAD assertions after rollback, the dirty-tree
+    rollback abort, the detached-HEAD refusal, JSON-only stdout in all four modes, the restart
+    double gate (print-only even when approved, `launchctl` never invoked), a raw synthetic
+    `OPENSSH PRIVATE KEY` block that must become `[REDACTED:PEM]` with no key-body fragment
+    leaking into the journal or the script's output, and the absence of `reset --hard`/push/
+    force in both the git log and the source.
 
 ### Changed
 
