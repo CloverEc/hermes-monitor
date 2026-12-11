@@ -19,12 +19,22 @@ Row keys are additive over the pre-M3.1b set — `node`, `home`, `state`, `signa
 | `host_state` | worst of the host's signal states, same vocabulary as `state` |
 | `host_reason` | `{code, reason, last_good_at}`; `code` is `null` iff `host_state` is `ok`/`empty` |
 | `gateway_verdict` | `{state, alive, pid, version, version_state, per_gateway, mode, reason_code, reason}` from the gateway consensus, never a second probe |
-| `profile_activity` | one row per discovered profile: `state`, `activity`, `session_ids`, `age_s`, `code`, `reason` |
-| `agents` | agent rows at node + profile + session granularity (see below) |
-| `agents_state` | `ok` \| `empty` \| `unreachable` \| `unknown` — an empty list is never a verified-empty fleet |
-| `agents_truncated` | true when `thresholds.agents_limit` clipped the list |
+| `profile_activity` | one row per **allowlisted** profile (see scoping below): `state`, `activity`, `session_ids`, `age_s`, `code`, `reason` |
+| `profile_activity_hidden` | count of profiles on this node whose detail rows were withheld by `sessions.allow_profiles` (FM-31f); names are never exposed |
+| `profile_activity_note` | human-readable hidden-count note; empty when nothing was hidden |
+| `agents` | agent rows at node + profile + session granularity (see below), for allowlisted profiles only |
+| `agents_total` | rows computed for allowlisted profiles before `thresholds.agents_limit` clipped the page |
+| `agents_shown` | rows actually serialized (equals `len(agents)`) |
+| `agents_state` | `ok` \| `empty` \| `unreachable` \| `unknown` — an empty list is never a verified-empty fleet. Derived from data readability only: an identity-unknown host (`host_state`, i.e. missing install-id) with a readable `state.db` reports `ok`, because hostname acquisition and health judgement are different signals (FM-31f) |
+| `agents_truncated` | true when `thresholds.agents_limit` clipped the list; the kept page is ranked running > waiting > stalled > unknown > stopped, then by freshest activity, so actionable rows survive the cap (FM-31f) |
+| `agents_truncated_reason` | `E_AGENT_LIMIT_TRUNCATED` when clipped, `null` otherwise |
+| `agents_next_action` | guidance to page the full allow-scoped set via `fleet_agents` when truncated; empty otherwise |
 
-`profiles_state` is untouched.
+`profiles_state` is untouched. The gateway-level profile **inventory** (`profiles`,
+issue #6) deliberately names every profile on the host and is not governed by
+`sessions.allow_profiles`; only the session-derived **detail rows** are. Detail rows,
+their counts, reasons and notes never name a profile outside
+`sessions.allow_profiles`, and a denied profile's `state.db` is not opened at all.
 
 ## Agent rows
 

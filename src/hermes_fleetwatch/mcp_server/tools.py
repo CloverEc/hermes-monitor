@@ -358,9 +358,15 @@ def status_document(
         row["host_reason"] = ops["host"]["health"]
         row["gateway_verdict"] = ops["gateway"]
         row["profile_activity"] = ops["profile_activity"]
+        row["profile_activity_hidden"] = ops["profile_activity_hidden"]
+        row["profile_activity_note"] = ops["profile_activity_note"]
         row["agents"] = ops["agents"]
+        row["agents_total"] = ops["agents_total"]
+        row["agents_shown"] = ops["agents_shown"]
         row["agents_state"] = ops["agents_state"]
         row["agents_truncated"] = ops["agents_truncated"]
+        row["agents_truncated_reason"] = ops["agents_truncated_reason"]
+        row["agents_next_action"] = ops["agents_next_action"]
         rows.append(row)
     effective_limit = max(1, min(int(limit), 1000)) if limit is not None else None
     truncated = effective_limit is not None and len(rows) > effective_limit

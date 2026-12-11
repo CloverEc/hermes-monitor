@@ -137,7 +137,7 @@ left as decorative config.
 | `thresholds.agent_stop_s` | integer | `3600` | M3.1b: zero activity evidence for longer than this (plus absence from `active_sessions`) is the only path to the `stopped` verdict. |
 | `thresholds.agent_goal_stall_s` | integer | `3600` | M3.1b: agent-row goal idle bound (`stalled` when a turn is older than this and no wait is mechanically backed). |
 | `thresholds.agent_barrier_grace_s` | integer | `200` | M3.1b: grace for an expired `waiting_until` and for a free-text `waiting_reason` before a wait counts as unbacked. |
-| `thresholds.agents_limit` | integer | `200` | M3.1b: hard cap on `fleet_status` agent rows per node; `agents_truncated` reports when it bites. |
+| `thresholds.agents_limit` | integer | `200` | M3.1b: hard cap on `fleet_status` agent rows per node; `agents_truncated`/`agents_total`/`agents_shown` report when it bites and the kept page is ranked by actionable state, then recency (FM-31f). `fleet_agents` remains the paginated full-set API. |
 
 ## `resources`
 
