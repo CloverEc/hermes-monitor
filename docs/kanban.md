@@ -1,4 +1,4 @@
-# Kanban tools: `fleet_boards` and `fleet_tasks`
+# Kanban tools: `fleet_boards`, `fleet_tasks`, `fleet_task_detail`, `fleet_workers`
 
 The kanban surface is read-only: it opens a board's `kanban.db` through the copy tier of
 `core/sqlite_ro.py`, selected with `prefer="copy"`. The database and its `-wal` sidecar (and
@@ -33,6 +33,7 @@ under `kanban/boards`".
 | allowlisted board whose `kanban.db` exists but cannot be read | `state="unreachable"`, `code="E_UNAVAILABLE"` |
 | allowlisted board present in more than one home, `fleet_tasks` | `state="unknown"`, `code="E_KANBAN_SCOPE_AMBIGUOUS"` |
 | allowlisted board present in more than one home, `fleet_boards` | the slug is listed **once**, under the first home in `cfg.homes` order, with `duplicate_homes: true` |
+| allowlisted board present in more than one home, `fleet_workers` | one entry **per home**, each tagged `duplicate_homes: true`; claims are never merged |
 | board read successfully, no task matched the page/filter | `state="empty"`, no code |
 | `kanban.enabled=false` | `state="unknown"`, `code="E_KANBAN_DISABLED"` |
 
@@ -96,12 +97,21 @@ the code and reason come from a row with that worst state. The value also carrie
 ### Duplicate homes
 
 A board slug can exist under two homes — the blue-green case: `profiles/a/kanban/boards/x` and
-`profiles/b/kanban/boards/x` both exist. `fleet_tasks` cannot know which one the caller meant
-and refuses with `E_KANBAN_SCOPE_AMBIGUOUS` instead of picking one. The inventory must not lose
-the board over that ambiguity, so `fleet_boards` keeps one row: the first home in `cfg.homes`
-order that holds the board, with `duplicate_homes: true`. The other home is not listed, and
-`allowlist` names the slug once. Both homes are real; the flag says the row is one resolution of
-two, not that the board is unusual.
+`profiles/b/kanban/boards/x` both exist. `fleet_tasks` and `fleet_task_detail` read a board by
+slug and cannot know which copy the caller meant, so they refuse with
+`E_KANBAN_SCOPE_AMBIGUOUS` instead of picking one. `fleet_workers` is the exception: it lists one
+entry per home, because a claim belongs to the copy that recorded it.
+
+The inventory must not lose the board over that ambiguity, so `fleet_boards` keeps one row: **the
+first home in `cfg.homes` order that holds the slug**, with `duplicate_homes: true`. Resolution
+stops there — the row describes that home only. Two consequences follow and are deliberate:
+
+- If the first home's board directory has no `kanban.db` but a later duplicate home has one, the
+  row keeps the first home, reports `db_present: false`, `state: unreachable`,
+  `code: E_NOT_FOUND`, and `task_count`/`counts_by_status`/`last_activity_at` stay `null`. The
+  later copy's database is not read for that row, and the counts are hidden rather than borrowed.
+- `allowlist` names the slug once. Both homes are real; the flag says the row is one resolution of
+  two, not that the board is unusual, and not that the other copy is empty.
 
 ## `fleet_tasks`
 
@@ -147,6 +157,103 @@ instead of re-reading the dropped tail.
 serving the page — always `copy`, as above — and `read_at` is the snapshot instant (also on the
 envelope).
 
+## `fleet_task_detail`
+
+| argument | meaning |
+| --- | --- |
+| `board` (required) | allowlisted board slug |
+| `task_id` (required) | exact kanban task id, no glob or prefix match |
+
+One task, one row. The board gate is `fleet_tasks`' gate, worded identically: a slug outside
+`boards.include` is `E_FORBIDDEN` with the one policy sentence (existing and never-known slugs
+answer the same way), an allowlisted slug that resolves under two homes is
+`E_KANBAN_SCOPE_AMBIGUOUS`, an allowlisted board with no `kanban.db` is `E_NOT_FOUND`, and a
+board that is present but unreadable is `E_UNAVAILABLE`. A `task_id` that is not on a readable
+board is **`E_NOT_FOUND` with a task-not-found reason** — an explicit id answered with an empty
+success would claim a row was read when it was not.
+
+The row carries `id`, `title`, `status`, `assignee`, `created_by`, `priority`, `created_at`,
+`started_at`, `completed_at`, `last_heartbeat_at`, `updated_at` (the newest of those stamps; the
+live schema has no such column) and the `title_chars`/`title_truncated`/`has_body` flags. The
+value adds `parents`/`children` (from `task_links`, the many-to-many edge table — the live schema
+has no `parent_id` column) and `links_available`, plus `comment_count` and `event_count` as
+**numbers only**. Comment bodies and event payloads belong to a later surface and are never
+selected.
+
+The body is an excerpt: redacted first, then clipped to **`TASK_DETAIL_BODY_CHARS` (2,000)**
+characters. `body_chars` is the post-redaction length, `body_truncated` says whether the clip
+fired, and `body_budget_chars` repeats the budget so a reader does not have to guess. A
+PEM-like block in the body comes out as `[REDACTED...]`, same as everywhere else. The whole
+document is bounded by `TASK_DETAIL_BUDGET_BYTES` (65,536): if a single row with its excerpt
+would exceed it, the excerpt is withheld (`task.body: null`, `body_omitted: true`, code
+`E_KANBAN_LIMIT_TRUNCATED`) and the id, status and counts stay answerable.
+
+Counts are `null`, never `0`, when the board has no `task_comments`/`task_events` table — missing
+is not empty. `tier` is always `copy`: the read uses the copy rung, never the live file.
+
+## `fleet_workers`
+
+| argument | meaning |
+| --- | --- |
+| `board` | allowlisted board slug; omitted reads every allowlisted board |
+| `profile` | exact run profile, compared case-insensitively after trimming |
+| `limit` | open claims per board: default `100`, hard cap `500` |
+
+`fleet_workers` answers "what does kanban record as currently claimed". It does **not** scan
+processes, so it cannot prove a worker is alive, and it does not pretend to.
+
+### What the live schema actually holds
+
+The claim/lease data is on `task_runs`, not on `tasks`:
+
+| column | what it is |
+| --- | --- |
+| `task_id`, `profile`, `step_key` | which task, which worker profile, which workflow step |
+| `status` | `running` while the run is open; `completed`/`crashed`/`reclaimed`/`blocked`/`failed`/`gave_up` once closed |
+| `claim_lock`, `claim_expires` | the run's lease token and expiry (may be `NULL` on old rows) |
+| `worker_pid`, `worker_started_at` | the worker process the owner recorded (may be `NULL`) |
+| `started_at`, `ended_at`, `last_heartbeat_at` | timestamps; `ended_at IS NULL` is the open-run test |
+| `max_runtime_seconds`, `outcome`, `summary`, `error` | run bookkeeping, not returned here |
+
+`tasks` in the same schema has an `assignee` column, but the live board leaves it `NULL` on every
+row; it also has **no `claimed_at` and no `updated_at`**. Its `claim_lock`/`claim_expires`/
+`worker_pid`/`worker_started_at`/`last_heartbeat_at` are the *task's* current binding, which is
+why the identity-of-worker question is answered from `task_runs`. A board built from an older
+template may have no `task_runs` table at all: that board reports `claim_basis: "no task_runs
+table"` and an empty list, not a silent zero.
+
+### Open, empty and unreachable
+
+Each board gets its own entry in `boards[]` with `state`, `code`, `reason`, `host`, `home`,
+`profile`, `board`, `duplicate_homes`, `claims`, `runs_total`, `runs_by_status`, `claim_basis`,
+`last_claim_at` and `last_claim_age_s`:
+
+- **A board that was read and has no open claim is `state: "empty"`** with a reason naming the
+  board, the run history it was derived from and the claim basis. An empty board and a quiet
+  board are different answers and are worded differently.
+- **A board whose data cannot be read is `state: "unreachable"`** with its code
+  (`E_UNAVAILABLE`, `E_NOT_FOUND`, `E_SCHEMA_MISMATCH`…). `claims: 0` there means "none could be
+  listed", and the reason says so — the two are never conflated.
+- A duplicated slug lists **one entry per home**, each read separately, each tagged
+  `duplicate_homes: true`; claims are never merged across homes or boards.
+
+Each claim row carries `host` (node/install/hostname identity), `home`, `home_profile`, `board`,
+`task_id`, `task_status`, `task_assignee`, `profile` with `profile_known`, `run_id`, `run_status`,
+`run_outcome`, `step_key`, `claimed_at` (with `claimed_at_source`, always
+`task_runs.started_at`), `claim_age_s`/`claim_stale`, `worker_pid`, `worker_started_at`,
+`last_heartbeat_at` with `heartbeat_age_s`/`heartbeat_stale`, `claim_expires`/`claim_expired`,
+`claim_lock_present`, `liveness` and `liveness_proven`. A row whose run recorded no profile says
+`profile: null, profile_known: false` — it is not defaulted to a name it does not carry.
+
+### Liveness
+
+`liveness` is `claim_open`, and `liveness_proven` is always `false`: the record proves a dispatch
+happened and (when timestamps exist) how old it is, not that the process behind it still exists.
+The document carries `staleness` (the configured `heartbeat_stale_s` / `claim_stale_s` windows),
+`last_claim_at`/`last_claim_age_s` for the whole answer, and a `liveness_caveat` string that says
+this in one sentence. When a board's schema has no run timestamps, the ages are `null` and the
+claim is still listed — an unmeasurable age is not a claim of health or of death.
+
 ## Configuration
 
 ```json
@@ -165,5 +272,6 @@ silently answer with empty lists. The byte budget is a code constant
 
 No auth file (`~/.hermes/auth.json`), no `*.env`, no environment file of any kind: the tools
 read only the SQLite board snapshot. Message bodies, comment bodies and results are not part
-of either payload; `fleet_tasks` returns the task projection, and every free-text field it
-does return passes through `redact_text`.
+of these payloads: `fleet_tasks` returns the task projection, `fleet_task_detail` returns a
+redacted body excerpt and never the comments or events themselves, and every free-text field any
+of them returns passes through `redact_text`.

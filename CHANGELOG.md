@@ -426,6 +426,57 @@ belongs to the entry that changed it; earlier, still-correct counts stay as reco
   counts for unread rows, a synthetic two-home duplicate fixture, the envelope-enum/`ERROR_CODES`
   pin and the row-schema nullability assertions, plus schema-shape assertions.
 
+- **FM-32a.4.2 — fleet_task_detail + fleet_workers MCP tools (card `t_f291b30b`).**
+  Two more read-only kanban tools on the same single registry, so stdio and HTTP advertise
+  byte-identical input schemas (15 tools total; `ops/update_fleetwatch.py`'s expected inventory
+  moves with them). `fleet_task_detail(board, task_id)` answers one task and refuses to guess:
+  the board gate is `fleet_tasks`' gate word for word (`E_FORBIDDEN` for a slug outside
+  `boards.include`, never confirming whether it exists; `E_KANBAN_SCOPE_AMBIGUOUS` when the slug
+  resolves under two homes; `E_NOT_FOUND` for an allowlisted board with no database;
+  `E_UNAVAILABLE` for one that exists but cannot be read), and a `task_id` that is not on a
+  readable board is `E_NOT_FOUND` with a task-not-found reason rather than an empty success. The
+  row carries the task projection plus `updated_at` derived from the stamps the schema has (the
+  live `tasks` table has no `updated_at`), `parents`/`children` read from the many-to-many
+  `task_links` edge table (there is no `parent_id` column) with `links_available`, and
+  `comment_count`/`event_count` as **numbers only** — comment bodies and event payloads stay out
+  of this tool and remain part 3's opt-in surface; a missing comments/events table reports
+  `null`, never `0`. The body is an excerpt: `redact_text` first, then clipped to the documented
+  `TASK_DETAIL_BODY_CHARS` (2,000) budget with `body_chars` (post-redaction length) and
+  `body_truncated`; a PEM block comes out as `[REDACTED...]`; a single row over the 65,536-byte
+  document budget withholds the excerpt (`body_omitted`) instead of dropping the answer.
+  `fleet_workers(board?, profile?, limit?)` reports **open claims** as the board records them and
+  is explicit about what the schema cannot prove. Grounding it on a copy of the live board changed
+  the design: the claim/lease data is on `task_runs` (`profile`, `step_key`, `status`,
+  `claim_lock`, `claim_expires`, `worker_pid`, `worker_started_at`, `started_at`, `ended_at`,
+  `last_heartbeat_at`), while the live `tasks` table leaves `assignee`/`worker_pid`/`claim_lock`
+  `NULL` on every row and has no `claimed_at` column at all, and the board's runs carry no
+  `ended_at`-open row — so a "worker list" built from `tasks` would have been empty by
+  construction. Openness is decided from the columns each board actually has
+  (`ended_at IS NULL` where present, else a non-terminal `status`), a board with no `task_runs`
+  table says so in `claim_basis` instead of answering zero, and every row carries
+  `host`/`home`/`board` identity so claims are never merged across homes (a duplicated slug
+  lists one entry per home, unlike `fleet_tasks`/`fleet_task_detail`, which refuse the ambiguity).
+  Ages (`claim_age_s`, `heartbeat_age_s`, `claim_stale`, `heartbeat_stale`, `claim_expired`) and
+  the document's `staleness` windows stand in for liveness; `liveness` is `claim_open`,
+  `liveness_proven` is `false`, and a `liveness_caveat` string states that kanban records claims
+  and FleetWatch does not scan processes. A board that was read and has no open claim is
+  `state="empty"` with a reason naming the board, its run history and the claim basis; a board
+  that could not be read is `state="unreachable"` with its code — the two are never conflated.
+  Both tools are copy-tier only (`prefer="copy"`), read no auth/env file, and add no dependency.
+  The reviewer follow-up on #23 is folded in: `docs/kanban.md`'s "Duplicate homes" section now
+  states that when the first resolved home's directory has no `kanban.db` but a later duplicate
+  home does, the `fleet_boards` row keeps the first home with `db_present: false`,
+  `state="unreachable"`, `code=E_NOT_FOUND` and `null` counts instead of borrowing the later
+  copy's database, and a synthetic two-home test asserts exactly that. `README.md` and
+  `docs/chatgpt-connect.md` gain a row for each tool, and `docs/kanban.md` gains a section for
+  each, including the real `task_runs`/`tasks` column findings. Tests: 1108 passed (at this
+  commit), covering the detail gate (forbidden wording identical to `fleet_tasks`, no-database,
+  ambiguity), unknown-id `E_NOT_FOUND`, redaction + excerpt budget + PEM masking, counts without
+  bodies, `E_UNAVAILABLE` on an unreadable database, workers empty-vs-unreachable, the
+  live-shaped `task_runs` fixture with an open and a closed run, the status-only basis of an
+  older schema, a board with no `task_runs` table, the exact profile filter, and the two-home
+  first-home-without-database fixture.
+
 ### Changed
 
 - **FM-31f — `fleet_status` detail rows are scoped to `sessions.allow_profiles`.**

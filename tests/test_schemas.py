@@ -13,8 +13,6 @@ TOOLS = (
     "fleet_status",
     "fleet_nodes",
     "fleet_board_snapshot",
-    "fleet_task_detail",
-    "fleet_worker_liveness",
     "fleet_stalls",
     "fleet_resources",
     "fleet_dispatch_guard",
@@ -51,13 +49,17 @@ PROVIDER_TOOLS = (
     "fleet_provider_limits",
 )
 
-#: FM-32a.4.1 kanban tools. ``fleet_boards`` is the allowlist inventory (no arguments at
+#: FM-32a.4 kanban tools. ``fleet_boards`` is the allowlist inventory (no arguments at
 #: all); ``fleet_tasks`` is board-scoped with offset paging and the 500-row cap. Neither
 #: takes the node/board/since/limit quartet: the allowlist replaces the "every board"
-#: default, and offset paging replaces opaque cursors.
+#: default, and offset paging replaces opaque cursors. ``fleet_task_detail`` names one task
+#: (board + task_id, no paging) and ``fleet_workers`` scopes open claims by board/profile
+#: with the same 500-row cap.
 KANBAN_TOOLS = (
     "fleet_boards",
     "fleet_tasks",
+    "fleet_task_detail",
+    "fleet_workers",
 )
 
 
@@ -372,6 +374,46 @@ def test_tasks_requires_board_and_caps_limit_at_500() -> None:
 def test_tasks_declares_the_offset_paging_contract() -> None:
     keys = set(_load("fleet_tasks")["x-payload-keys"])
     for key in ("has_more", "next_offset", "truncated", "dropped", "limit_clamped", "tasks"):
+        assert key in keys
+
+
+def test_task_detail_params_are_board_and_task_id_only() -> None:
+    """Detail reads one named task: no node/since/limit quartet and no paging."""
+    schema = _load("fleet_task_detail")["inputSchema"]
+    assert set(schema["properties"]) == {"board", "task_id"}
+    assert schema["required"] == ["board", "task_id"]
+    assert schema["additionalProperties"] is False
+
+
+def test_task_detail_declares_the_excerpt_and_count_contract() -> None:
+    keys = set(_load("fleet_task_detail")["x-payload-keys"])
+    for key in (
+        "task",
+        "parents",
+        "children",
+        "comment_count",
+        "event_count",
+        "body_budget_chars",
+        "tier",
+    ):
+        assert key in keys
+    # Part 3 owns comment bodies and event payloads; this tool must not advertise them.
+    assert "comments" not in keys
+    assert "events" not in keys
+
+
+def test_workers_params_are_the_kanban_scope_set() -> None:
+    """Claims are scoped by board/profile; the 500-row cap matches ``read_workers``."""
+    schema = _load("fleet_workers")["inputSchema"]
+    assert set(schema["properties"]) == {"board", "profile", "limit"}
+    assert schema["properties"]["limit"]["maximum"] == 500
+    assert schema["properties"]["limit"]["minimum"] == 1
+    assert schema["additionalProperties"] is False
+
+
+def test_workers_declares_the_liveness_caveat() -> None:
+    keys = set(_load("fleet_workers")["x-payload-keys"])
+    for key in ("boards", "claims", "runs_total", "staleness", "liveness_caveat", "tier"):
         assert key in keys
 
 

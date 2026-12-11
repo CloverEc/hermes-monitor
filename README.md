@@ -224,6 +224,8 @@ python -m hermes_fleetwatch.mcp_server --stdio --homes ~/.hermes   # same server
 | `fleet_provider_limits` | declared-unavailable limit surface: rows carry `null` plus a closed `NA_*` reason |
 | `fleet_boards` | the boards named in `boards.include`: host identity, task counts by status, last activity — a board that cannot be read keeps a coded row ([contract](docs/kanban.md)) |
 | `fleet_tasks` | one allowed board's task rows, offset-paged (default 100, hard cap 500), redacted titles, bounded by a response byte budget ([contract](docs/kanban.md)) |
+| `fleet_task_detail` | one task by id: redacted body excerpt, parent/child links, comment and event **counts** only — an unknown id is `E_NOT_FOUND`, not an empty success ([contract](docs/kanban.md)) |
+| `fleet_workers` | open task claims per board from `task_runs`, each row tagged with host/home/board and claim/heartbeat ages — a liveness caveat, never a "worker alive" verdict ([contract](docs/kanban.md)) |
 
 `fleet_findings` separates live problems from cleared ones: every finding carries `status`
 (`ongoing` / `resolved` / `indeterminate`) plus a `first_observed_ts` / `last_observed_ts`
