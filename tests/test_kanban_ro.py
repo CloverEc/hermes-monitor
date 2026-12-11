@@ -744,3 +744,95 @@ def test_snapshot_envelope_has_expected_signal(tmp_path: Path) -> None:
     assert snap["signal"] == "kanban.board"
     assert snap["read_at"] > 0
     assert snap["staleness_s"] == 0
+
+
+# ---------------------------------------------------------------------------
+# Query-time SQLite failures (review M-1): a handle that opened successfully can
+# still fail mid-SELECT. Every public reader must map that to KanbanError with the
+# §6.7 state/code pair, never leak the raw sqlite3 exception and never return an
+# empty page.
+# ---------------------------------------------------------------------------
+
+_QUERY_ENTRYPOINTS: Final = {
+    "snapshot": lambda board, cfg: read_board_snapshot(board, cfg),
+    "tasks": lambda board, cfg: list_tasks(board, limit=2, cfg=cfg),
+    "events": lambda board, cfg: list_events("t_0001", board=board, limit=2, cfg=cfg),
+    "comments": lambda board, cfg: list_comments("t_0001", board=board, limit=2, cfg=cfg),
+    "fetch": lambda board, cfg: fetch_task(board, "t_0001", cfg=cfg),
+}
+
+_QUERY_FAILURES: Final = [
+    (sqlite3.OperationalError("disk I/O error"), "E_LOCK_ABSENT_RO_FAIL", "unreachable"),
+    (sqlite3.DatabaseError("database disk image is malformed"), "E_PARSE", "unknown"),
+]
+
+
+class _SelectFailingConnection:
+    """Delegate to a real connection but fail every ``SELECT`` like a dying disk."""
+
+    def __init__(self, conn: sqlite3.Connection, error: sqlite3.Error) -> None:
+        self._conn = conn
+        self._error = error
+
+    def execute(self, sql: str, *args: object, **kwargs: object) -> Any:
+        if sql.lstrip().lower().startswith("select"):
+            raise type(self._error)(str(self._error))
+        return self._conn.execute(sql, *args, **kwargs)  # type: ignore[arg-type]
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._conn, name)
+
+
+@pytest.mark.parametrize("entry", sorted(_QUERY_ENTRYPOINTS))
+@pytest.mark.parametrize("error,code,state", _QUERY_FAILURES, ids=["io-error", "malformed"])
+def test_query_time_sqlite_error_maps_to_envelope(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    entry: str,
+    error: sqlite3.Error,
+    code: str,
+    state: str,
+) -> None:
+    from hermes_fleetwatch.core import kanban_ro as module
+
+    home = _home(tmp_path)
+    board = _board(home)
+    call = _QUERY_ENTRYPOINTS[entry]
+    original_read_db = module.read_db
+
+    def failing_read_db(path: Path, **kwargs: Any) -> Any:
+        read = original_read_db(path, **kwargs)
+        if read.ok:
+            conn: Any = read.conn
+            read.conn = _SelectFailingConnection(conn, error)  # type: ignore[assignment]
+        return read
+
+    monkeypatch.setattr(module, "read_db", failing_read_db)
+    cfg = _cfg(home)
+
+    if entry == "snapshot":
+        snap = call(board, cfg)
+        assert snap["state"] == state, snap
+        assert snap["code"] == code
+        assert snap["value"] is None
+        assert "sqlite3" in snap["reason"]
+        assert str(error) in snap["reason"]
+    else:
+        with pytest.raises(KanbanError) as caught:
+            call(board, cfg)
+        assert caught.value.code == code
+        assert caught.value.state == state
+        assert "sqlite3" in caught.value.reason
+        assert str(error) in caught.value.reason
+
+
+def test_query_guard_leaves_success_paths_unchanged(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    board = _board(home)
+    cfg = _cfg(home)
+    assert read_board_snapshot(board, cfg)["state"] == "ok"
+    assert len(list_tasks(board, limit=2, cfg=cfg).rows) == 2
+    assert list_events("t_0001", board=board, limit=5, cfg=cfg).rows
+    assert list_comments("t_0001", board=board, limit=5, cfg=cfg).rows
+    fetched = fetch_task(board, "t_0001", cfg=cfg)
+    assert fetched is not None and fetched["id"] == "t_0001"

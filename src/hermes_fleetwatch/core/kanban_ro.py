@@ -29,11 +29,18 @@ Tier choice (measured, FACT-SHEET-M3.2.md §4):
 Pagination follows DESIGN §5.9: a ``+1`` probe row decides ``has_more``, the next
 cursor anchors at the last *delivered* row, and a cursor whose anchor disappeared —
 or whose scope/filter fingerprint does not match the call — is
-``E_CURSOR_INVALID`` (never a silent reposition).
+``E_CURSOR_INVALID`` (never a silent reposition). Cursor payloads use the grammar
+``{v,k,h,b,s,a,d,f}`` (kind, home, board, task, anchor, direction, filter hash),
+a deliberate variant of the session cursor's ``{v,k,p,s,a,d,f,q}``: kanban scope is
+board+task, not profile+query, so the ``p``/``q``/``w`` fields do not apply.
 
-State/code strings stay inside :data:`hermes_fleetwatch.core.ERROR_STATES`; this
-module raises :class:`KanbanError` for a failed page and returns envelope-shaped
-dicts from :func:`read_board_snapshot`.
+Error boundaries are uniform: an open failure *and* a query-time ``sqlite3.Error``
+(a lock/I-O fault on a handle that opened, or a malformed page) are both mapped to
+:class:`KanbanError`. Lock/absence text (``database is locked``, ``disk I/O error``,
+``unable to open database file``) is ``E_LOCK_ABSENT_RO_FAIL`` (state
+``unreachable``); anything else at query time is ``E_PARSE`` (state ``unknown``),
+with the SQLite exception text quoted in the reason. A failed query is never an
+empty page and no raw ``sqlite3.Error`` escapes this module.
 """
 
 from __future__ import annotations
@@ -44,6 +51,7 @@ import json
 import sqlite3
 import tempfile
 from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Final, Literal
@@ -51,7 +59,7 @@ from typing import Any, Final, Literal
 from . import ERROR_STATES, envelope
 from .config import Config, literal_board_slugs
 from .redact import redact_text
-from .sqlite_ro import columns_of, read_db, table_has
+from .sqlite_ro import read_db
 
 __all__ = [
     "BoardRef",
@@ -268,12 +276,14 @@ def read_board_snapshot(
 ) -> dict[str, Any]:
     """Return an envelope-shaped summary of one board.
 
-    Never raises for a read fault: a missing database is ``unreachable`` /
-    ``E_NOT_FOUND``, an unreadable one is ``unreachable`` /
-    ``E_LOCK_ABSENT_RO_FAIL`` (reason quotes the SQLite error), and a schema without
-    the required tables/columns is ``unknown`` / ``E_SCHEMA_MISMATCH``. A successful
-    read of an empty board is ``empty`` with ``code=None`` — absence proven by a
-    successful read, never by a failed open.
+    Never raises for a read fault, open or query time: a missing database is
+    ``unreachable`` / ``E_NOT_FOUND``; an unreadable one, or a lock/I-O failure on a
+    handle that opened, is ``unreachable`` / ``E_LOCK_ABSENT_RO_FAIL`` (reason quotes
+    the SQLite error); any other query-time failure (e.g. a malformed page) is
+    ``unknown`` / ``E_PARSE``; and a schema without the required tables/columns is
+    ``unknown`` / ``E_SCHEMA_MISMATCH``. A successful read of an empty board is
+    ``empty`` with ``code=None`` — absence proven by a successful read, never by a
+    failed open or a failed query.
     """
     signal = KANBAN_SIGNAL_BOARD
     source = str(board.db_path)
@@ -289,7 +299,7 @@ def read_board_snapshot(
         )
 
     try:
-        with _open(board, cfg, tmp_root=tmp_root) as read:
+        with _query_open(board, cfg, tmp_root=tmp_root, action="board snapshot") as read:
             missing = _missing_schema(read.conn)
             if missing:
                 return envelope(
@@ -305,10 +315,10 @@ def read_board_snapshot(
             counts = _counts(read.conn)
             by_status = _counts_by_status(read.conn)
             tiers = {
-                "tasks": table_has(read.conn, "tasks"),
-                "task_events": table_has(read.conn, "task_events"),
-                "task_comments": table_has(read.conn, "task_comments"),
-                "task_runs": table_has(read.conn, "task_runs"),
+                "tasks": bool(_columns(read.conn, "tasks")),
+                "task_events": bool(_columns(read.conn, "task_events")),
+                "task_comments": bool(_columns(read.conn, "task_comments")),
+                "task_runs": bool(_columns(read.conn, "task_runs")),
             }
     except KanbanError as exc:
         return envelope(
@@ -390,7 +400,7 @@ def list_tasks(
     }
     fingerprint = _fingerprint(filters)
 
-    with _open(board, cfg, tmp_root=tmp_root) as read:
+    with _query_open(board, cfg, tmp_root=tmp_root, action="list tasks") as read:
         columns = _require_schema(read.conn, "tasks", _REQUIRED_SCHEMA["tasks"])
         available = set(columns)
         select_parts: list[str] = []
@@ -493,7 +503,7 @@ def fetch_task(
     if not isinstance(task_id, str) or not task_id:
         raise ValueError("task_id must be a non-empty string")
     cap = _positive_int(max_chars, "max_chars")
-    with _open(board, cfg, tmp_root=tmp_root) as read:
+    with _query_open(board, cfg, tmp_root=tmp_root, action="fetch task") as read:
         columns = _require_schema(read.conn, "tasks", _REQUIRED_SCHEMA["tasks"])
         available = set(columns)
         base = [name if name in available else f"NULL AS {name}" for name in _TASK_LIST_COLUMNS]
@@ -614,7 +624,7 @@ def _list_child_rows(
         "task": task,
     }
     fingerprint = _fingerprint(filters)
-    with _open(board, cfg, tmp_root=tmp_root) as read:
+    with _query_open(board, cfg, tmp_root=tmp_root, action=f"list {kind}") as read:
         columns = _require_schema(read.conn, table, _REQUIRED_SCHEMA[table])
         available = set(columns)
         anchor = _decode_cursor(
@@ -891,10 +901,22 @@ def _assert_child_anchor(conn: sqlite3.Connection, table: str, row_id: int, task
 # ---------------------------------------------------------------------------
 
 
+def _columns(conn: sqlite3.Connection, table: str) -> list[str]:
+    """Return a table's column names; an absent table yields ``[]``.
+
+    Unlike :func:`sqlite_ro.columns_of` this deliberately does **not** swallow
+    ``sqlite3.Error``: inside :func:`_query_open` a read fault here must map to the
+    envelope (lock/I-O → ``E_LOCK_ABSENT_RO_FAIL``, otherwise ``E_PARSE``) instead
+    of masquerading as ``E_SCHEMA_MISMATCH``.
+    """
+    rows = conn.execute("SELECT name FROM pragma_table_info(?)", (table,)).fetchall()
+    return [str(row[0]) for row in rows]
+
+
 def _missing_schema(conn: sqlite3.Connection) -> list[str]:
     missing: list[str] = []
     for table, columns in _REQUIRED_SCHEMA.items():
-        present = set(columns_of(conn, table))
+        present = set(_columns(conn, table))
         if not present:
             missing.append(table)
             continue
@@ -905,7 +927,7 @@ def _missing_schema(conn: sqlite3.Connection) -> list[str]:
 
 
 def _require_schema(conn: sqlite3.Connection, table: str, columns: Sequence[str]) -> list[str]:
-    present = columns_of(conn, table)
+    present = _columns(conn, table)
     if not present:
         raise KanbanError("E_SCHEMA_MISMATCH", f"board has no {table} table")
     absent = [column for column in columns if column not in present]
@@ -971,6 +993,51 @@ def _is_lock_text(reason: str) -> bool:
         needle in lowered
         for needle in ("database is locked", "disk i/o error", "unable to open database file")
     )
+
+
+@contextmanager
+def _query_open(
+    board: BoardRef,
+    cfg: Config | None,
+    *,
+    tmp_root: str | Path | None,
+    action: str,
+) -> Iterator[Any]:
+    """Open one board and map every ``sqlite3.Error`` to :class:`KanbanError`.
+
+    Yields the underlying :class:`sqlite_ro.SqliteRead` (``_OpenBoard.__enter__``'s
+    value), not the wrapper, hence ``Any``.
+
+    This is the single boundary for the whole call: connection open, schema probes,
+    watermark/count queries, anchor asserts, page SELECTs and ``close()`` all run
+    inside it. A handle can open successfully and still fail mid-read (``disk I/O
+    error`` on a dying disk, ``database disk image is malformed`` on a torn page);
+    those must obey the same §6.7 envelope contract as an open failure rather than
+    escaping raw to the MCP layer. Cursor errors (`KanbanError`) pass through
+    unchanged.
+    """
+    try:
+        with _open(board, cfg, tmp_root=tmp_root) as read:
+            yield read
+    except KanbanError:
+        raise
+    except sqlite3.Error as exc:
+        raise _query_error(exc, action) from exc
+
+
+def _query_error(exc: sqlite3.Error, action: str) -> KanbanError:
+    """Map a query-time SQLite failure to the envelope's state/code pair.
+
+    Lock-class text keeps the measured lock/absence bucket
+    (``E_LOCK_ABSENT_RO_FAIL`` → ``unreachable``). Everything else — a malformed
+    page, a corruption report, an unexpected operational fault — is the generic
+    ``E_PARSE`` bucket (``unknown``), the same choice the gateway readers make for
+    unreadable content; there is no more specific existing code, and inventing one
+    would widen :data:`ERROR_STATES`. The SQLite exception text is always quoted in
+    the reason so the operator can tell the cases apart.
+    """
+    code = "E_LOCK_ABSENT_RO_FAIL" if _is_lock_text(str(exc)) else "E_PARSE"
+    return KanbanError(code, f"{action} failed: sqlite3 {type(exc).__name__}: {exc}")
 
 
 def _counts(conn: sqlite3.Connection) -> dict[str, int]:
