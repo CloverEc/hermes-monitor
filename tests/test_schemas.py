@@ -59,6 +59,8 @@ KANBAN_TOOLS = (
     "fleet_boards",
     "fleet_tasks",
     "fleet_task_detail",
+    "fleet_task_comments",
+    "fleet_task_events",
     "fleet_workers",
 )
 

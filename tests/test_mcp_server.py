@@ -13,6 +13,7 @@ real ``call_tool`` round-trip over memory streams, no sockets, no subprocess.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
 import re
@@ -117,7 +118,7 @@ def _list_tools(cfg: Config) -> list[Any]:
 
 
 def test_advertises_exactly_the_published_tools(cfg: Config) -> None:
-    assert len(TOOL_NAMES) == 15
+    assert len(TOOL_NAMES) == 17
     assert [tool.name for tool in _list_tools(cfg)] == list(TOOL_NAMES)
 
 
@@ -1217,7 +1218,14 @@ def _kanban(home: Home, slug: str, rows: list[tuple[Any, ...]] = ()) -> Path:
     return path
 
 
-def _wal_kanban(home: Home, slug: str, rows: list[tuple[Any, ...]] = ()) -> Path:
+def _wal_kanban(
+    home: Home,
+    slug: str,
+    rows: list[tuple[Any, ...]] = (),
+    *,
+    comments: list[tuple[Any, ...]] | tuple[()] = (),
+    events: list[tuple[Any, ...]] | tuple[()] = (),
+) -> Path:
     """A board with an uncheckpointed ``-wal`` and no ``-shm``, as a crashed writer leaves it.
 
     The db + ``-wal`` are staged while a writer holds them; closing the writer removes
@@ -1239,6 +1247,7 @@ def _wal_kanban(home: Home, slug: str, rows: list[tuple[Any, ...]] = ()) -> Path
             " created_at, last_heartbeat_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             rows,
         )
+        _insert_children(con, comments=comments, events=events)
         con.commit()
         shutil.copy2(path, stage / "kanban.db")
         shutil.copy2(path.with_name("kanban.db-wal"), stage / "kanban.db-wal")
@@ -1250,6 +1259,49 @@ def _wal_kanban(home: Home, slug: str, rows: list[tuple[Any, ...]] = ()) -> Path
     assert (path.parent / "kanban.db-wal").exists()
     assert not (path.parent / "kanban.db-shm").exists()
     return path
+
+
+def _insert_children(
+    con: sqlite3.Connection,
+    *,
+    comments: list[tuple[Any, ...]] | tuple[()] = (),
+    events: list[tuple[Any, ...]] | tuple[()] = (),
+) -> None:
+    """Seed ``task_comments``/``task_events`` on an open board connection (FM-32a.4.3)."""
+    con.executemany(
+        "INSERT INTO task_comments (task_id, author, body, created_at) VALUES (?, ?, ?, ?)",
+        comments,
+    )
+    con.executemany(
+        "INSERT INTO task_events (task_id, kind, created_at, payload, run_id)"
+        " VALUES (?, ?, ?, ?, ?)",
+        events,
+    )
+
+
+def _child_rows(
+    home: Home,
+    slug: str,
+    *,
+    comments: list[tuple[Any, ...]] | tuple[()] = (),
+    events: list[tuple[Any, ...]] | tuple[()] = (),
+) -> None:
+    con = sqlite3.connect(_board_db(home, slug))
+    try:
+        _insert_children(con, comments=comments, events=events)
+        con.commit()
+    finally:
+        con.close()
+
+
+def _dir_digest(path: Path) -> str:
+    """sha256 over every file in a board directory, names included, in name order."""
+    digest = hashlib.sha256()
+    for entry in sorted(path.iterdir()):
+        if entry.is_file():
+            digest.update(entry.name.encode("utf-8"))
+            digest.update(entry.read_bytes())
+    return digest.hexdigest()
 
 
 def _task(row: int, title: str | None = None, *, status: str = "running") -> tuple[Any, ...]:
@@ -1272,7 +1324,7 @@ def _kanban_cfg(home: Home, include: list[str], **kanban: Any) -> Config:
 
 
 def test_kanban_tools_are_advertised_over_stdio_and_http(cfg: Config) -> None:
-    """One registry, two transports: the HTTP handshake must advertise the same 15 tools."""
+    """One registry, two transports: the HTTP handshake must advertise the same 17 tools."""
     server = server_mod.build_server(cfg, host="127.0.0.1", port=8765)
     app = server.streamable_http_app()
 
@@ -2124,6 +2176,8 @@ def test_boards_duplicate_homes_first_home_without_db_is_not_found_and_hides_cou
     for name, args in (
         ("fleet_tasks", {"board": "alpha"}),
         ("fleet_task_detail", {"board": "alpha", "task_id": "t1"}),
+        ("fleet_task_comments", {"board": "alpha", "task_id": "t1"}),
+        ("fleet_task_events", {"board": "alpha", "task_id": "t1"}),
     ):
         _, ambiguous, _ = _call(cfg, name, args, tmp_path)
         assert ambiguous["code"] == "E_KANBAN_SCOPE_AMBIGUOUS", name
@@ -2139,3 +2193,306 @@ def test_boards_duplicate_homes_first_home_without_db_is_not_found_and_hides_cou
     assert all(entry["duplicate_homes"] is True for entry in entries)
     assert workers["state"] == "unreachable"
     assert workers["code"] == "E_NOT_FOUND"
+
+
+# --- kanban: fleet_task_comments / fleet_task_events (FM-32a.4.3) -------------------
+#
+# Same synthetic-home discipline. The fixtures carry genuinely sensitive strings through
+# both tools because the privacy contract is the point: bodies are OFF by default, and an
+# opted-in excerpt must come back redacted and capped, never raw.
+
+PEM_SECRET = "-----BEGIN RSA PRIVATE KEY-----\n" + "MIIEow" * 40 + "\n-----END RSA PRIVATE KEY-----"
+BEARER_SECRET = "Authorization: Bearer abcdef0123456789abcdef0123456789"
+GHP_SECRET = "ghp_" + "d" * 36
+SENSITIVE_BODY = f"{PEM_SECRET}\n{BEARER_SECRET}\ntoken {GHP_SECRET}"
+
+
+def test_comments_default_emits_no_body_text_at_all(home: Home, tmp_path: Path) -> None:
+    """include_body defaults to false: metadata only, and the wire carries no secret."""
+    _kanban(home, "alpha", [_task(1)])
+    _child_rows(home, "alpha", comments=[("t1", "alice", SENSITIVE_BODY, 1700000100)])
+    cfg = _kanban_cfg(home, ["alpha"])
+    _, payload, _ = _call(cfg, "fleet_task_comments", {"board": "alpha", "task_id": "t1"}, tmp_path)
+    assert payload["signal"] == "kanban.task_comments"
+    assert payload["state"] == "ok"
+    value = payload["value"]
+    assert value["include_body"] is False
+    assert value["count"] == value["total"] == 1
+    row = value["comments"][0]
+    assert set(row) == {"id", "author", "created_at", "chars", "has_body"}
+    assert row["author"] == "alice"
+    assert row["has_body"] is True
+    assert row["chars"] > 0
+    wire = json.dumps(payload, default=str)
+    for fragment in ("BEGIN RSA PRIVATE KEY", "Bearer abcdef", GHP_SECRET):
+        assert fragment not in wire
+
+
+def test_comments_include_body_redacts_and_clips_an_opt_in_excerpt(
+    home: Home, tmp_path: Path
+) -> None:
+    _kanban(home, "alpha", [_task(1)])
+    _child_rows(
+        home, "alpha", comments=[("t1", "alice", SENSITIVE_BODY + "\n" + "y" * 3000, 1700000100)]
+    )
+    cfg = _kanban_cfg(home, ["alpha"])
+    _, payload, _ = _call(
+        cfg,
+        "fleet_task_comments",
+        {"board": "alpha", "task_id": "t1", "include_body": True},
+        tmp_path,
+    )
+    value = payload["value"]
+    assert value["include_body"] is True
+    assert value["body_budget_chars"] == 2000
+    row = value["comments"][0]
+    assert "BEGIN RSA PRIVATE KEY" not in row["body"]
+    assert "Bearer abcdef" not in row["body"]
+    assert GHP_SECRET not in row["body"]
+    assert "REDACTED" in row["body"]
+    assert row["body_truncated"] is True
+    assert len(row["body"]) == 2000
+    assert row["chars"] > 3000
+    assert GHP_SECRET not in json.dumps(payload, default=str)
+
+
+def test_comments_empty_task_is_empty_with_a_reason_naming_the_task(
+    home: Home, tmp_path: Path
+) -> None:
+    _kanban(home, "alpha", [_task(1)])
+    cfg = _kanban_cfg(home, ["alpha"])
+    _, payload, _ = _call(cfg, "fleet_task_comments", {"board": "alpha", "task_id": "t1"}, tmp_path)
+    assert payload["state"] == "empty"
+    assert payload["code"] is None
+    assert "t1" in payload["reason"]
+    assert "none" in payload["reason"]
+    assert payload["value"]["comments"] == []
+    assert payload["value"]["count"] == payload["value"]["total"] == 0
+
+
+def test_comments_unknown_task_board_policy_and_unreadable_are_distinct(
+    home: Home, tmp_path: Path
+) -> None:
+    _kanban(home, "alpha", [_task(1)])
+    _kanban(home, "outside", [_task(1)])
+    cfg = _kanban_cfg(home, ["alpha"])
+    _, missing, _ = _call(
+        cfg, "fleet_task_comments", {"board": "alpha", "task_id": "t_nope"}, tmp_path
+    )
+    assert missing["state"] == "unreachable"
+    assert missing["code"] == "E_NOT_FOUND"
+    assert "t_nope" in missing["reason"]
+    assert "does not exist" in missing["reason"]
+
+    _, denied, _ = _call(
+        cfg, "fleet_task_comments", {"board": "outside", "task_id": "t1"}, tmp_path
+    )
+    _, detail_denied, _ = _call(
+        cfg, "fleet_task_detail", {"board": "outside", "task_id": "t1"}, tmp_path
+    )
+    assert denied["code"] == "E_FORBIDDEN"
+    assert denied["reason"].replace("'outside'", "'X'") == detail_denied["reason"].replace(
+        "'outside'", "'X'"
+    )
+    assert "not allowed by board policy" in denied["reason"]
+    assert denied["value"]["comments"] == []
+
+    broken = _board_db(home, "beta")
+    broken.parent.mkdir(parents=True)
+    broken.write_bytes(b"still not sqlite")
+    cfg_beta = _kanban_cfg(home, ["alpha", "beta"])
+    _, unreadable, _ = _call(
+        cfg_beta, "fleet_task_comments", {"board": "beta", "task_id": "t1"}, tmp_path
+    )
+    assert unreadable["state"] == "unreachable"
+    assert unreadable["code"] == "E_UNAVAILABLE"
+
+
+def test_comments_newest_first_since_filter_and_limit_truncation(
+    home: Home, tmp_path: Path
+) -> None:
+    _kanban(home, "alpha", [_task(1)])
+    _child_rows(
+        home,
+        "alpha",
+        comments=[
+            ("t1", "alice", "oldest", 1700001000),
+            ("t1", "bob", "middle", 1700001010),
+            ("t1", "carol", "newest", 1700001020),
+        ],
+    )
+    cfg = _kanban_cfg(home, ["alpha"])
+    _, payload, _ = _call(cfg, "fleet_task_comments", {"board": "alpha", "task_id": "t1"}, tmp_path)
+    rows = payload["value"]["comments"]
+    assert [row["author"] for row in rows] == ["carol", "bob", "alice"]
+    assert [row["created_at"] for row in rows] == [1700001020, 1700001010, 1700001000]
+
+    _, filtered, _ = _call(
+        cfg,
+        "fleet_task_comments",
+        {"board": "alpha", "task_id": "t1", "since": 1700001015},
+        tmp_path,
+    )
+    assert [row["created_at"] for row in filtered["value"]["comments"]] == [1700001020]
+    assert filtered["value"]["total"] == 1
+
+    _, limited, _ = _call(
+        cfg, "fleet_task_comments", {"board": "alpha", "task_id": "t1", "limit": 2}, tmp_path
+    )
+    assert [row["author"] for row in limited["value"]["comments"]] == ["carol", "bob"]
+    assert limited["value"]["total"] == 3
+    assert limited["value"]["dropped"] == 1
+    assert limited["value"]["truncated"] is True
+    assert limited["code"] == "E_KANBAN_LIMIT_TRUNCATED"
+
+    _, bad_limit, _ = _call(
+        cfg, "fleet_task_comments", {"board": "alpha", "task_id": "t1", "limit": 0}, tmp_path
+    )
+    assert bad_limit["code"] == "E_PARSE"
+
+
+def test_comments_byte_budget_withholds_bodies_before_dropping_rows(
+    home: Home, tmp_path: Path
+) -> None:
+    _kanban(home, "alpha", [_task(1)])
+    comments = [
+        ("t1", f"author{index}", f"row {index} " + "z" * 4000, 1700001000 + index)
+        for index in range(40)
+    ]
+    _child_rows(home, "alpha", comments=comments)
+    cfg = _kanban_cfg(home, ["alpha"])
+    _, payload, _ = _call(
+        cfg,
+        "fleet_task_comments",
+        {"board": "alpha", "task_id": "t1", "include_body": True, "limit": 100},
+        tmp_path,
+    )
+    value = payload["value"]
+    assert payload["state"] == "ok"
+    assert payload["code"] == "E_KANBAN_LIMIT_TRUNCATED"
+    assert value["bodies_withheld"] is True
+    assert value["include_body"] is True
+    assert value["count"] == value["total"] == 40
+    assert value["dropped"] == 0
+    assert value["truncated"] is True
+    assert all(row["body"] is None and row["body_omitted"] is True for row in value["comments"])
+    assert "body excerpts were withheld" in payload["reason"]
+    assert "z" * 50 not in json.dumps(payload, default=str)
+    size = len(json.dumps(payload, separators=(",", ":"), default=str).encode("utf-8"))
+    assert size < 65536
+
+
+def test_events_reduce_payload_to_redacted_scalars_and_never_the_blob(
+    home: Home, tmp_path: Path
+) -> None:
+    _kanban(home, "alpha", [_task(1)])
+    payload_text = json.dumps(
+        {
+            "status": "done",
+            "by": "alice",
+            "exit_code": 0,
+            "summary": "failed with " + GHP_SECRET,
+            "worker_output": "blob " + "q" * 5000,
+            "worker_lost": {"reason": "nested"},
+            "parents": ["t1"],
+        }
+    )
+    _child_rows(
+        home,
+        "alpha",
+        events=[
+            ("t1", "commented", 1700002000, payload_text, 7),
+            ("t1", "heartbeat", 1700002010, None, None),
+            ("t1", "weird", 1700002020, "not json", None),
+        ],
+    )
+    cfg = _kanban_cfg(home, ["alpha"])
+    _, payload, _ = _call(cfg, "fleet_task_events", {"board": "alpha", "task_id": "t1"}, tmp_path)
+    assert payload["signal"] == "kanban.task_events"
+    assert payload["state"] == "ok"
+    rows = payload["value"]["events"]
+    assert [row["type"] for row in rows] == ["weird", "heartbeat", "commented"]
+    assert [row["id"] for row in rows] == sorted((row["id"] for row in rows), reverse=True)
+
+    odd, beat, rich = rows
+    assert odd["payload"] is None
+    assert odd["payload_present"] is True
+    assert odd["payload_omitted"] == 1
+    assert beat["payload"] is None
+    assert beat["payload_present"] is False
+    assert beat["payload_omitted"] == 0
+    assert set(rich["payload"]) == {"status", "by", "exit_code", "summary"}
+    assert rich["payload"]["status"] == "done"
+    assert rich["payload"]["exit_code"] == 0
+    assert rich["actor"] == "alice"
+    assert int(rich["run_id"]) == 7
+    assert rich["task_id"] == "t1"
+    assert rich["payload_omitted"] == 3
+    assert rich["payload_truncated"] is False
+    wire = json.dumps(payload, default=str)
+    assert GHP_SECRET not in wire
+    assert "q" * 50 not in wire
+    assert "nested" not in wire
+
+
+def test_events_since_task_scope_empty_board_and_unknown_task(home: Home, tmp_path: Path) -> None:
+    _kanban(home, "alpha", [_task(1), _task(2)])
+    _child_rows(
+        home,
+        "alpha",
+        events=[
+            ("t1", "created", 1700003000, json.dumps({"status": "queued"}), None),
+            ("t1", "claimed", 1700003010, json.dumps({"by": "alice"}), None),
+            ("t2", "created", 1700003020, json.dumps({"status": "queued"}), None),
+        ],
+    )
+    cfg = _kanban_cfg(home, ["alpha"])
+    _, scoped, _ = _call(
+        cfg, "fleet_task_events", {"board": "alpha", "task_id": "t1", "since": 1700003005}, tmp_path
+    )
+    assert [row["type"] for row in scoped["value"]["events"]] == ["claimed"]
+    assert scoped["value"]["total"] == 1
+
+    _, whole, _ = _call(cfg, "fleet_task_events", {"board": "alpha"}, tmp_path)
+    assert [row["type"] for row in whole["value"]["events"]] == ["created", "claimed", "created"]
+    assert whole["value"]["total"] == 3
+
+    _kanban(home, "beta", [_task(3)])
+    cfg_beta = _kanban_cfg(home, ["alpha", "beta"])
+    _, empty, _ = _call(cfg_beta, "fleet_task_events", {"board": "beta"}, tmp_path)
+    assert empty["state"] == "empty"
+    assert empty["code"] is None
+    assert "records no events" in empty["reason"]
+
+    _, missing, _ = _call(
+        cfg, "fleet_task_events", {"board": "alpha", "task_id": "t_nope"}, tmp_path
+    )
+    assert missing["code"] == "E_NOT_FOUND"
+    assert "does not exist" in missing["reason"]
+
+
+def test_comments_and_events_read_the_private_copy_and_never_touch_the_board(
+    home: Home, tmp_path: Path
+) -> None:
+    """A crashed-writer ``-wal`` board: copy tier, no ``-shm``, directory hash unchanged."""
+    path = _wal_kanban(
+        home,
+        "alpha",
+        [_task(1)],
+        comments=[("t1", "alice", "private body", 1700004000)],
+        events=[("t1", "created", 1700004000, json.dumps({"status": "queued"}), None)],
+    )
+    board_dir = path.parent
+    before = _dir_digest(board_dir)
+    names = sorted(entry.name for entry in board_dir.iterdir())
+    cfg = _kanban_cfg(home, ["alpha"])
+
+    _, comments, _ = _call(
+        cfg, "fleet_task_comments", {"board": "alpha", "task_id": "t1"}, tmp_path
+    )
+    _, events, _ = _call(cfg, "fleet_task_events", {"board": "alpha", "task_id": "t1"}, tmp_path)
+    assert comments["value"]["tier"] == events["value"]["tier"] == "copy"
+    assert comments["value"]["count"] == events["value"]["count"] == 1
+    assert not (board_dir / "kanban.db-shm").exists()
+    assert sorted(entry.name for entry in board_dir.iterdir()) == names
+    assert _dir_digest(board_dir) == before
