@@ -282,8 +282,9 @@ def discover_boards(cfg: Config) -> list[BoardRef]:
     yields one reference with ``db_present=False`` so the caller can answer
     ``E_NOT_FOUND`` for that board instead of silently dropping it. Blue-green style
     duplicates across homes produce one reference per home that actually has the
-    directory; the tool layer refuses to guess when the caller omitted ``home``
-    (``E_KANBAN_SCOPE_AMBIGUOUS``).
+    directory; ``fleet_tasks`` refuses to guess when a slug resolves more than once
+    (``E_KANBAN_SCOPE_AMBIGUOUS``) while ``fleet_boards`` lists the slug once, under the
+    first home that resolved it, flagged ``duplicate_homes``.
 
     Entries must be literal slugs: fnmatch patterns, absolute paths and ``..`` raise
     :class:`hermes_fleetwatch.core.config.ConfigError` (the snapshot keeps fnmatch

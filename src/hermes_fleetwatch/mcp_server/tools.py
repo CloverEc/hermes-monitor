@@ -857,6 +857,17 @@ def kanban_boards_document(
     ``state="unreachable"`` and a code; the envelope then carries the worst state and the
     matching code. An unreachable fleet therefore never serializes as ``boards: []`` —
     absence is only ever proven by a successful read (missing ≠ empty).
+
+    A row whose read did not succeed carries ``task_count``/``counts_by_status``/
+    ``last_activity_at`` as ``null``, never as ``0``/``{}``: an unread board's inventory is
+    unknown, and a zero would be indistinguishable from a board that was read and is
+    genuinely empty. Counts exist exactly when the snapshot produced a value.
+
+    A board slug that resolves under more than one included home is listed **once**, under
+    the first home in ``cfg.homes`` order that holds it, with ``duplicate_homes: true``.
+    ``fleet_tasks`` refuses the same case with ``E_KANBAN_SCOPE_AMBIGUOUS`` instead of
+    guessing; the inventory must not hide a board just because its scope is ambiguous, so
+    the two policies are complementary rather than contradictory.
     """
     if not cfg.kanban.enabled:
         return envelope(
@@ -870,11 +881,28 @@ def kanban_boards_document(
 
     refs = discover_boards(cfg)
     stamp = _now(read_at)
-    rows: list[dict[str, Any]] = []
+    # Duplicate homes (F6): one slug can resolve under several included homes. Keep the
+    # first resolved home — the first entry of ``cfg.homes`` that holds the board — flag
+    # the row, and never emit the same board twice.
+    homes_per_slug: dict[str, int] = {}
     for ref in refs:
+        homes_per_slug[ref.slug] = homes_per_slug.get(ref.slug, 0) + 1
+    rows: list[dict[str, Any]] = []
+    seen_slugs: set[str] = set()
+    for ref in refs:
+        if ref.slug in seen_slugs:
+            continue
+        seen_slugs.add(ref.slug)
         snapshot = read_board_snapshot(ref, cfg, tmp_root=tmp_root, read_at=stamp, prefer="copy")
         value = snapshot.get("value")
-        payload = value if isinstance(value, dict) else {}
+        # A row's counts exist exactly when the snapshot produced a value. An unreadable
+        # board (E_NOT_FOUND/E_UNAVAILABLE/E_SCHEMA_MISMATCH…) has no counts at all, so
+        # they stay ``null``: "not read" must never serialize as a genuine zero.
+        payload = value if isinstance(value, dict) else None
+        counts_by_status = payload.get("counts_by_status") if payload is not None else None
+        task_count = (payload.get("counts") or {}).get("tasks") if payload is not None else None
+        last_activity_at = payload.get("last_activity_at") if payload is not None else None
+        tier = payload.get("tier") if payload is not None else None
         identity = node_id(ref.home).get("value") or {}
         row_code = snapshot.get("code")
         row_reason = snapshot.get("reason") or None
@@ -898,10 +926,11 @@ def kanban_boards_document(
                 "state": snapshot.get("state"),
                 "code": row_code,
                 "reason": row_reason,
-                "counts_by_status": payload.get("counts_by_status", {}),
-                "task_count": (payload.get("counts") or {}).get("tasks", 0),
-                "last_activity_at": payload.get("last_activity_at"),
-                "tier": payload.get("tier"),
+                "counts_by_status": counts_by_status,
+                "task_count": task_count,
+                "last_activity_at": last_activity_at,
+                "duplicate_homes": homes_per_slug.get(ref.slug, 1) > 1,
+                "tier": tier,
             }
         )
 
@@ -932,7 +961,7 @@ def kanban_boards_document(
     value = {
         "boards": kept,
         "count": len(kept),
-        "allowlist": [ref.slug for ref in refs],
+        "allowlist": list(dict.fromkeys(ref.slug for ref in refs)),
         "truncated": dropped > 0,
         "dropped": dropped,
     }

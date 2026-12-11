@@ -1434,6 +1434,48 @@ def test_tasks_byte_budget_drops_the_tail(home: Home, tmp_path: Path) -> None:
     assert value["next_offset"] == value["count"]
 
 
+def test_tasks_byte_budget_pages_to_completion_without_dupes_or_skips(
+    home: Home, tmp_path: Path
+) -> None:
+    """Drive the 65,536-byte budget to completion: every task delivered exactly once."""
+    total = 600
+    long_title = "x" * 300
+    _kanban(home, "alpha", [_task(row, long_title) for row in range(1, total + 1)])
+    cfg = _kanban_cfg(home, ["alpha"])
+    seen: list[str] = []
+    offset = 0
+    pages = 0
+    while True:
+        is_error, payload, _ = _call(
+            cfg, "fleet_tasks", {"board": "alpha", "limit": 500, "offset": offset}, tmp_path
+        )
+        assert is_error is False
+        value = payload["value"]
+        assert payload["state"] == "ok"
+        assert value["offset"] == offset
+        ids = [row["id"] for row in value["tasks"]]
+        # The first row of a page is always kept, so every page must make progress.
+        assert ids, "a budgeted page must still deliver at least one row"
+        pages += 1
+        assert pages < 20, "pagination must terminate long before this"
+        if pages == 1:
+            assert payload["code"] == "E_KANBAN_LIMIT_TRUNCATED"
+            assert value["dropped"] > 0
+        seen.extend(ids)
+        if not value["has_more"]:
+            assert value["next_offset"] is None
+            assert value["truncated"] is False
+            assert value["dropped"] == 0
+            assert payload["code"] is None
+            break
+        assert value["next_offset"] == offset + len(ids)
+        offset = value["next_offset"]
+    assert pages > 1, "the fixture must exceed one 64 KiB page"
+    assert len(seen) == total
+    assert len(set(seen)) == total
+    assert seen == [f"t{row}" for row in range(total, 0, -1)]
+
+
 def test_kanban_tools_report_disabled_rather_than_empty(home: Home, tmp_path: Path) -> None:
     cfg = _kanban_cfg(home, ["alpha"], enabled=False)
     _, boards, _ = _call(cfg, "fleet_boards", {}, tmp_path)
@@ -1456,6 +1498,40 @@ def test_boards_reports_an_unreadable_database_as_unavailable(home: Home, tmp_pa
     assert board["code"] == "E_UNAVAILABLE"
     assert payload["state"] == "unreachable"
     assert payload["code"] == "E_UNAVAILABLE"
+
+
+def test_boards_unreadable_rows_report_null_counts_never_zero(home: Home, tmp_path: Path) -> None:
+    """missing != empty in the numbers too: an unread row's counts are null, not 0/{}."""
+    _kanban(home, "alpha", [_task(1), _task(2, status="done")])
+    broken = home.root / "kanban" / "boards" / "broken" / "kanban.db"
+    broken.parent.mkdir(parents=True)
+    broken.write_bytes(b"not a sqlite database either")
+    cfg = _kanban_cfg(home, ["alpha", "ghost", "broken"])
+    is_error, payload, _ = _call(cfg, "fleet_boards", {}, tmp_path)
+    assert is_error is False
+    rows = {row["board"]: row for row in payload["value"]["boards"]}
+    assert set(rows) == {"alpha", "ghost", "broken"}
+
+    healthy = rows["alpha"]
+    assert healthy["state"] == "ok"
+    assert healthy["counts_by_status"] == {"done": 1, "running": 1}
+    assert healthy["task_count"] == 2
+    assert healthy["last_activity_at"] == BASE + 2
+    assert healthy["duplicate_homes"] is False
+
+    for slug, code in (("ghost", "E_NOT_FOUND"), ("broken", "E_UNAVAILABLE")):
+        row = rows[slug]
+        assert row["state"] == "unreachable"
+        assert row["code"] == code
+        assert row["task_count"] is None, f"{slug}: an unread board has no task count"
+        assert row["task_count"] != 0
+        assert row["counts_by_status"] is None, f"{slug}: an unread board has no status counts"
+        assert row["counts_by_status"] != {}
+        assert row["last_activity_at"] is None
+        assert row["tier"] is None
+    # The envelope still reports the worst row, and its code is the row's code.
+    assert payload["state"] == "unreachable"
+    assert payload["code"] in {"E_NOT_FOUND", "E_UNAVAILABLE"}
 
 
 def test_tasks_reports_an_unreadable_database_as_unavailable(home: Home, tmp_path: Path) -> None:
@@ -1535,6 +1611,65 @@ def test_tasks_reads_a_wal_active_board_through_the_copy_tier(home: Home, tmp_pa
     assert [row["id"] for row in payload["value"]["tasks"]] == ["t2", "t1"]
     assert not (path.parent / "kanban.db-shm").exists()
     assert (path.parent / "kanban.db-wal").exists()
+
+
+def test_boards_lists_a_duplicate_slug_once_under_the_first_home(
+    home: Home, tmp_path: Path
+) -> None:
+    """Same slug under two homes: fleet_boards lists it once and flags it; tasks refuses."""
+    first = home
+    second = Home(tmp_path / "second")
+    _kanban(first, "alpha", [_task(1)])
+    _kanban(second, "alpha", [_task(2)])
+    include = ["alpha"]
+
+    def run(homes: list[Home]) -> dict[str, Any]:
+        cfg = Config.from_mapping(
+            {"homes": [str(item.root) for item in homes], "boards": {"include": include}}
+        )
+        _, payload, _ = _call(cfg, "fleet_boards", {}, tmp_path)
+        return payload
+
+    payload = run([first, second])
+    assert payload["state"] == "ok"
+    value = payload["value"]
+    assert value["allowlist"] == ["alpha"]
+    assert value["count"] == 1
+    assert [row["board"] for row in value["boards"]] == ["alpha"]
+    row = value["boards"][0]
+    assert row["home"] == str(first.root)
+    assert row["duplicate_homes"] is True
+    assert row["state"] == "ok"
+    assert row["task_count"] == 1
+
+    # Resolution follows cfg.homes order, not the order boards were created in.
+    swapped = run([second, first])["value"]["boards"][0]
+    assert swapped["home"] == str(second.root)
+    assert swapped["duplicate_homes"] is True
+    assert swapped["task_count"] == 1
+
+    # The complementary policy: the task read refuses to choose between the two homes.
+    cfg = Config.from_mapping(
+        {"homes": [str(first.root), str(second.root)], "boards": {"include": include}}
+    )
+    _, tasks, _ = _call(cfg, "fleet_tasks", {"board": "alpha"}, tmp_path)
+    assert tasks["state"] == "unknown"
+    assert tasks["code"] == "E_KANBAN_SCOPE_AMBIGUOUS"
+    assert tasks["value"]["tasks"] == []
+
+    # A board that exists under exactly one home is not flagged.
+    _kanban(second, "beta", [_task(3)])
+    cfg = Config.from_mapping(
+        {
+            "homes": [str(first.root), str(second.root)],
+            "boards": {"include": ["alpha", "beta"]},
+        }
+    )
+    _, mixed, _ = _call(cfg, "fleet_boards", {}, tmp_path)
+    by_board = {row["board"]: row for row in mixed["value"]["boards"]}
+    assert by_board["alpha"]["duplicate_homes"] is True
+    assert by_board["beta"]["duplicate_homes"] is False
+    assert by_board["beta"]["home"] == str(second.root)
 
 
 def test_excluded_and_unknown_boards_share_one_forbidden_wording(
