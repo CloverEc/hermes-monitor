@@ -409,12 +409,22 @@ belongs to the entry that changed it; earlier, still-correct counts stay as reco
   rows are still visible, at worst one checkpoint behind. An allowlist of boards that all
   exist and are all empty reports `state="ok"` with one `state="empty"` row per board, and an
   excluded board is refused with one policy wording that does not blame `boards.include`.
+  A row whose read did not succeed reports `task_count`, `counts_by_status` and
+  `last_activity_at` as `null` rather than `0`/`{}`, so "could not look" cannot be mistaken
+  for "genuinely empty"; a slug that resolves under more than one home is listed once, under
+  the first home in `cfg.homes` order, flagged `duplicate_homes` (while `fleet_tasks`
+  continues to refuse the case with `E_KANBAN_SCOPE_AMBIGUOUS`); the published envelope
+  `code` enum now lists all 33 `ERROR_CODES` instead of a stale 12 (additive, so
+  `schema_version` stays 1); and the byte-budget test walks a >64 KiB board to completion,
+  asserting every task arrives exactly once.
   `docs/kanban.md` is new; `README.md` and `docs/chatgpt-connect.md` gained a row each for
-  both tools. Tests: 1085 passed (at this commit), adding the first HTTP `tools/list` parity
+  both tools. Tests: 1090 passed (at this commit), adding the first HTTP `tools/list` parity
   check, allowlist/exclude/forbidden/not-found/unavailable/disabled cases, an allowlist whose
   boards all exist and are all empty (a row, not "no board read"), the copy-tier read of a
   WAL-active board with no `-shm` created beside it, offset paging, the limit clamp and the
-  byte-budget drop, plus schema-shape assertions.
+  byte-budget drop, a full budget-bounded pagination walk with no duplicates or skips, null
+  counts for unread rows, a synthetic two-home duplicate fixture, the envelope-enum/`ERROR_CODES`
+  pin and the row-schema nullability assertions, plus schema-shape assertions.
 
 ### Changed
 

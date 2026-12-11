@@ -54,6 +54,7 @@
         "string",
         "null"
       ],
+      "description": "The closed error vocabulary (core.ERROR_CODES). Every registered code is listed additively; adding codes does not change schema_version, because an older consumer that does not know a code still reads a valid envelope.",
       "enum": [
         null,
         "E_TRANSPORT_TIMEOUT",
@@ -63,11 +64,32 @@
         "E_SCHEMA_MISMATCH",
         "E_PARSE",
         "E_NOT_FOUND",
+        "E_UNAVAILABLE",
         "E_PLATFORM_UNSUPPORTED",
         "E_PID_REUSED",
         "E_STALE_BUDGET",
         "E_JOURNAL_FULL",
-        "E_PARTIAL_NODE"
+        "E_PARTIAL_NODE",
+        "E_FORBIDDEN",
+        "E_CURSOR_INVALID",
+        "E_HOST_UNREACHABLE",
+        "E_GATEWAY_UNKNOWN",
+        "E_GATEWAY_PID_AMBIGUOUS",
+        "E_VERSION_UNAVAILABLE",
+        "E_VERSION_STALE",
+        "E_ACTIVITY_UNAVAILABLE",
+        "E_LAST_ACTIVITY_UNAVAILABLE",
+        "E_GOAL_CLOCK_MISSING",
+        "E_LOOP_CLOCK_MISSING",
+        "E_GOAL_SECTION_UNREADABLE",
+        "E_LOOP_SECTION_UNREADABLE",
+        "E_TASK_INDEX_UNREADABLE",
+        "E_AGENT_EVIDENCE_INSUFFICIENT",
+        "E_AGENT_LIMIT_TRUNCATED",
+        "E_LIMITS_NOT_OBSERVABLE",
+        "E_KANBAN_DISABLED",
+        "E_KANBAN_LIMIT_TRUNCATED",
+        "E_KANBAN_SCOPE_AMBIGUOUS"
       ]
     },
     "redactions": {

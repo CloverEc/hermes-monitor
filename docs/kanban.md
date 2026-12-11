@@ -31,7 +31,8 @@ under `kanban/boards`".
 | board not named by `boards.include` (or named by `boards.exclude`) | `state="unreachable"`, `code="E_FORBIDDEN"` |
 | allowlisted board, but no `kanban.db` in the allowlisted home(s) | `state="unreachable"`, `code="E_NOT_FOUND"` |
 | allowlisted board whose `kanban.db` exists but cannot be read | `state="unreachable"`, `code="E_UNAVAILABLE"` |
-| allowlisted board present in more than one home | `state="unknown"`, `code="E_KANBAN_SCOPE_AMBIGUOUS"` |
+| allowlisted board present in more than one home, `fleet_tasks` | `state="unknown"`, `code="E_KANBAN_SCOPE_AMBIGUOUS"` |
+| allowlisted board present in more than one home, `fleet_boards` | the slug is listed **once**, under the first home in `cfg.homes` order, with `duplicate_homes: true` |
 | board read successfully, no task matched the page/filter | `state="empty"`, no code |
 | `kanban.enabled=false` | `state="unknown"`, `code="E_KANBAN_DISABLED"` |
 
@@ -47,6 +48,14 @@ A board that cannot be read keeps its place in the answer:
   in for a failed read.
 * `fleet_tasks` returns `tasks: []` **with** `state="unreachable"` and a code. An empty
   `tasks` list alone only ever means "read succeeded, nothing matched".
+
+Counts follow the same rule. A `fleet_boards` row that could not be read reports
+`task_count: null` and `counts_by_status: null` — never `0` and never `{}`. `0` and `{}` mean
+something specific: a read succeeded and the board really holds no tasks, or none in that
+status. `last_activity_at` is `null` for an unread board for the same reason (a board may also
+be read successfully and still have no timestamp). A reader can therefore tell "no tasks" from
+"could not look" without consulting `state`, and the two facts can never be confused by a
+client that only reads the numeric fields.
 
 `state="empty"` on the `fleet_boards` **envelope** therefore means exactly one thing: the
 allowlist itself is empty, so zero boards were read — a successful read of nothing, not a
@@ -68,9 +77,10 @@ No arguments. One row per allowlisted board:
 | `workspace` | the board directory the reader resolved |
 | `db_present` | whether `kanban.db` exists for that board |
 | `state`, `code`, `reason` | this board's own availability, before the envelope aggregates it |
-| `counts_by_status` | task counts keyed by `lower(trim(status))`, so `"Ready "` and `"ready"` both count as `ready` |
-| `task_count` | total tasks, including any status the vocabulary does not know |
-| `last_activity_at` | newest timestamp the board itself records (tasks, events, comments) |
+| `counts_by_status` | task counts keyed by `lower(trim(status))`, so `"Ready "` and `"ready"` both count as `ready`; `null` when the row could not be read |
+| `task_count` | total tasks, including any status the vocabulary does not know; `null` when the row could not be read |
+| `last_activity_at` | newest timestamp the board itself records (tasks, events, comments); `null` when unknown or not read |
+| `duplicate_homes` | `true` when the same slug also exists under another included home (the row describes the first one in `cfg.homes` order; the slug is never repeated) |
 | `tier` | which read tier served the snapshot: always `copy` for this tool (the copy tier above), or `null` when the board could not be read |
 
 `last_activity_at` is derived from rows, never from a file mtime: a writer that touches the
@@ -81,7 +91,17 @@ The envelope state is the worst row state (`unreachable` beats `unknown` beats `
 is a per-row state and is not part of that ordering, so a non-empty allowlist of empty boards
 aggregates to `ok` (the rows are the answer, each with its own `state`). When rows are mixed,
 the code and reason come from a row with that worst state. The value also carries `allowlist`
-(the slugs actually resolved, after `exclude`), `count`, `truncated` and `dropped`.
+(the distinct slugs actually resolved, after `exclude`), `count`, `truncated` and `dropped`.
+
+### Duplicate homes
+
+A board slug can exist under two homes — the blue-green case: `profiles/a/kanban/boards/x` and
+`profiles/b/kanban/boards/x` both exist. `fleet_tasks` cannot know which one the caller meant
+and refuses with `E_KANBAN_SCOPE_AMBIGUOUS` instead of picking one. The inventory must not lose
+the board over that ambiguity, so `fleet_boards` keeps one row: the first home in `cfg.homes`
+order that holds the board, with `duplicate_homes: true`. The other home is not listed, and
+`allowlist` names the slug once. Both homes are real; the flag says the row is one resolution of
+two, not that the board is unusual.
 
 ## `fleet_tasks`
 

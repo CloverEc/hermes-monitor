@@ -373,3 +373,44 @@ def test_tasks_declares_the_offset_paging_contract() -> None:
     keys = set(_load("fleet_tasks")["x-payload-keys"])
     for key in ("has_more", "next_offset", "truncated", "dropped", "limit_clamped", "tasks"):
         assert key in keys
+
+
+def test_envelope_code_enum_is_the_closed_error_vocabulary() -> None:
+    """The published enum must list every emitted code — a stale enum rejects real envelopes."""
+    from hermes_fleetwatch.core import ERROR_CODES
+
+    doc = json.loads((SCHEMA_DIR / "core" / "envelope.schema.json").read_text(encoding="utf-8"))
+    enum = doc["properties"]["code"]["enum"]
+    assert None in enum
+    assert sorted(code for code in enum if code is not None) == sorted(ERROR_CODES)
+    # Additive vocabulary growth is not a breaking change: the version stays put.
+    assert doc["properties"]["schema_version"]["const"] == 1
+
+
+def test_boards_row_schema_keeps_unread_counts_nullable() -> None:
+    """missing != empty: counts are ``integer|null`` / ``object|null``, never implicitly 0."""
+    row = _load("fleet_boards")["x-row-schema"]
+    for field, kind in (
+        ("task_count", "integer"),
+        ("counts_by_status", "object"),
+        ("last_activity_at", "integer"),
+        ("tier", "string"),
+    ):
+        assert row["properties"][field]["type"] == [kind, "null"]
+    assert row["properties"]["duplicate_homes"]["type"] == "boolean"
+    assert set(row["required"]) == {
+        "host",
+        "home",
+        "profile",
+        "board",
+        "workspace",
+        "db_present",
+        "state",
+        "code",
+        "reason",
+        "counts_by_status",
+        "task_count",
+        "last_activity_at",
+        "duplicate_homes",
+        "tier",
+    }
