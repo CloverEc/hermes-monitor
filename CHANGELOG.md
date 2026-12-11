@@ -280,6 +280,29 @@ belongs to the entry that changed it; earlier, still-correct counts stay as reco
 
 ### Changed
 
+- **FM-31f — `fleet_status` detail rows are scoped to `sessions.allow_profiles`.**
+  `profile_activity` and `agents` now answer only for allowlisted profiles: a denied
+  profile is counted (`profile_activity_hidden`, implicit `default` included), never
+  named, reasoned, or opened, and its `state.db` is never touched. The gateway-level
+  profile inventory stays exposed by design (issue #6 contract). The kept page under
+  `thresholds.agents_limit` is ranked running > waiting > stalled > unknown > stopped,
+  then freshest activity, then deterministic `(profile, session_id)`, and rows report
+  `agents_total`/`agents_shown`/`agents_truncated_reason` (`E_AGENT_LIMIT_TRUNCATED`)
+  with an `agents_next_action` pointer to `fleet_agents`; the node verdict is computed
+  on the pre-clip set, `agents_limit` is validated `>= 1`, and `agents_state` reports
+  `unknown` (not `empty`) when default-deny leaves nothing examined. New regression
+  tests cover serialized-blob name scanning, denied-DB-never-opened, ranking ties and
+  None timestamps, and the hidden-count inventory.
+- **FM-31f — one host-health aggregate.** `E_PLATFORM_UNSUPPORTED` on the whitelisted
+  OS-channel signals (`dispatch_guard.worker_env`, `resources.cpu`) is now an
+  not-applicable reading excluded from `host_state`, the row `state`, and the tool
+  envelope `_aggregate` alike, so the three can never disagree; the `resources.cpu`
+  per-pid *failure* branch (pids known, counters missing) now reports
+  `E_PARTIAL_NODE` so real degradation still votes.
+- **FM-31f — `agents_state` reads data, not host health.** A node whose `state.db` is
+  readable no longer degrades its agent verdict because an unrelated channel is
+  degraded or `install_id` is missing; unreachable homes still report `unreachable`.
+
 - **M3.1c (FM-31c) — findings carry a lifecycle status and an observation window.** Every
   finding from `evaluate_findings` / `fleet_findings` now has `status`
   (`ongoing` | `resolved` | `indeterminate`), `first_observed_ts` and `last_observed_ts`.
@@ -323,6 +346,11 @@ belongs to the entry that changed it; earlier, still-correct counts stay as reco
 
 ### Fixed
 
+- **FM-31f — macOS hosts no longer report `unknown` forever.** A by-design missing OS
+  probe channel (e.g. `ps` cannot expose another process' environment on darwin, while
+  board-claim probes remain authoritative) previously dragged `host_state`, the row
+  `state` and the envelope into `E_PARTIAL_NODE "1 of N signals are unknown"` on an
+  otherwise fully healthy node.
 - **m3s-M1 — `fleet_status` no longer echoes an out-of-scope board filter.** A requested `board`
   outside `boards.include` now reports `value.filters.board: null` with
   `value.filters_note: "board_out_of_scope"` instead of the denied slug, matching `BoardScope` /

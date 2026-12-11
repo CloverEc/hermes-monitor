@@ -158,14 +158,17 @@ def _collect_cpu(
         value["proc_error"] = proc_error
         reason += f"; per-pid cpu unreadable ({proc_error})"
         if pids and not per_pid:
-            # Gateway pids are known but their counters are not: report unknown, never ok.
+            # Gateway pids are known but their counters are not: report unknown, never
+            # ok — and count it against host health. FM-31f (review): this branch is a
+            # *failed readable channel*, not a missing OS probe channel, so it must not
+            # carry E_PLATFORM_UNSUPPORTED (which host aggregates skip as not-applicable).
             return envelope(
                 "resources.cpu",
                 value=value,
                 state="unknown",
                 source="os.getloadavg + " + " ".join(_PS_STATS_ARGV),
                 reason=reason + "; per-pid cpu is unknown, not zero",
-                code="E_PLATFORM_UNSUPPORTED",
+                code="E_PARTIAL_NODE",
                 read_at=read_at,
             )
     return envelope(

@@ -25,6 +25,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Final
 
+from . import is_platform_skip
 from .config import Config
 from .proc import pid_alive as default_pid_alive
 from .profiles import session_activity
@@ -266,13 +267,14 @@ def _host_block(node: Any, read_at: int) -> dict[str, Any]:
         if not isinstance(env, dict):
             continue
         st = str(env.get("state"))
-        #: FM-31f: a platform-skipped probe (``E_PLATFORM_UNSUPPORTED``) is unknown BY
-        #: DESIGN — the OS simply does not expose that channel (macOS cannot read other
-        #: users' process environments via ``ps``). Counting it against the node made a
-        #: fully healthy macOS host report ``host_state: unknown`` forever, conflating
-        #: probe availability with health judgement. The signal stays visible inside its
-        #: own section (dispatch_guard, resources); it only leaves the host aggregation.
-        if st == "unknown" and env.get("code") == "E_PLATFORM_UNSUPPORTED":
+        #: FM-31f: a platform-skipped probe (``is_platform_skip`` — a whitelisted
+        #: signal whose channel the OS simply does not expose, e.g. macOS ``ps``
+        #: environments behind dispatch_guard.worker_env) is unknown BY DESIGN, not a
+        #: health fact. Counting it made a fully healthy macOS host report
+        #: ``host_state: unknown`` forever, conflating probe availability with health
+        #: judgement. It stays visible inside its own section and leaves every host-level
+        #: aggregate (this vote, the fleet row state, the tool envelope _aggregate).
+        if is_platform_skip(env):
             continue
         states.append(st)
     host_state = _worst(states)
@@ -1012,24 +1014,34 @@ def build_ops_view(
         )
 
     agents.sort(key=_agent_sort_key)
+    #: M2/L1 (review): the cap never clips below one row, and the node's verdict is
+    #: computed on the FULL scoped set BEFORE the display slice — a stale running
+    #: agent cut off page one must not turn the node into "empty" or hide its unknown.
+    limit = max(1, limit)
     truncated = agents_total > limit
+    verdict_states = {row["state"] for row in agents}
+    #: Nothing in common between sessions.allow_profiles and this node's inventory
+    #: means NOTHING was examined — "empty" would claim a verified-empty fleet, which
+    #: is exactly what docs/fleet-status.md forbids ("an empty list is never a
+    #: verified-empty fleet"). Default-deny out of the box lands here.
+    examined = bool(allowed & all_profile_names)
     agents = agents[:limit]
 
-    if not agents:
+    if not agents_total:
         if host["host_state"] == "unreachable" or profiles_env_state not in _READABLE:
             agents_state = "unreachable"
+        elif not examined:
+            agents_state = "unknown"
         else:
             agents_state = "empty"
     else:
-        row_states = {row["state"] for row in agents}
-        #: FM-31f: ``host["host_state"]`` measures IDENTITY durability (is there an
-        #: install-id file making this node distinguishable across hosts), not whether
-        #: this home's session data was readable. An identity-unknown host whose
-        #: ``state.db`` reads fine must not have its agent rows declared unknown —
-        #: hostname acquisition and health judgement are different signals. The identity
-        #: fact itself stays visible in ``host`` (reason + E_NOT_FOUND code) and in
-        #: ``host_state``; genuinely unreachable homes take the branch above.
-        if "unknown" in row_states or sessions_state != "ok":
+        #: FM-31f: the agents verdict reads the session data itself (row states +
+        #: sessions readability), NOT ``host_state``. Host health answers "is this
+        #: node degraded" (which after the H1 fix still counts real probe failures,
+        #: e.g. the resources per-pid branch as E_PARTIAL_NODE); a degraded *other*
+        #: channel says nothing about whether state.db rows were readable. Genuinely
+        #: unreachable homes take the branch above.
+        if "unknown" in verdict_states or sessions_state != "ok":
             agents_state = "unknown"
         else:
             agents_state = "ok"
