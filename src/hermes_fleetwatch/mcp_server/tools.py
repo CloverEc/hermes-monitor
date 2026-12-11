@@ -28,7 +28,7 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any, Final
 
-from hermes_fleetwatch.core import envelope
+from hermes_fleetwatch.core import envelope, is_platform_skip
 from hermes_fleetwatch.core.config import Config
 from hermes_fleetwatch.core.ops_view import build_ops_view
 from hermes_fleetwatch.core.providers import ProvidersApi
@@ -161,6 +161,13 @@ def _source_label(snapshot: Snapshot) -> str:
 def _aggregate(snapshot: Snapshot) -> tuple[str, str | None, str | None]:
     """Collapse per-signal states into one envelope state/code/reason."""
     envs = list(iter_envelopes(snapshot))
+    if not envs:
+        return "empty", None, ""
+    #: FM-31f (review M1): one health aggregate everywhere. By-design platform skips
+    #: (macOS ps-env gaps etc.) are not-applicable readings, so they vote in neither
+    #: this envelope state nor the per-node row state below — ``host_state`` and the
+    #: row ``state`` stay consistent instead of one masking the other.
+    envs = [item for item in envs if not is_platform_skip(item)]
     if not envs:
         return "empty", None, ""
     states = {str(item.get("state")) for item in envs}
@@ -319,7 +326,7 @@ def status_document(
     rows: list[dict[str, Any]] = []
     for item in _nodes(snapshot):
         envs = list(iter_envelopes(item))
-        states = [str(env.get("state")) for env in envs]
+        states = [str(env.get("state")) for env in envs if not is_platform_skip(env)]
         node_id = str(item.node.get("value", {}).get("node_id") or item.home)
         row: dict[str, Any] = {
             "node": node_id,
@@ -358,9 +365,15 @@ def status_document(
         row["host_reason"] = ops["host"]["health"]
         row["gateway_verdict"] = ops["gateway"]
         row["profile_activity"] = ops["profile_activity"]
+        row["profile_activity_hidden"] = ops["profile_activity_hidden"]
+        row["profile_activity_note"] = ops["profile_activity_note"]
         row["agents"] = ops["agents"]
+        row["agents_total"] = ops["agents_total"]
+        row["agents_shown"] = ops["agents_shown"]
         row["agents_state"] = ops["agents_state"]
         row["agents_truncated"] = ops["agents_truncated"]
+        row["agents_truncated_reason"] = ops["agents_truncated_reason"]
+        row["agents_next_action"] = ops["agents_next_action"]
         rows.append(row)
     effective_limit = max(1, min(int(limit), 1000)) if limit is not None else None
     truncated = effective_limit is not None and len(rows) > effective_limit

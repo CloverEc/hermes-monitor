@@ -148,6 +148,12 @@ class ThresholdsCfg:
     #: Hard cap on agent rows per node; ``agents_truncated`` says when it bit.
     agents_limit: int = 200
 
+    def __post_init__(self) -> None:
+        #: FM-31f (review L1): a limit below 1 either silently clips every row off the
+        #: page or (negative) inverts the slice and keeps it. A page holds >= 1 row.
+        if self.agents_limit < 1:
+            raise ConfigError("$.thresholds.agents_limit must be >= 1")
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "heartbeat_stall_s": self.heartbeat_stall_s,

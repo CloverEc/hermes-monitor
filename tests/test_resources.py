@@ -283,8 +283,10 @@ def test_ps_failure_is_partial_not_fatal(tmp_path: Path, monkeypatch) -> None:
         meminfo_path=_meminfo(tmp_path),
     )
     # Known gateway pids but unreadable counters: unknown, never a vacuous ok or 0.0.
+    # FM-31f: this is a *failed readable channel*, not a missing OS channel, so the
+    # code is E_PARTIAL_NODE — host aggregates skip only E_PLATFORM_UNSUPPORTED.
     assert out["resources.cpu"]["state"] == "unknown"
-    assert out["resources.cpu"]["code"] == "E_PLATFORM_UNSUPPORTED"
+    assert out["resources.cpu"]["code"] == "E_PARTIAL_NODE"
     assert out["resources.cpu"]["value"]["cpu_percent_total"] is None
     assert out["resources.cpu"]["value"]["partial"] is True
     assert "ps exited 1" in out["resources.cpu"]["value"]["proc_error"]

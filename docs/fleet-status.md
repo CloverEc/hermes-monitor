@@ -10,21 +10,35 @@ field is a projection of `collect_gateway`, `collect_profiles`, `collect_state`,
 `runtime/active_sessions.json` file. The one exception is the agent-row activity/archived
 read, declared under *Direct-evidence exception* below.
 
+FM-31f: the legacy `state`/`signals` row keys aggregate the same health-voting set as
+`host_state` — by-design platform skips vote in neither, so row state, host state and
+the tool envelope never disagree.
+
 Row keys are additive over the pre-M3.1b set — `node`, `home`, `state`, `signals`,
 `boards`, `profiles`, `profiles_state`, `verdicts` keep their name, meaning and nesting:
 
 | key | meaning |
 | --- | --- |
 | `host` | node hostname (`NodeIdentity.hostname`, `unknown` when absent) — the M4 remote-node hook; a remote node keeps the same row shape and only `name`/`home` differ |
-| `host_state` | worst of the host's signal states, same vocabulary as `state` |
+| `host_state` | worst of the host's signal states, same vocabulary as `state`; envelopes carrying `E_PLATFORM_UNSUPPORTED` on the whitelisted OS-channel signals (`dispatch_guard.worker_env`, `resources.cpu`) are not-applicable readings and are excluded — a genuine probe failure never uses that code (FM-31f) |
 | `host_reason` | `{code, reason, last_good_at}`; `code` is `null` iff `host_state` is `ok`/`empty` |
 | `gateway_verdict` | `{state, alive, pid, version, version_state, per_gateway, mode, reason_code, reason}` from the gateway consensus, never a second probe |
-| `profile_activity` | one row per discovered profile: `state`, `activity`, `session_ids`, `age_s`, `code`, `reason` |
-| `agents` | agent rows at node + profile + session granularity (see below) |
-| `agents_state` | `ok` \| `empty` \| `unreachable` \| `unknown` — an empty list is never a verified-empty fleet |
-| `agents_truncated` | true when `thresholds.agents_limit` clipped the list |
+| `profile_activity` | one row per **allowlisted** profile (see scoping below): `profile`, `activity`, `state`, `session_count`, `session_ids`, `read_at`, `age_s`, `reason_code`, `reason` |
+| `profile_activity_hidden` | count of profiles on this node whose detail rows were withheld by `sessions.allow_profiles` (FM-31f); names are never exposed |
+| `profile_activity_note` | human-readable hidden-count note; empty when nothing was hidden |
+| `agents` | agent rows at node + profile + session granularity (see below), for allowlisted profiles only |
+| `agents_total` | rows computed for allowlisted profiles before `thresholds.agents_limit` clipped the page |
+| `agents_shown` | rows actually serialized (equals `len(agents)`) |
+| `agents_state` | `ok` \| `empty` \| `unreachable` \| `unknown` — an empty list is never a verified-empty fleet. The verdict reads the **full scoped set before the page cap**, and derives from data readability only: an unhealthy `host_state` (missing install-id, a degraded unrelated channel) with a readable `state.db` still reports per its rows, because hostname acquisition and health judgement are different signals. `empty` requires that at least one allowlisted profile actually exists on the node; when `sessions.allow_profiles` shares no name with the node inventory — the default-deny out-of-the-box state — nothing was examined and the node reports `unknown` (FM-31f) |
+| `agents_truncated` | true when `thresholds.agents_limit` clipped the list; `agents` is always emitted in that rank (running > waiting > stalled > unknown > stopped, then freshest activity, then deterministic `(profile, session_id)`), so actionable rows survive the cap (FM-31f) |
+| `agents_truncated_reason` | `E_AGENT_LIMIT_TRUNCATED` when clipped, `null` otherwise |
+| `agents_next_action` | guidance to page the full allow-scoped set via `fleet_agents` when truncated; empty otherwise |
 
-`profiles_state` is untouched.
+`profiles_state` is untouched. The gateway-level profile **inventory** (`profiles`,
+issue #6) deliberately names every profile on the host and is not governed by
+`sessions.allow_profiles`; only the session-derived **detail rows** are. Detail rows,
+their counts, reasons and notes never name a profile outside
+`sessions.allow_profiles`, and a denied profile's `state.db` is not opened at all.
 
 ## Agent rows
 

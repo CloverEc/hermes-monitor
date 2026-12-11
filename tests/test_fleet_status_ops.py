@@ -16,7 +16,7 @@ from typing import Any
 
 from hermes_fleetwatch.core import ENVELOPE_STATES
 from hermes_fleetwatch.core.config import Config
-from hermes_fleetwatch.core.ops_view import AGENT_REASON_CODES, AGENT_STATES
+from hermes_fleetwatch.core.ops_view import AGENT_REASON_CODES, AGENT_STATES, _host_block
 from hermes_fleetwatch.mcp_server.tools import status_document
 from tests.fixtures import build_hermes_home, write_sessions
 
@@ -68,8 +68,18 @@ def _seed_active(home: Path, profile: str, session_ids: list[str]) -> None:
     )
 
 
-def _row(home: Path, tmp_path: Path, *, thresholds: dict[str, Any] | None = None) -> dict[str, Any]:
-    mapping: dict[str, Any] = {"homes": [str(home)]}
+def _row(
+    home: Path,
+    tmp_path: Path,
+    *,
+    thresholds: dict[str, Any] | None = None,
+    allow: tuple[str, ...] = ("default", "maint", "chief"),
+) -> dict[str, Any]:
+    #: FM-31f: ``profile_activity``/``agents`` rows are session-derived detail and are
+    #: only produced for profiles named in ``sessions.allow_profiles``. The fixtures
+    #: seed exactly these three profiles, so the shared helper grants them explicitly;
+    #: scope tests override ``allow`` to exercise the deny side.
+    mapping: dict[str, Any] = {"homes": [str(home)], "sessions": {"allow_profiles": list(allow)}}
     if thresholds:
         mapping["thresholds"] = thresholds
     doc = status_document(Config.from_mapping(mapping), now=NOW, tmp_root=tmp_path / "tmp")
@@ -725,3 +735,449 @@ def test_agents_limit_caps_rows_and_reports_truncation(tmp_path: Path) -> None:
     capped = _row(home, tmp_path, thresholds={"agents_limit": 2})
     assert len(capped["agents"]) == 2
     assert capped["agents_truncated"] is True
+
+
+# --- FM-31f: sessions.allow_profiles scopes the detail rows ---------------------------
+
+
+def _three_state_home(tmp_path: Path) -> Path:
+    """One session per actionable state across three profiles (test-only helper)."""
+    home = _home(tmp_path)
+    # The shipped fixture seeds a default goal/loop; drop them so the row counts below
+    # are exactly the three sessions this helper creates.
+    _seed_state(home, "default")
+    _seed_state(
+        home,
+        "maint",
+        goals={
+            "goal:s_wait": {
+                "status": "running",
+                "turns_used": 2,
+                "max_turns": 20,
+                "last_turn_at": NOW - 7200,
+                "waiting_until": NOW + 600,
+            }
+        },
+    )
+    write_sessions(
+        home,
+        [
+            {
+                "id": "s_wait",
+                "profile_name": "maint",
+                "started_at": NOW - 9000,
+                "last_activity_at": NOW - 7200,
+                "archived": 0,
+            }
+        ],
+        profile="maint",
+    )
+    write_sessions(
+        home,
+        [
+            {
+                "id": "s_run",
+                "profile_name": "default",
+                "started_at": NOW - 900,
+                "last_activity_at": NOW - 60,
+                "archived": 0,
+            }
+        ],
+    )
+    write_sessions(
+        home,
+        [
+            {
+                "id": "s_arch",
+                "profile_name": "chief",
+                "started_at": NOW - 9000,
+                "last_activity_at": NOW - 10,  # freshest of all, yet least actionable
+                "archived": 1,
+            }
+        ],
+        profile="chief",
+    )
+    _seed_active(home, "maint", [])
+    _seed_active(home, "default", [])
+    _seed_active(home, "chief", [])
+    return home
+
+
+def _ops_fields(row: dict[str, Any]) -> str:
+    """Serialize only the session-derived operational fields.
+
+    The gateway-level profile INVENTORY (``row["profiles"]``, issue #6) deliberately
+    names every profile on the host and is asserted separately; FM-31f governs the
+    detail rows, their counts, reasons and notes.
+    """
+    keys = (
+        "profile_activity",
+        "profile_activity_hidden",
+        "profile_activity_note",
+        "agents",
+        "agents_total",
+        "agents_shown",
+        "agents_state",
+        "agents_truncated",
+        "agents_truncated_reason",
+        "agents_next_action",
+        "gateway_verdict",
+        "host",
+        "host_state",
+        "host_reason",
+    )
+    return json.dumps({k: row[k] for k in keys})
+
+
+def test_cap_keeps_actionable_states_before_fresh_stopped_rows(tmp_path: Path) -> None:
+    """FM-31f: the head slice dropped actionable rows for a fresher archived one.
+
+    ``chief``/``s_arch`` is the freshest session but is ``stopped``; with a cap of 2 the
+    surviving rows must be the actionable ones, and the response must state that it is a
+    page rather than the whole set.
+    """
+    home = _three_state_home(tmp_path)
+    row = _row(home, tmp_path, thresholds={"agents_limit": 2})
+    assert [a["state"] for a in row["agents"]] == ["running", "waiting"]
+    assert all(a["profile"] != "chief" for a in row["agents"])
+    assert row["agents_total"] == 3
+    assert row["agents_shown"] == 2
+    assert row["agents_truncated"] is True
+    assert row["agents_truncated_reason"] == "E_AGENT_LIMIT_TRUNCATED"
+    assert "fleet_agents" in row["agents_next_action"]
+
+
+def test_no_truncation_fields_when_every_row_fits(tmp_path: Path) -> None:
+    home = _three_state_home(tmp_path)
+    row = _row(home, tmp_path)
+    assert row["agents_total"] == len(row["agents"])
+    assert row["agents_shown"] == len(row["agents"])
+    assert row["agents_truncated"] is False
+    assert row["agents_truncated_reason"] is None
+    assert row["agents_next_action"] == ""
+
+
+def test_deny_side_exposes_no_names_counts_via_reasons(tmp_path: Path) -> None:
+    """FM-31f: one allowlisted profile; every other name/count/reason channel stays shut.
+
+    The check is deliberately done on the serialized row: a profile name leaking through
+    a reason string, an activity note, or a per-profile count breakdown fails the test as
+    surely as a detailed row would.
+    """
+    home = _three_state_home(tmp_path)
+    row = _row(home, tmp_path, allow=("maint",))
+    blob = _ops_fields(row)
+    assert "chief" not in blob
+    assert "default" not in blob
+    assert [p["profile"] for p in row["profile_activity"]] == ["maint"]
+    assert [a["profile"] for a in row["agents"]] == ["maint"]
+    # hidden tenants are counted, never enumerated
+    assert row["profile_activity_hidden"] == 2
+    assert "2 profile(s) hidden" in row["profile_activity_note"]
+    assert row["agents_total"] == 1  # the denied profiles' rows are not counted either
+
+
+def test_denied_profile_state_db_is_never_opened(tmp_path: Path) -> None:
+    """Data minimization: a denied profile's database is not read at all.
+
+    Corrupting it must leave the view untouched. Before FM-31f the collector opened
+    every profile's ``state.db`` to compute verdicts and surfaced the failure as an
+    ``unknown`` agent row for that (unreadable-to-anyone) profile.
+    """
+    home = _three_state_home(tmp_path)
+    _db_path(home, "chief").write_bytes(b"not a sqlite file at all")
+    row = _row(home, tmp_path, allow=("maint",))
+    blob = _ops_fields(row)
+    assert "chief" not in blob
+    assert [a["profile"] for a in row["agents"]] == ["maint"]
+    assert row["agents_state"] != "stale"
+
+
+def test_agents_state_and_activity_follow_the_visible_set(tmp_path: Path) -> None:
+    """The summary must describe what the caller may see, not what was hidden."""
+    home = _three_state_home(tmp_path)
+    full = _row(home, tmp_path)
+    scoped = _row(home, tmp_path, allow=("default",))
+    assert full["profile_activity_hidden"] == 0
+    assert scoped["profile_activity_hidden"] == 2
+    assert [a["session_id"] for a in scoped["agents"]] == ["s_run"]
+    assert scoped["agents_state"] == full["agents_state"] == "ok"
+
+
+# --- FM-31f: host judgement vs probe availability --------------------------------------
+
+
+def _probe_stub_node(dispatch_state: str, dispatch_code: str):  # noqa: ANN202
+    from types import SimpleNamespace
+
+    def env(state: str, signal: str, code: str | None = None, **extra: object) -> dict:
+        out: dict = {"signal": signal, "state": state, "schema_version": 1}
+        if code:
+            out["code"] = code
+        out.update(extra)
+        return out
+
+    ok = env("ok", "probe")
+    return SimpleNamespace(
+        node=env("ok", "node.identity", value={"hostname": "h1", "install_id": "i1"}),
+        gateway=ok,
+        profiles=ok,
+        goals=ok,
+        loops=ok,
+        cron=ok,
+        dispatch_guard=env(
+            dispatch_state,
+            "dispatch_guard.worker_env",
+            dispatch_code,
+            reason="ps cannot expose another process' environment on 'darwin'",
+        ),
+        worktrees=ok,
+        logs=ok,
+        resources=ok,
+        boards={},
+    )
+
+
+def test_platform_skipped_probe_does_not_degrade_host_state() -> None:
+    """A macOS ``ps`` limitation is unknown BY DESIGN, not an unhealthy host.
+
+    This is the verified live root cause of the fleet showing ``host: unknown`` on
+    macOS: ``dispatch_guard.worker_env`` carries ``E_PLATFORM_UNSUPPORTED`` and the
+    host aggregation used to let any platform skip win the worst-state vote.
+    """
+    host = _host_block(_probe_stub_node("unknown", "E_PLATFORM_UNSUPPORTED"), 1700000000)
+    assert host["name"] == "h1"
+    assert host["host_state"] == "ok"
+    assert host["health"]["code"] is None
+    assert host["reason"] == ""
+
+
+def test_real_unknown_probe_still_degrades_host_state() -> None:
+    host = _host_block(_probe_stub_node("unknown", "E_ACTIVITY_UNAVAILABLE"), 1700000000)
+    assert host["host_state"] == "unknown"
+    assert host["health"]["code"] == "E_PARTIAL_NODE"
+    assert "1 of 10" in host["reason"]
+
+
+def test_unreachable_probe_still_wins_over_platform_skips() -> None:
+    node = _probe_stub_node("unknown", "E_PLATFORM_UNSUPPORTED")
+    (node.gateway,) = (
+        {
+            "signal": "gateway",
+            "state": "unreachable",
+            "schema_version": 1,
+            "code": "E_HOST_UNREACHABLE",
+        },
+    )
+    host = _host_block(node, 1700000000)
+    assert host["host_state"] == "unreachable"
+    assert host["health"]["code"] == "E_HOST_UNREACHABLE"
+
+
+# --- FM-31f review round: one host-health aggregate, honest empty, bounded cap ---------
+
+
+def _code_env(signal: str, state: str, code: str | None = None) -> dict:
+    out: dict = {"signal": signal, "state": state, "schema_version": 1}
+    if code:
+        out["code"] = code
+    return out
+
+
+def test_resources_loadavg_gap_still_excluded_but_retaged_failure_votes() -> None:
+    """H1: the cpu *channel* gap is not-applicable; a failed ps run is a defect.
+
+    ``resources.py`` reports ``E_PLATFORM_UNSUPPORTED`` only where the OS has no
+    channel (loadavg); the known-pids-but-no-counters branch reports
+    ``E_PARTIAL_NODE`` so it keeps degrading host health — the code-keyed skip must
+    never launder a real failure.
+    """
+    node = _probe_stub_node("ok", None)
+    node.resources = _code_env("resources.cpu", "unknown", "E_PLATFORM_UNSUPPORTED")
+    assert _host_block(node, 1700000000)["host_state"] == "ok"
+    node.resources = _code_env("resources.cpu", "unknown", "E_PARTIAL_NODE")
+    degraded = _host_block(node, 1700000000)
+    assert degraded["host_state"] == "unknown"
+    assert degraded["health"]["code"] == "E_PARTIAL_NODE"
+
+
+def test_platform_code_on_an_unwhitelisted_signal_still_votes() -> None:
+    """Defense in depth: skipping requires BOTH the code and the whitelisted signal."""
+    node = _probe_stub_node("ok", None)
+    node.logs = _code_env("logs.tail", "unknown", "E_PLATFORM_UNSUPPORTED")
+    assert _host_block(node, 1700000000)["host_state"] == "unknown"
+
+
+def test_envelope_agree_with_host_block_on_platform_skips() -> None:
+    """Review M1: host_state, the row state and the tool envelope vote identically."""
+    from hermes_fleetwatch.mcp_server.tools import _aggregate
+
+    node = _probe_stub_node("unknown", "E_PLATFORM_UNSUPPORTED")
+    state, code, _reason = _aggregate(node)  # type: ignore[arg-type]
+    assert (state, code) == ("ok", None)
+    assert _host_block(node, 1700000000)["host_state"] == "ok"
+    # the section envelope itself still says unknown — the skip is an aggregate rule
+    from hermes_fleetwatch.core.snapshot import iter_envelopes
+
+    sections = list(iter_envelopes(node))  # type: ignore[arg-type]
+    guard = [item for item in sections if item.get("signal") == "dispatch_guard.worker_env"]
+    assert guard[0]["state"] == "unknown"
+
+
+def test_default_deny_reports_unknown_not_empty(tmp_path: Path) -> None:
+    """Review M2: nothing examined must never read as a verified-empty fleet."""
+    home = _three_state_home(tmp_path)
+    row = _row(home, tmp_path, allow=())
+    assert row["agents"] == []
+    assert row["agents_state"] == "unknown"
+    assert row["profile_activity_hidden"] == 3
+    row = _row(home, tmp_path, allow=("no-such-profile",))
+    assert row["agents_state"] == "unknown"
+
+
+def test_allowlisted_profile_without_sessions_is_verified_empty(tmp_path: Path) -> None:
+    """``empty`` is reserved for an examined profile with no rows — not for "skipped"."""
+    home = _three_state_home(tmp_path)
+    _seed_state(home, "default")  # clears the seeded goal row for default
+    write_sessions(home, [])  # empties default's sessions table
+    row = _row(home, tmp_path, allow=("default",))
+    assert row["agents_state"] == "empty"
+    assert row["agents_total"] == 0
+
+
+def test_hidden_count_covers_inventory_only_profiles(tmp_path: Path) -> None:
+    """Review L3: a denied name that lives only in the profile inventory is counted."""
+    home = _three_state_home(tmp_path)
+    (home / "profiles" / "ghost").mkdir(parents=True)
+    _seed_state(home, "ghost")  # inventory-only: no goal/loop rows name it
+    row = _row(home, tmp_path, allow=("maint",))
+    assert row["profile_activity_hidden"] == 3  # default, chief, ghost
+    assert "ghost" not in _ops_fields(row)
+
+
+def test_denied_profiles_are_never_resolved_or_queried(tmp_path: Path, monkeypatch: Any) -> None:
+    """Review L3: spy-level proof that no denied name reaches the DB access layer."""
+    from hermes_fleetwatch.core import ops_view as ov
+
+    home = _three_state_home(tmp_path)
+    calls: list[str] = []
+    real = ov._session_rows
+
+    def spy(home_arg: Any, profile: Any, *args: Any, **kwargs: Any) -> Any:
+        calls.append(str(profile))
+        return real(home_arg, profile, *args, **kwargs)
+
+    monkeypatch.setattr(ov, "_session_rows", spy)
+    _row(home, tmp_path, allow=("maint",))
+    assert calls == ["maint"]
+
+
+def test_rank_prefers_freshest_within_state_then_identity(tmp_path: Path) -> None:
+    """Review L2: recency wins inside one state; ties fall back to identity order."""
+    home = _three_state_home(tmp_path)
+    _seed_state(
+        home,
+        "maint",
+        goals={
+            "goal:s_old": {
+                "status": "running",
+                "turns_used": 2,
+                "max_turns": 20,
+                "last_turn_at": NOW - 9000,
+            }
+        },
+    )
+    _seed_state(
+        home,
+        "default",
+        goals={
+            "goal:s_new": {
+                "status": "running",
+                "turns_used": 2,
+                "max_turns": 20,
+                "last_turn_at": NOW - 8000,
+            }
+        },
+    )
+    write_sessions(
+        home,
+        [
+            {
+                "id": "s_old",
+                "profile_name": "maint",
+                "started_at": NOW - 12000,
+                "last_activity_at": NOW - 9000,
+                "archived": 0,
+            }
+        ],
+        profile="maint",
+    )
+    write_sessions(
+        home,
+        [
+            {
+                "id": "s_new",
+                "profile_name": "default",
+                "started_at": NOW - 11000,
+                "last_activity_at": NOW - 8000,
+                "archived": 0,
+            }
+        ],
+    )
+    _seed_active(home, "maint", [])
+    _seed_active(home, "default", [])
+    row = _row(home, tmp_path, thresholds={"agents_limit": 1})
+    page = [(a["state"], a["session_id"]) for a in row["agents"]]
+    assert page == [("stalled", "s_new")]
+    assert row["agents_state"] != "empty"
+    # exact-tie determinism: same state, same freshness -> (profile, session_id)
+    _seed_state(
+        home,
+        "maint",
+        goals={
+            "goal:s_old": {
+                "status": "running",
+                "turns_used": 2,
+                "max_turns": 20,
+                "last_turn_at": NOW - 8000,
+            }
+        },
+    )
+    write_sessions(
+        home,
+        [
+            {
+                "id": "s_old",
+                "profile_name": "maint",
+                "started_at": NOW - 12000,
+                "last_activity_at": NOW - 8000,
+                "archived": 0,
+            }
+        ],
+        profile="maint",
+    )
+    write_sessions(
+        home,
+        [
+            {
+                "id": "s_new",
+                "profile_name": "default",
+                "started_at": NOW - 11000,
+                "last_activity_at": NOW - 8000,
+                "archived": 0,
+            }
+        ],
+    )
+    row = _row(home, tmp_path, thresholds={"agents_limit": 1})
+    assert [(a["profile"], a["session_id"]) for a in row["agents"]] == [("default", "s_new")]
+
+
+def test_agents_limit_below_one_is_rejected() -> None:
+    """Review L1: 0 clipped every row; a negative limit inverted the slice."""
+    import pytest
+
+    from hermes_fleetwatch.core.config import ConfigError
+
+    for bad in (0, -5):
+        with pytest.raises(ConfigError):
+            Config.from_mapping({"homes": ["/nonexistent"], "thresholds": {"agents_limit": bad}})

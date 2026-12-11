@@ -24,6 +24,8 @@ from typing import Any, Final
 
 __all__ = [
     "ENVELOPE_STATES",
+    "PLATFORM_SKIP_SIGNALS",
+    "is_platform_skip",
     "FleetwatchError",
     "ERROR_CODES",
     "ERROR_STATES",
@@ -42,6 +44,28 @@ class FleetwatchError(Exception):
 
 
 SCHEMA_VERSION: Final = 1
+
+#: FM-31f: signals whose ``unknown`` state can mean "the OS has no such channel"
+#: rather than "the host is degraded" — the macOS ``ps`` environment gap behind the
+#: dispatch guard, and a platform without ``getloadavg`` behind the cpu probe.
+#: These are *not-applicable* readings: host-level aggregates
+#: (:func:`hermes_fleetwatch.core.ops_view._host_block`, the fleet row ``state`` and
+#: the tool envelope :func:`hermes_fleetwatch.mcp_server.tools._aggregate`) must skip
+#: them, while per-section envelopes keep showing them. The code alone is not enough —
+#: an emitter must not free itself from health voting by reusing the code — so the
+#: signal name has to match too (defense in depth; the resources per-pid *failure*
+#: branch therefore reports ``E_PARTIAL_NODE`` instead).
+PLATFORM_SKIP_SIGNALS: Final = frozenset({"dispatch_guard.worker_env", "resources.cpu"})
+
+
+def is_platform_skip(env: object) -> bool:
+    """True when an envelope is a by-design missing OS probe channel, not a defect."""
+    return (
+        isinstance(env, dict)
+        and env.get("code") == "E_PLATFORM_UNSUPPORTED"
+        and str(env.get("signal")) in PLATFORM_SKIP_SIGNALS
+    )
+
 
 #: Legal values for ``envelope()["state"]``. ``empty`` is legal only after a successful
 #: read returning zero rows; ``unreachable`` is never an alias for ``empty``.

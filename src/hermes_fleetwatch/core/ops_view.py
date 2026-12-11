@@ -25,6 +25,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Final
 
+from . import is_platform_skip
 from .config import Config
 from .proc import pid_alive as default_pid_alive
 from .profiles import session_activity
@@ -261,7 +262,21 @@ def _host_block(node: Any, read_at: int) -> dict[str, Any]:
     identity = identity if isinstance(identity, dict) else {}
     host = identity.get("hostname")
     host = host if isinstance(host, str) and host else "unknown"
-    states = [str(env.get("state")) for env in _envelopes(node) if isinstance(env, dict)]
+    states = []
+    for env in _envelopes(node):
+        if not isinstance(env, dict):
+            continue
+        st = str(env.get("state"))
+        #: FM-31f: a platform-skipped probe (``is_platform_skip`` — a whitelisted
+        #: signal whose channel the OS simply does not expose, e.g. macOS ``ps``
+        #: environments behind dispatch_guard.worker_env) is unknown BY DESIGN, not a
+        #: health fact. Counting it made a fully healthy macOS host report
+        #: ``host_state: unknown`` forever, conflating probe availability with health
+        #: judgement. It stays visible inside its own section and leaves every host-level
+        #: aggregate (this vote, the fleet row state, the tool envelope _aggregate).
+        if is_platform_skip(env):
+            continue
+        states.append(st)
     host_state = _worst(states)
     count = len(states)
     if host_state == "unreachable":
@@ -729,9 +744,20 @@ def build_ops_view(
     gateway = _gateway_view(getattr(node, "gateway", {}) or {}, read_at)
 
     profiles_env_state = _state_of(node.profiles, "profiles")
+    #: FM-31f (DESIGN §5.9): the session-derived DETAIL rows of this view —
+    #: ``profile_activity`` entries and ``agents`` entries — are exposed only for
+    #: profiles named in ``sessions.allow_profiles``, the same default-deny allowlist
+    #: the session tools enforce. A non-allowlisted profile is counted, never named,
+    #: reasoned, nor opened: the previous build enumerated every co-tenant's activity
+    #: (and opened every ``state.db`` to compute per-profile agent verdicts) even when
+    #: exactly one profile was allowlisted. The gateway-level profile INVENTORY on the
+    #: fleet_status row (issue #6) is a distinct published contract and stays ungated.
+    allowed = set(cfg.sessions.allow_profiles)
     profile_rows: list[dict[str, Any]] = []
     for row in _rows_of(node.profiles, "profiles"):
         name = _profile_of(row.get("name"))
+        if name not in allowed:
+            continue
         raw_sessions = row.get("active_sessions")
         sessions: dict[str, Any] = raw_sessions if isinstance(raw_sessions, dict) else {}
         activity = str(row.get("activity") or "unknown")
@@ -752,23 +778,26 @@ def build_ops_view(
                 ),
             }
         )
-    default_activity = session_activity(home, _DEFAULT_PROFILE, read_at=read_at)
-    profile_rows.insert(
-        0,
-        {
-            "profile": _DEFAULT_PROFILE,
-            "activity": default_activity.get("activity"),
-            "session_count": default_activity.get("session_count"),
-            "session_ids": default_activity.get("session_ids") or [],
-            "state": default_activity.get("activity"),
-            "read_at": _iso(read_at),
-            "age_s": _age(read_at, default_activity.get("mtime")),
-            "reason_code": (
-                None if default_activity.get("activity") != "unknown" else "E_ACTIVITY_UNAVAILABLE"
-            ),
-            "reason": str(default_activity.get("error") or ""),
-        },
-    )
+    if _DEFAULT_PROFILE in allowed:
+        default_activity = session_activity(home, _DEFAULT_PROFILE, read_at=read_at)
+        profile_rows.insert(
+            0,
+            {
+                "profile": _DEFAULT_PROFILE,
+                "activity": default_activity.get("activity"),
+                "session_count": default_activity.get("session_count"),
+                "session_ids": default_activity.get("session_ids") or [],
+                "state": default_activity.get("activity"),
+                "read_at": _iso(read_at),
+                "age_s": _age(read_at, default_activity.get("mtime")),
+                "reason_code": (
+                    None
+                    if default_activity.get("activity") != "unknown"
+                    else "E_ACTIVITY_UNAVAILABLE"
+                ),
+                "reason": str(default_activity.get("error") or ""),
+            },
+        )
 
     goals_state = _state_of(node.goals, "goals")
     loops_state = _state_of(node.loops, "loops")
@@ -787,10 +816,24 @@ def build_ops_view(
         if name not in names:
             names.append(name)
 
+    #: Every profile name this view could have derived rows from, gated or not. The
+    #: hidden count must not depend on a gated source having been enumerated: a
+    #: co-tenant that only appears in ``node.profiles`` (no goals/loops) still counts.
+    all_profile_names: set[str] = set(names)
+    all_profile_names.update(
+        _profile_of(row.get("name")) for row in _rows_of(node.profiles, "profiles")
+    )
+    #: ``default`` is the host-level profile: it is not enumerated in ``node.profiles``
+    #: yet its state.db and activity chain exist, so it must count when hidden.
+    all_profile_names.add(_DEFAULT_PROFILE)
+    hidden_profiles = sum(1 for n in all_profile_names if n and n not in allowed)
+
     since = read_at - int(cfg.thresholds.agent_activity_window_s)
     agents: list[dict[str, Any]] = []
     sessions_state = "ok"
     for name in names:
+        if name not in allowed:
+            continue
         activity_row = next((row for row in profile_rows if row["profile"] == name), None)
         activity = str(activity_row["state"]) if activity_row else "unknown"
         if activity_row is None:
@@ -944,17 +987,61 @@ def build_ops_view(
             )
 
     limit = int(cfg.thresholds.agents_limit)
-    truncated = len(agents) > limit
+    agents_total = len(agents)
+    #: FM-31f: the cap must not be discovery order. A head slice let one dormant
+    #: co-tenant's alphabetical history crowd every actionable row off the page.
+    #: Rank the actionable states first (running > waiting > stalled > unknown >
+    #: stopped), then the freshest activity, then name/session_id for determinism.
+    _state_rank = {"running": 0, "waiting": 1, "stalled": 2, "unknown": 3, "stopped": 4}
+
+    def _agent_sort_key(row: dict[str, Any]) -> tuple[int, float, str, str]:
+        ts = row.get("last_activity_ts")
+        epoch = 0.0
+        if isinstance(ts, str) and ts:
+            try:
+                epoch = (
+                    datetime.strptime(ts, "%Y-%m-%dT%H:%M:%SZ")
+                    .replace(tzinfo=timezone.utc)
+                    .timestamp()
+                )
+            except ValueError:
+                epoch = 0.0
+        return (
+            _state_rank.get(str(row.get("state")), 3),
+            -epoch,
+            str(row.get("profile")),
+            str(row.get("session_id")),
+        )
+
+    agents.sort(key=_agent_sort_key)
+    #: M2/L1 (review): the cap never clips below one row, and the node's verdict is
+    #: computed on the FULL scoped set BEFORE the display slice — a stale running
+    #: agent cut off page one must not turn the node into "empty" or hide its unknown.
+    limit = max(1, limit)
+    truncated = agents_total > limit
+    verdict_states = {row["state"] for row in agents}
+    #: Nothing in common between sessions.allow_profiles and this node's inventory
+    #: means NOTHING was examined — "empty" would claim a verified-empty fleet, which
+    #: is exactly what docs/fleet-status.md forbids ("an empty list is never a
+    #: verified-empty fleet"). Default-deny out of the box lands here.
+    examined = bool(allowed & all_profile_names)
     agents = agents[:limit]
 
-    if not agents:
+    if not agents_total:
         if host["host_state"] == "unreachable" or profiles_env_state not in _READABLE:
             agents_state = "unreachable"
+        elif not examined:
+            agents_state = "unknown"
         else:
             agents_state = "empty"
     else:
-        row_states = {row["state"] for row in agents}
-        if "unknown" in row_states or host["host_state"] not in _READABLE or sessions_state != "ok":
+        #: FM-31f: the agents verdict reads the session data itself (row states +
+        #: sessions readability), NOT ``host_state``. Host health answers "is this
+        #: node degraded" (which after the H1 fix still counts real probe failures,
+        #: e.g. the resources per-pid branch as E_PARTIAL_NODE); a degraded *other*
+        #: channel says nothing about whether state.db rows were readable. Genuinely
+        #: unreachable homes take the branch above.
+        if "unknown" in verdict_states or sessions_state != "ok":
             agents_state = "unknown"
         else:
             agents_state = "ok"
@@ -963,9 +1050,23 @@ def build_ops_view(
         "host": host,
         "gateway": gateway,
         "profile_activity": profile_rows,
+        "profile_activity_hidden": hidden_profiles,
+        "profile_activity_note": (
+            f"{hidden_profiles} profile(s) hidden by sessions.allow_profiles"
+            if hidden_profiles
+            else ""
+        ),
         "agents": agents,
+        "agents_total": agents_total,
+        "agents_shown": len(agents),
         "agents_state": agents_state,
         "agents_truncated": truncated,
+        "agents_truncated_reason": "E_AGENT_LIMIT_TRUNCATED" if truncated else None,
+        "agents_next_action": (
+            "fleet_agents returns the full allow-scoped set via cursor pagination"
+            if truncated
+            else ""
+        ),
     }
 
 

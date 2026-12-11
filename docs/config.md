@@ -137,7 +137,7 @@ left as decorative config.
 | `thresholds.agent_stop_s` | integer | `3600` | M3.1b: zero activity evidence for longer than this (plus absence from `active_sessions`) is the only path to the `stopped` verdict. |
 | `thresholds.agent_goal_stall_s` | integer | `3600` | M3.1b: agent-row goal idle bound (`stalled` when a turn is older than this and no wait is mechanically backed). |
 | `thresholds.agent_barrier_grace_s` | integer | `200` | M3.1b: grace for an expired `waiting_until` and for a free-text `waiting_reason` before a wait counts as unbacked. |
-| `thresholds.agents_limit` | integer | `200` | M3.1b: hard cap on `fleet_status` agent rows per node; `agents_truncated` reports when it bites. |
+| `thresholds.agents_limit` | integer | `200` | M3.1b: hard cap on `fleet_status` agent rows per node (must be >= 1, validated at config load); `agents_truncated`/`agents_total`/`agents_shown` report when it bites, the kept page is ranked by actionable state then recency, and the node verdict is computed before the clip (FM-31f). `fleet_agents` remains the paginated full-set API. |
 
 ## `resources`
 
@@ -180,7 +180,7 @@ Output redaction is always on; these keys only add patterns.
 
 | key | type | default | meaning |
 | --- | --- | --- | --- |
-| `sessions.allow_profiles` | array of names | `[]` | **Allowlist.** A profile not named here is never resolved to a path and never opened. Empty means no profile is readable. |
+| `sessions.allow_profiles` | array of names | `[]` | **Allowlist.** A profile not named here is never resolved to a path and never opened. Empty means no profile is readable. **Upgrade note (FM-31f):** since M3.1b `fleet_status` detail rows (`profile_activity`, `agents`) also honor this list — an existing un-allowlisted deployment sees those rows count-only (`profile_activity_hidden`) and `agents_state: unknown` after upgrading; add the profiles you operate to the list to restore them. |
 | `sessions.default_limit` | integer | `30` | Page size when the caller omits `limit`. Must be ≥ 1 and ≤ `max_limit`. |
 | `sessions.max_limit` | integer | `100` | Hard ceiling on page size (1–100; a config cannot raise it above the §5.9 ceiling). A larger `limit` is clamped and the effective value echoed. |
 | `sessions.max_message_chars` | integer | `4000` | Per-message body cap; longer bodies are cut and flagged. |
