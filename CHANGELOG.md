@@ -278,6 +278,39 @@ belongs to the entry that changed it; earlier, still-correct counts stay as reco
     `schema/fleetwatch-config.schema.json` document every config section, validated by a
     stdlib-only test.
 
+- **M3.3 — owner-gated ops update script (`ops/update_fleetwatch.py`, card `t_f2f45e94`).**
+  A stdlib-only operator tool that updates an ops checkout, proves the MCP surface, and can
+  roll back without touching monitored state. It deliberately does not import the package, so
+  it still plans or recovers when the package itself is broken; no dependency was added.
+  - Modes: `--plan` (default, ordered steps, no side effects, no journal), `--run`,
+    `--check-after`, and `--rollback [--sha]`. `--json` makes any mode machine-readable.
+  - `--run` order: record `HEAD` → `git status --porcelain` clean check (untracked own journal
+    exempt) → `git pull --ff-only` → `uv sync --extra mcp --locked` → `--check` plus an
+    `initialize`/`tools/list` stdio probe asserting the eleven tool names → tunnel restart step
+    → connectivity check when `http.enabled`. A dirty checkout aborts before any pull and is
+    journalled as `aborted`; a diverged branch fails the ff-only pull without merging or
+    resetting. A failed sync/validation/connectivity rolls back with `git checkout <pre_sha>`
+    and a locked sync, journalled as `rolled_back` with `rollback_sha`.
+  - **Restart is print-only.** The step is skipped unless `--restart-service` and
+    `FLEETWATCH_OWNER_APPROVED=1` are both present; even then the script only prints
+    `launchctl kickstart -k gui/$(id -u)/sh.brew.tunnel-client` and never executes it. The
+    tunnel client is shared production infrastructure and its restart stays owner-operated;
+    tunnel ID/auth and Claude/ChatGPT connector configuration are not touched, so
+    re-registration is not required in principle and clients re-list tools on reconnect.
+  - Every run appends one JSON line to `ops/update-log.jsonl` (`ts_utc`, `repo`, `pre_sha`,
+    `post_sha`, `steps[].{name,status,duration_ms}`, `result`, `rollback_sha?`). Output and
+    journal pass through redaction: `$HOME` becomes `~`, and key/token/PEM shapes become
+    `[redacted-credential]`/`[redacted-private-key]`. `~/.hermes/auth.json` and `.env` files
+    are never opened. The journal is git-ignored.
+  - Usage, the owner-approval boundary, journal schema, exit codes, limits and the
+    ChatGPT/Claude tool re-discovery note are in `docs/ops-update.md`, linked from `README.md`.
+  - Tests: 1017 total (base-only 919, ignoring `tests/test_mcp_server.py`) (at 32670b3), adding
+    `tests/test_ops_update.py` — throwaway git repositories plus a fake `uv` PATH shim assert
+    plan order, dirty abort, ff-only pull (including a diverged branch), journal schema and
+    redaction, rollback of a failed `--check` and a failed stdio probe, the restart double gate
+    (print-only even when approved, `launchctl` never invoked), and secret-free journal content
+    for crafted `sk-`/`ghp_`/`xoxb`/PEM failures.
+
 ### Changed
 
 - **FM-31f — `fleet_status` detail rows are scoped to `sessions.allow_profiles`.**
