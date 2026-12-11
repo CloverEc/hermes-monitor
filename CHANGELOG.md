@@ -320,6 +320,8 @@ belongs to the entry that changed it; earlier, still-correct counts stay as reco
   - Tests: 0 new tests (documentation only); full suite 1002 passed, including
     `tests/test_mcp_server.py` (at `02d7bdf`).
   - A follow-up polish commit (independent-review fixes) tightens the copy — the `critical`
+    severity definition, the `--version` placeholder, the keychain mention in `config.yml`, and
+    the redaction-helper pointer — without changing behavior. No test count changes.
 
 - **M3.3 — owner-gated ops update script (`ops/update_fleetwatch.py`, card `t_f2f45e94`).**
   A stdlib-only operator tool that updates an ops checkout, proves the MCP surface, and can
