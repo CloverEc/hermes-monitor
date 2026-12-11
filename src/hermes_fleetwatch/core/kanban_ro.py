@@ -68,6 +68,8 @@ __all__ = [
     "CURSOR_VERSION",
     "DEFAULT_LIMIT",
     "KANBAN_SIGNAL_BOARD",
+    "KANBAN_SIGNAL_BOARDS",
+    "KANBAN_SIGNAL_TASKS",
     "KanbanError",
     "MAX_LIMIT",
     "Page",
@@ -75,13 +77,18 @@ __all__ = [
     "fetch_task",
     "list_comments",
     "list_events",
+    "list_task_page",
     "list_tasks",
     "read_board_snapshot",
+    "TaskPage",
+    "TASK_PAGE_BUDGET_BYTES",
+    "TASK_PAGE_LIMIT",
 ]
 
 #: Signal names the tool layer (FM-32a.3) puts on the envelopes.
 KANBAN_SIGNAL_BOARD: Final = "kanban.board"
 KANBAN_SIGNAL_BOARDS: Final = "kanban.boards"
+KANBAN_SIGNAL_TASKS: Final = "kanban.tasks"
 
 #: Cursor payload grammar. ``h``/``b`` bind the board, ``s`` the task scope, ``f`` the
 #: filter fingerprint and ``a`` the keyset anchor. ``k`` and ``d`` make a cursor from
@@ -103,6 +110,16 @@ _KANBAN_DEFAULTS: Final = KanbanCfg()
 COMMENT_PAGE_LIMIT: Final = _KANBAN_DEFAULTS.comment_page_limit
 #: Per-call ceiling on returned (redacted, per-comment-capped) comment body characters.
 COMMENT_BODY_BUDGET_BYTES: Final = _KANBAN_DEFAULTS.comment_body_budget_bytes
+
+#: ``fleet_tasks`` page defaults (FM-32a.4.1): 100 rows unless the caller asks for fewer,
+#: clamped at the DESIGN §6.7.5 hard cap of :data:`MAX_LIMIT` (500).
+TASK_PAGE_LIMIT: Final = 100
+
+#: Per-call ceiling on the serialized rows a task page may return, in bytes. Same shape as
+#: the ``kanban.comment_body_budget_bytes`` budget (FM-32a.3, issue #18): rows are kept
+#: newest-first until the next one would overshoot, and the caller learns how many were
+#: dropped so the response size is bounded without silently losing data.
+TASK_PAGE_BUDGET_BYTES: Final = 65536
 
 #: Real rows exceed these caps (fact sheet: titles ≤ 250 chars, comment bodies ≤ 8790,
 #: event payloads ≤ 1615), so truncation is exercised by live data, not hypothetical.
@@ -224,6 +241,27 @@ class Page:
         yield self.truncated_reason
 
 
+@dataclass(frozen=True, slots=True)
+class TaskPage:
+    """One offset-addressed page of ``fleet_tasks`` rows (FM-32a.4.1).
+
+    Offset paging (not keyset) is the published contract for this tool, so ``next_offset``
+    is the only continuation token: there is no cursor to leak a fingerprint or a board
+    identity into. ``dropped`` counts rows removed by the per-call byte budget so a caller
+    can tell a budget stop from the end of the board; the read itself still succeeded.
+    """
+
+    rows: list[dict[str, Any]]
+    offset: int
+    limit: int
+    has_more: bool
+    next_offset: int | None
+    dropped: int
+    revision: dict[str, Any]
+    tier: str
+    read_at: int
+
+
 # ---------------------------------------------------------------------------
 # discovery
 # ---------------------------------------------------------------------------
@@ -245,6 +283,13 @@ def discover_boards(cfg: Config) -> list[BoardRef]:
     semantics; this API cannot resolve a glob to one database).
     """
     slugs = literal_board_slugs(cfg.boards.include)
+    if not slugs:
+        return []
+    # ``exclude`` wins over an include match (docs/config.md): a board the operator
+    # subtracted is not readable through the tool API either, and it is subtracted before
+    # any directory is resolved so an excluded board is not even stat()ed.
+    excluded = set(literal_board_slugs(cfg.boards.exclude, path="$.boards.exclude"))
+    slugs = tuple(slug for slug in slugs if slug not in excluded)
     if not slugs:
         return []
 
@@ -331,6 +376,7 @@ def read_board_snapshot(
             revision = _revision(read.conn)
             counts = _counts(read.conn)
             by_status = _counts_by_status(read.conn)
+            last_activity = _last_activity(read.conn)
             tiers = {
                 "tasks": bool(_columns(read.conn, "tasks")),
                 "task_events": bool(_columns(read.conn, "task_events")),
@@ -358,6 +404,9 @@ def read_board_snapshot(
         "tables": tiers,
         "counts": counts,
         "counts_by_status": by_status,
+        # Newest timestamp the board itself records (tasks, events, comments), never a
+        # file mtime: a writer that touches the DB without committing is not activity.
+        "last_activity_at": last_activity,
         "unknown_statuses": sorted(set(by_status) - KNOWN_TASK_STATUSES),
         "revision": revision,
     }
@@ -500,6 +549,136 @@ def list_tasks(
         tier=tier,
         read_at=stamp,
     )
+
+
+#: ``fleet_tasks`` row shape (FM-32a.4.1). Titles are included here — the tool exists to
+#: show them — but only redacted and capped exactly like :func:`fetch_task` does.
+_TASK_PAGE_COLUMNS: Final = (
+    "id",
+    "status",
+    "assignee",
+    "priority",
+    "created_by",
+    "created_at",
+    "started_at",
+    "completed_at",
+    "last_heartbeat_at",
+)
+
+
+def list_task_page(
+    board: BoardRef,
+    *,
+    status: str | None = None,
+    assignee: str | None = None,
+    limit: int = TASK_PAGE_LIMIT,
+    offset: int = 0,
+    cfg: Config | None = None,
+    tmp_root: str | Path | None = None,
+    read_at: int | None = None,
+    budget_bytes: int = TASK_PAGE_BUDGET_BYTES,
+) -> TaskPage:
+    """One offset-addressed page of tasks, newest first, with redacted titles.
+
+    This is the read behind the ``fleet_tasks`` tool. It is deliberately *not* a second
+    :func:`list_tasks` mode: that function pages by opaque keyset cursor because callers
+    may be resuming a scan, while the tool publishes ``offset``/``has_more``/``next_offset``
+    and must stay reproducible for a caller that only ever sees integers.
+
+    ``limit`` is validated against the same 1..:data:`MAX_LIMIT` range as every other
+    kanban read (so the 500-row ceiling of :func:`read_board_snapshot` is not quietly
+    exceeded); clamping happens in the tool layer, which reports it as a payload flag
+    rather than an error. Rows are serialized as compact JSON and accumulated until
+    ``budget_bytes`` would be exceeded, so one call can never return an unbounded body;
+    the number dropped is reported instead of silently shortening the page.
+    """
+    page_size = _validate_limit(limit)
+    if not isinstance(offset, int) or isinstance(offset, bool):
+        raise ValueError("offset must be an integer")
+    if offset < 0:
+        raise ValueError("offset must be >= 0")
+    if budget_bytes < 1:
+        raise ValueError("budget_bytes must be positive")
+    normalized_status = _normalize_status(status)
+    if status is not None and normalized_status is None:
+        raise ValueError("status must be a non-empty string")
+    assignee_filter = None if assignee is None else str(assignee)
+    if assignee_filter is not None and assignee_filter.strip() == "":
+        raise ValueError("assignee must be a non-empty string")
+
+    with _query_open(board, cfg, tmp_root=tmp_root, action="list tasks") as read:
+        available = _columns(read.conn, "tasks")
+        _require_schema(read.conn, "tasks", ("id", "status", "created_at"))
+        select_parts = [
+            name if name in available else f"NULL AS {name}" for name in _TASK_PAGE_COLUMNS
+        ]
+        select_parts.append("title" if "title" in available else "NULL AS title")
+
+        clauses: list[str] = []
+        params: list[Any] = []
+        if normalized_status is not None:
+            clauses.append("lower(trim(status)) = ?")
+            params.append(normalized_status)
+        if assignee_filter is not None:
+            clauses.append("assignee = ?")
+            params.append(assignee_filter)
+        where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+        sql = (
+            f"SELECT {', '.join(select_parts)} FROM tasks{where} "
+            "ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?"
+        )
+        params.extend([page_size + 1, offset])
+        cursor_obj = read.conn.execute(sql, params)
+        names = [description[0] for description in cursor_obj.description or ()]
+        raws = cursor_obj.fetchall()
+        has_more = len(raws) > page_size
+        delivered = raws[:page_size]
+        rows = [_task_page_row(dict(zip(names, raw, strict=False))) for raw in delivered]
+        revision = _revision(read.conn)
+        tier = read.tier
+
+    kept: list[dict[str, Any]] = []
+    used = 0
+    for row in rows:
+        size = len(json.dumps(row, separators=(",", ":"), default=str).encode("utf-8"))
+        if kept and used + size > budget_bytes:
+            break
+        kept.append(row)
+        used += size
+    dropped = len(rows) - len(kept)
+    more = has_more or dropped > 0
+    return TaskPage(
+        rows=kept,
+        offset=offset,
+        limit=page_size,
+        has_more=more,
+        next_offset=(offset + len(kept)) if more else None,
+        dropped=dropped,
+        revision=revision,
+        tier=tier,
+        read_at=_now(read_at),
+    )
+
+
+def _task_page_row(raw: dict[str, Any]) -> dict[str, Any]:
+    row: dict[str, Any] = {name: raw.get(name) for name in _TASK_PAGE_COLUMNS}
+    row["status"] = _normalize_status(raw.get("status"))
+    row["status_known"] = row["status"] in KNOWN_TASK_STATUSES
+    title = raw.get("title")
+    text = "" if title is None else redact_text(str(title))
+    title_chars = len(text)
+    truncated = title_chars > MAX_TITLE_CHARS
+    row["title"] = text[:MAX_TITLE_CHARS]
+    row["title_chars"] = title_chars
+    row["title_truncated"] = truncated
+    # ``updated_at`` is derived from the columns Hermes writers stamp; the tasks table has
+    # no dedicated updated_at, and inventing one would make "last touched" a lie.
+    stamps = [
+        _int_or_zero(raw.get(name))
+        for name in ("started_at", "completed_at", "last_heartbeat_at", "created_at")
+    ]
+    row["updated_at"] = max(stamps) if any(stamps) else raw.get("created_at")
+    return row
 
 
 def fetch_task(
@@ -1141,6 +1320,23 @@ def _counts_by_status(conn: sqlite3.Connection) -> dict[str, int]:
         "SELECT lower(trim(status)) AS status, COUNT(*) FROM tasks GROUP BY 1 ORDER BY 1"
     ).fetchall()
     return {str(status): int(count) for status, count in rows if status is not None}
+
+
+def _last_activity(conn: sqlite3.Connection) -> int | None:
+    """Newest ``created_at`` the board records across tasks, events and comments.
+
+    Only tables that exist are consulted, so an older schema reports what it can prove
+    instead of failing the snapshot. ``None`` means "successfully read, no timestamp at
+    all" (an empty board), never an unreadable board.
+    """
+    stamps: list[int] = []
+    for table in ("tasks", "task_events", "task_comments"):
+        if not _columns(conn, table):
+            continue
+        row = conn.execute(f"SELECT MAX(created_at) FROM {table}").fetchone()
+        if row is not None and row[0] is not None:
+            stamps.append(int(row[0]))
+    return max(stamps) if stamps else None
 
 
 def _revision(conn: sqlite3.Connection) -> dict[str, Any]:

@@ -99,6 +99,8 @@ EXPECTED_TOOLS: Final[tuple[str, ...]] = (
     "fleet_agents",
     "fleet_providers",
     "fleet_provider_limits",
+    "fleet_boards",
+    "fleet_tasks",
 )
 
 #: Ordered plan. ``--run`` executes exactly these names in this order.

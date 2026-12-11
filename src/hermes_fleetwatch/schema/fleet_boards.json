@@ -1,36 +1,19 @@
 {
   "name": "fleet_boards",
-  "description": "Board inventory per node: current slug, task counts by status, freshness envelopes.",
+  "description": "Read-only inventory of the boards named in boards.include: per board the host identity, task counts by status and last activity. A board that cannot be read keeps a coded row; an unreadable fleet is never an empty list.",
   "inputSchema": {
     "type": "object",
-    "properties": {
-      "node": {
-        "type": "string",
-        "description": "Node name from config; omitted means every enabled node."
-      },
-      "board": {
-        "type": "string",
-        "description": "Kanban board slug; omitted means all boards."
-      },
-      "since": {
-        "type": "string",
-        "description": "ISO-8601 timestamp or duration (e.g. 2h); collection window start."
-      },
-      "limit": {
-        "type": "integer",
-        "minimum": 1,
-        "maximum": 1000,
-        "description": "Maximum rows returned."
-      }
-    },
-    "required": [],
+    "properties": {},
     "additionalProperties": false
   },
   "outputSchema": {
     "$ref": "core/envelope.schema.json"
   },
   "x-payload-keys": [
-    "node",
-    "boards"
+    "boards",
+    "count",
+    "allowlist",
+    "truncated",
+    "dropped"
   ]
 }

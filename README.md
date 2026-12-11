@@ -222,6 +222,8 @@ python -m hermes_fleetwatch.mcp_server --stdio --homes ~/.hermes   # same server
 | `fleet_agents` | agent inventory from durable session columns, with usage and delegation roll-ups |
 | `fleet_providers` | configured providers and role routes for allow-listed profiles, from local config only |
 | `fleet_provider_limits` | declared-unavailable limit surface: rows carry `null` plus a closed `NA_*` reason |
+| `fleet_boards` | the boards named in `boards.include`: host identity, task counts by status, last activity — a board that cannot be read keeps a coded row ([contract](docs/kanban.md)) |
+| `fleet_tasks` | one allowed board's task rows, offset-paged (default 100, hard cap 500), redacted titles, bounded by a response byte budget ([contract](docs/kanban.md)) |
 
 `fleet_findings` separates live problems from cleared ones: every finding carries `status`
 (`ongoing` / `resolved` / `indeterminate`) plus a `first_observed_ts` / `last_observed_ts`

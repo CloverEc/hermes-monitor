@@ -23,13 +23,27 @@ Design notes:
 from __future__ import annotations
 
 import functools
+import json
 import re
+import time
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any, Final
 
 from hermes_fleetwatch.core import envelope, is_platform_skip
 from hermes_fleetwatch.core.config import Config
+from hermes_fleetwatch.core.kanban_ro import (
+    KANBAN_SIGNAL_BOARDS,
+    KANBAN_SIGNAL_TASKS,
+    MAX_LIMIT,
+    TASK_PAGE_BUDGET_BYTES,
+    TASK_PAGE_LIMIT,
+    KanbanError,
+    discover_boards,
+    list_task_page,
+    read_board_snapshot,
+)
+from hermes_fleetwatch.core.nodes import node_id
 from hermes_fleetwatch.core.ops_view import build_ops_view
 from hermes_fleetwatch.core.providers import ProvidersApi
 from hermes_fleetwatch.core.redact import REDACTED, redact_obj, redact_text
@@ -47,6 +61,8 @@ __all__ = [
     "TOOL_NAMES",
     "guard_internal_errors",
     "findings_document",
+    "kanban_boards_document",
+    "kanban_tasks_document",
     "session_messages_document",
     "session_relations_document",
     "session_search_document",
@@ -73,10 +89,22 @@ TOOL_NAMES: Final[tuple[str, ...]] = (
     "fleet_agents",
     "fleet_providers",
     "fleet_provider_limits",
+    "fleet_boards",
+    "fleet_tasks",
 )
 
 #: States that make a whole-document read "not clean" even when the document is returned.
 _BAD_ORDER: Final[tuple[str, ...]] = ("unreachable", "unknown", "stale")
+
+#: Response byte budget for ``fleet_boards``. Small in practice (one row per allowlisted
+#: board), but bounded for the same reason as task pages: a document's size must not
+#: depend on how the operator wrote the config.
+_KANBAN_BOARDS_BUDGET_BYTES: Final = 65536
+
+
+def _now(read_at: int | None = None) -> int:
+    """Epoch seconds for the envelope, injectable so tests are not clock-dependent."""
+    return int(time.time()) if read_at is None else int(read_at)
 
 
 # --- redaction ---------------------------------------------------------------------
@@ -809,3 +837,283 @@ def agents_document(
         limit=limit,
         cursor=cursor,
     )
+
+
+# --- kanban tools (FM-32a.4.1) -------------------------------------------------------
+#
+# ``fleet_boards`` and ``fleet_tasks`` are the first two tools of the dedicated kanban
+# read API (DESIGN §6.7). Both are thin envelopes over :mod:`core.kanban_ro`: the copy-tier
+# snapshot, the allowlist resolution and the redaction already live there, and this layer
+# only decides what a *client* sees — including the two things the core must not decide:
+# how a non-allowlisted board is refused, and how a page is bounded in bytes.
+
+
+def kanban_boards_document(
+    cfg: Config, *, tmp_root: str | Path | None = None, read_at: int | None = None
+) -> dict[str, Any]:
+    """``fleet_boards``: one row per board named in ``boards.include``.
+
+    The list is the allowlist. A board that cannot be read keeps its row with
+    ``state="unreachable"`` and a code; the envelope then carries the worst state and the
+    matching code. An unreachable fleet therefore never serializes as ``boards: []`` —
+    absence is only ever proven by a successful read (missing ≠ empty).
+    """
+    if not cfg.kanban.enabled:
+        return envelope(
+            KANBAN_SIGNAL_BOARDS,
+            value={"boards": [], "count": 0, "allowlist": []},
+            state="unknown",
+            code="E_KANBAN_DISABLED",
+            reason="kanban tools are disabled (kanban.enabled=false); no board was read",
+            source="",
+        )
+
+    refs = discover_boards(cfg)
+    stamp = _now(read_at)
+    rows: list[dict[str, Any]] = []
+    for ref in refs:
+        snapshot = read_board_snapshot(ref, cfg, tmp_root=tmp_root, read_at=stamp)
+        value = snapshot.get("value")
+        payload = value if isinstance(value, dict) else {}
+        identity = node_id(ref.home).get("value") or {}
+        row_code = snapshot.get("code")
+        row_reason = snapshot.get("reason") or None
+        if snapshot.get("state") == "unreachable" and ref.db_present:
+            # The database is there but the reader could not open or prove it: that is
+            # "unavailable", not "not found" — the two must not collapse into one answer.
+            row_code = "E_UNAVAILABLE"
+        rows.append(
+            {
+                "host": {
+                    "node_id": identity.get("node_id"),
+                    "install_id": identity.get("install_id"),
+                    "hostname": identity.get("hostname"),
+                    "durable": bool(identity.get("durable")),
+                },
+                "home": ref.home,
+                "profile": Path(ref.home).name,
+                "board": ref.slug,
+                "workspace": str(ref.path),
+                "db_present": ref.db_present,
+                "state": snapshot.get("state"),
+                "code": row_code,
+                "reason": row_reason,
+                "counts_by_status": payload.get("counts_by_status", {}),
+                "task_count": (payload.get("counts") or {}).get("tasks", 0),
+                "last_activity_at": payload.get("last_activity_at"),
+                "tier": payload.get("tier"),
+            }
+        )
+
+    kept, dropped = _budget_rows(rows, _KANBAN_BOARDS_BUDGET_BYTES)
+    states = [str(row.get("state")) for row in kept]
+    state = _worst_state(states)
+    code = None
+    reason = ""
+    if state in _BAD_ORDER:
+        worst = next(row for row in kept if row.get("state") == state)
+        code = worst.get("code")
+        reason = str(worst.get("reason") or "")
+    elif state == "empty":
+        reason = (
+            "boards.include names no board, so no board was read "
+            "(an empty allowlist is a successful read, not a failure)"
+        )
+    if dropped:
+        if state not in _BAD_ORDER:
+            code = "E_KANBAN_LIMIT_TRUNCATED"
+            reason = f"{dropped} board row(s) dropped by the response byte budget"
+
+    value = {
+        "boards": kept,
+        "count": len(kept),
+        "allowlist": [ref.slug for ref in refs],
+        "truncated": dropped > 0,
+        "dropped": dropped,
+    }
+    return envelope(
+        KANBAN_SIGNAL_BOARDS,
+        value=_redactor(cfg)(value),
+        state=state,
+        code=code,
+        reason=reason,
+        source=",".join(str(home) for home in cfg.homes),
+        read_at=stamp,
+    )
+
+
+def kanban_tasks_document(
+    cfg: Config,
+    board: str,
+    *,
+    status: str | None = None,
+    assignee: str | None = None,
+    limit: int | None = None,
+    offset: int = 0,
+    tmp_root: str | Path | None = None,
+    read_at: int | None = None,
+) -> dict[str, Any]:
+    """``fleet_tasks``: one offset-addressed page of task rows for one allowed board.
+
+    Scope is decided *before* any SQL runs. A board outside ``boards.include`` is refused
+    with the same ``E_FORBIDDEN`` text whether or not a directory of that name exists, so
+    the tool cannot be used to probe the filesystem; an allowed board whose database is
+    absent is ``E_NOT_FOUND``. Rows carry redacted, capped titles and are bounded by
+    :data:`TASK_PAGE_BUDGET_BYTES`; a budget stop is reported as ``truncated``/``dropped``
+    plus ``E_KANBAN_LIMIT_TRUNCATED``, never as an error.
+    """
+    slug = board.strip()
+    if not cfg.kanban.enabled:
+        return envelope(
+            KANBAN_SIGNAL_TASKS,
+            value={"board": None, "tasks": [], "count": 0},
+            state="unknown",
+            code="E_KANBAN_DISABLED",
+            reason="kanban tools are disabled (kanban.enabled=false); no board was read",
+            source="",
+        )
+
+    refs = [ref for ref in discover_boards(cfg) if ref.slug == slug]
+    if not refs:
+        return _kanban_forbidden(slug)
+    if len(refs) > 1:
+        return envelope(
+            KANBAN_SIGNAL_TASKS,
+            value={"board": None, "tasks": [], "count": 0},
+            state="unknown",
+            code="E_KANBAN_SCOPE_AMBIGUOUS",
+            reason=(
+                f"board {slug!r} is allowlisted under more than one home; "
+                "the task read cannot choose one for the caller"
+            ),
+            source="",
+        )
+    ref = refs[0]
+    if not ref.db_present:
+        return envelope(
+            KANBAN_SIGNAL_TASKS,
+            value={"board": slug, "home": ref.home, "tasks": [], "count": 0},
+            state="unreachable",
+            code="E_NOT_FOUND",
+            reason=f"board {slug!r} has no kanban.db under {ref.home}",
+            source=str(ref.db_path),
+        )
+
+    requested = TASK_PAGE_LIMIT if limit is None else limit
+    clamped = requested > MAX_LIMIT
+    effective = min(requested, MAX_LIMIT)
+    try:
+        page = list_task_page(
+            ref,
+            status=status,
+            assignee=assignee,
+            limit=effective,
+            offset=offset,
+            cfg=cfg,
+            tmp_root=tmp_root,
+            read_at=read_at,
+        )
+    except ValueError as exc:  # a caller-supplied argument the page cannot honour
+        return envelope(
+            KANBAN_SIGNAL_TASKS,
+            value={"board": slug, "home": ref.home, "tasks": [], "count": 0},
+            state="unknown",
+            code="E_PARSE",
+            reason=str(exc),
+            source=str(ref.db_path),
+        )
+    except KanbanError as exc:
+        code = "E_UNAVAILABLE" if exc.state == "unreachable" and ref.db_present else exc.code
+        return envelope(
+            KANBAN_SIGNAL_TASKS,
+            value={"board": slug, "home": ref.home, "tasks": [], "count": 0},
+            state=exc.state,
+            code=code,
+            reason=exc.reason,
+            source=str(ref.db_path),
+        )
+
+    value: dict[str, Any] = {
+        "board": slug,
+        "home": ref.home,
+        "path": str(ref.db_path),
+        "filters": {"status": status, "assignee": assignee},
+        "limit": page.limit,
+        "limit_requested": requested,
+        "limit_clamped": clamped,
+        "offset": page.offset,
+        "count": len(page.rows),
+        "has_more": page.has_more,
+        "next_offset": page.next_offset,
+        "truncated": page.dropped > 0 or clamped,
+        "dropped": page.dropped,
+        "revision": page.revision,
+        "tier": page.tier,
+        "tasks": page.rows,
+    }
+    final_code: str | None
+    if page.dropped:
+        final_state, final_code = "ok", "E_KANBAN_LIMIT_TRUNCATED"
+        final_reason = (
+            f"{page.dropped} row(s) dropped by the {TASK_PAGE_BUDGET_BYTES}-byte "
+            "response budget; continue at next_offset"
+        )
+    elif page.rows:
+        final_state, final_code, final_reason = "ok", None, ""
+    else:
+        final_state, final_code = "empty", None
+        final_reason = "the board was read successfully and no task matched this page or filter"
+    return envelope(
+        KANBAN_SIGNAL_TASKS,
+        value=_redactor(cfg)(value),
+        state=final_state,
+        code=final_code,
+        reason=final_reason,
+        source=str(ref.db_path),
+        read_at=page.read_at,
+    )
+
+
+def _kanban_forbidden(slug: str) -> dict[str, Any]:
+    """Refuse a board the allowlist does not name, without confirming it exists.
+
+    The wording is identical for "no such directory" and "there is one but you may not
+    see it": the caller learns the scope rule, not the filesystem.
+    """
+    return envelope(
+        KANBAN_SIGNAL_TASKS,
+        value={"board": None, "tasks": [], "count": 0},
+        state="unreachable",
+        code="E_FORBIDDEN",
+        reason=(
+            f"board {slug!r} is not allowed by boards.include; only allowlisted boards are readable"
+        ),
+        source="",
+    )
+
+
+def _budget_rows(rows: list[dict[str, Any]], budget: int) -> tuple[list[dict[str, Any]], int]:
+    """Keep rows newest-first until the next one would exceed ``budget`` serialized bytes.
+
+    The first row is always kept so a caller can make progress even when one row alone is
+    larger than the budget (the same rule the FM-32a.3 comment budget uses).
+    """
+    kept: list[dict[str, Any]] = []
+    used = 0
+    for row in rows:
+        size = len(json.dumps(row, separators=(",", ":"), default=str).encode("utf-8"))
+        if kept and used + size > budget:
+            break
+        kept.append(row)
+        used += size
+    return kept, len(rows) - len(kept)
+
+
+def _worst_state(states: Sequence[str]) -> str:
+    """The envelope state for a document built from several rows."""
+    for bad in _BAD_ORDER:
+        if bad in states:
+            return bad
+    if "ok" in states:
+        return "ok"
+    return "empty"

@@ -388,6 +388,27 @@ belongs to the entry that changed it; earlier, still-correct counts stay as reco
     userinfo, `key=value` credentials), and the `E_USAGE` document for each of the three
     argparse refusals under `--json` with stderr-only, empty-stdout behaviour without it.
 
+- **FM-32a.4.1 — fleet_boards + fleet_tasks MCP tools (card `t_38127a48`).**
+  Two read-only kanban tools, published from the single tool registry so the stdio and the
+  HTTP transport advertise byte-identical input schemas (13 tools total).
+  `fleet_boards` lists only the boards named by `boards.include` (literal slugs; `boards.exclude`
+  is subtracted first) and gives each row the host identity, slug, home/profile attribution,
+  counts by status, `last_activity_at` from board-recorded timestamps and its own availability
+  state; an unreadable board keeps a coded row (`E_NOT_FOUND` when no database exists,
+  `E_UNAVAILABLE` — a new envelope code — when one exists but cannot be read), so a failure is
+  never serialised as `boards: []`. `fleet_tasks(board, status?, assignee?, limit?, offset?)`
+  pages newest-first with integer `offset`, `has_more` and `next_offset`, defaults to 100 rows,
+  clamps a limit above the 500-row `read_board` cap (`limit_clamped`, not an error), redacts
+  every title, and stops before exceeding the 65,536-byte page budget
+  (`truncated`/`dropped`, code `E_KANBAN_LIMIT_TRUNCATED`) so a page re-anchors at the last
+  delivered row. A board outside the allowlist is refused with `E_FORBIDDEN` and one wording
+  that never confirms or denies whether the board exists; `kanban.enabled=false` answers
+  `E_KANBAN_DISABLED`. Reads stay copy-tier and write-free (WAL snapshot included).
+  `docs/kanban.md` is new; `README.md` and `docs/chatgpt-connect.md` gained a row each for
+  both tools. Tests: 1079 passed (at this commit), adding the first HTTP `tools/list` parity
+  check, allowlist/exclude/forbidden/not-found/unavailable/disabled cases, offset paging, the
+  limit clamp and the byte-budget drop, plus schema-shape assertions.
+
 ### Changed
 
 - **FM-31f — `fleet_status` detail rows are scoped to `sessions.allow_profiles`.**

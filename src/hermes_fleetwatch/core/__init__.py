@@ -90,6 +90,11 @@ ERROR_STATES: Final[dict[str, tuple[str, ...]]] = {
     "E_LOCK_ABSENT_RO_FAIL": ("unreachable",),
     "E_PARSE": ("unknown",),
     "E_NOT_FOUND": ("unreachable", "unknown"),
+    # FM-32a.4.1: an allowlisted board whose database exists but could not be read (open
+    # failure, corrupt file, schema the reader cannot prove). Distinct from ``E_NOT_FOUND``,
+    # which is a board with no database at all: "there is nothing there" and "there is
+    # something there I could not read" are different answers and must not collapse.
+    "E_UNAVAILABLE": ("unreachable",),
     "E_PLATFORM_UNSUPPORTED": ("unknown",),
     "E_PID_REUSED": ("unknown",),
     "E_STALE_BUDGET": ("stale",),

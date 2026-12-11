@@ -132,7 +132,7 @@ def build_server(
     port: int | None = None,
     tmp_root: Path | None = None,
 ) -> FastMCP:
-    """Construct (but do not start) the MCP server with all seven tools bound to ``cfg``."""
+    """Construct (but do not start) the MCP server with every published tool bound to ``cfg``."""
     http = cfg.http
     server = FastMCP(
         name="hermes-fleetwatch",
@@ -422,6 +422,36 @@ def build_server(
             provider=provider,
             limit=limit,
             cursor=cursor,
+        )
+
+    @server.tool(
+        name="fleet_boards",
+        description=documents["fleet_boards"]["description"],
+        annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False),
+    )
+    def fleet_boards() -> dict[str, Any]:
+        return tool_impl.kanban_boards_document(cfg, tmp_root=tmp_root)
+
+    @server.tool(
+        name="fleet_tasks",
+        description=documents["fleet_tasks"]["description"],
+        annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False),
+    )
+    def fleet_tasks(
+        board: str,
+        status: str | None = None,
+        assignee: str | None = None,
+        limit: int | None = None,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        return tool_impl.kanban_tasks_document(
+            cfg,
+            board,
+            status=status,
+            assignee=assignee,
+            limit=limit,
+            offset=offset,
+            tmp_root=tmp_root,
         )
 
     _bind_published_descriptors(server)

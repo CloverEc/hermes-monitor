@@ -12,7 +12,6 @@ SCHEMA_DIR = Path(__file__).resolve().parents[1] / "src" / "hermes_fleetwatch" /
 TOOLS = (
     "fleet_status",
     "fleet_nodes",
-    "fleet_boards",
     "fleet_board_snapshot",
     "fleet_task_detail",
     "fleet_worker_liveness",
@@ -52,6 +51,15 @@ PROVIDER_TOOLS = (
     "fleet_provider_limits",
 )
 
+#: FM-32a.4.1 kanban tools. ``fleet_boards`` is the allowlist inventory (no arguments at
+#: all); ``fleet_tasks`` is board-scoped with offset paging and the 500-row cap. Neither
+#: takes the node/board/since/limit quartet: the allowlist replaces the "every board"
+#: default, and offset paging replaces opaque cursors.
+KANBAN_TOOLS = (
+    "fleet_boards",
+    "fleet_tasks",
+)
+
 
 def _load(name: str) -> dict:
     return json.loads((SCHEMA_DIR / f"{name}.json").read_text(encoding="utf-8"))
@@ -67,6 +75,7 @@ def test_exactly_the_tool_list_exists() -> None:
         | set(SESSION_TOOLS)
         | set(USAGE_TOOLS)
         | set(PROVIDER_TOOLS)
+        | set(KANBAN_TOOLS)
         | set(MCP_DOC_TOOLS)
         | {CONFIG_SCHEMA}
     )
@@ -77,7 +86,7 @@ def test_envelope_schema_exists() -> None:
 
 
 @pytest.mark.parametrize(
-    "name", TOOLS + SESSION_TOOLS + USAGE_TOOLS + PROVIDER_TOOLS + MCP_DOC_TOOLS
+    "name", TOOLS + SESSION_TOOLS + USAGE_TOOLS + PROVIDER_TOOLS + KANBAN_TOOLS + MCP_DOC_TOOLS
 )
 def test_tool_schema_parses(name: str) -> None:
     doc = _load(name)
@@ -105,14 +114,14 @@ def test_status_schema_declares_only_what_it_honours() -> None:
 
 
 @pytest.mark.parametrize(
-    "name", TOOLS + SESSION_TOOLS + USAGE_TOOLS + PROVIDER_TOOLS + MCP_DOC_TOOLS
+    "name", TOOLS + SESSION_TOOLS + USAGE_TOOLS + PROVIDER_TOOLS + KANBAN_TOOLS + MCP_DOC_TOOLS
 )
 def test_tool_output_schema_refs_envelope(name: str) -> None:
     assert _load(name)["outputSchema"] == {"$ref": "core/envelope.schema.json"}
 
 
 @pytest.mark.parametrize(
-    "name", TOOLS + SESSION_TOOLS + USAGE_TOOLS + PROVIDER_TOOLS + MCP_DOC_TOOLS
+    "name", TOOLS + SESSION_TOOLS + USAGE_TOOLS + PROVIDER_TOOLS + KANBAN_TOOLS + MCP_DOC_TOOLS
 )
 def test_tool_payload_keys_documented(name: str) -> None:
     doc = _load(name)
@@ -340,3 +349,27 @@ def test_provider_limits_params_are_the_closed_design_set() -> None:
     }
     assert schema["additionalProperties"] is False
     assert schema["properties"]["limit"]["maximum"] == 500
+
+
+def test_boards_takes_no_arguments() -> None:
+    """``fleet_boards`` publishes the allowlist, so there is nothing for a caller to scope."""
+    schema = _load("fleet_boards")["inputSchema"]
+    assert schema["properties"] == {}
+    assert "required" not in schema
+    assert schema["additionalProperties"] is False
+
+
+def test_tasks_requires_board_and_caps_limit_at_500() -> None:
+    """The 500-row hard cap matches ``read_board``; >500 is clamped, never an error."""
+    schema = _load("fleet_tasks")["inputSchema"]
+    assert schema["required"] == ["board"]
+    assert schema["properties"]["limit"]["maximum"] == 500
+    assert schema["properties"]["limit"]["minimum"] == 1
+    assert schema["properties"]["offset"]["minimum"] == 0
+    assert schema["additionalProperties"] is False
+
+
+def test_tasks_declares_the_offset_paging_contract() -> None:
+    keys = set(_load("fleet_tasks")["x-payload-keys"])
+    for key in ("has_more", "next_offset", "truncated", "dropped", "limit_clamped", "tasks"):
+        assert key in keys
