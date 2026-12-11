@@ -367,6 +367,18 @@
           "maximum": 262144
         }
       }
+    },
+    "kanban": {
+      "type": "object",
+      "description": "Dedicated kanban read API (DESIGN \u00a76.7). Board visibility is still boards.include; this block only switches the tool family.",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "description": "Feature switch for the dedicated kanban read tools; true ships them advertised, false makes every kanban call answer unknown/E_KANBAN_DISABLED.",
+          "default": true
+        }
+      }
     }
   }
 }
