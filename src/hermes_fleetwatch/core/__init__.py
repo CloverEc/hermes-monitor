@@ -127,6 +127,17 @@ ERROR_STATES: Final[dict[str, tuple[str, ...]]] = {
     # in local state, so ``fleet_provider_limits`` cannot observe a limit at all. The read
     # itself succeeded — it proved absence of a source — hence ``unknown``, not a defect.
     "E_LIMITS_NOT_OBSERVABLE": ("unknown",),
+    # M3.2 (DESIGN §6.7.4): the three codes the kanban read API adds. The family is gated by
+    # ``kanban.enabled``; disabled is a contract state, not a missing capability, so the
+    # tools stay advertised and every call answers ``unknown``/``E_KANBAN_DISABLED``.
+    "E_KANBAN_DISABLED": ("unknown",),
+    #: A page trimmed by the response byte budget. The read succeeded and the rows are real,
+    #: so — like ``E_AGENT_LIMIT_TRUNCATED`` — this annotates ``ok``: it discloses that more
+    #: exists, it is not a defect.
+    "E_KANBAN_LIMIT_TRUNCATED": ("ok",),
+    #: A board slug resolved in more than one included home while the caller omitted ``home``.
+    #: Refusing to guess is an ``unknown`` state, never a silent pick.
+    "E_KANBAN_SCOPE_AMBIGUOUS": ("unknown",),
 }
 
 #: Closed vocabulary of codes, derived from the matrix so the two can never drift.

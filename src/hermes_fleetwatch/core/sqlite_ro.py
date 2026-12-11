@@ -132,6 +132,7 @@ def read_db(
     *,
     tmp_root: str | os.PathLike[str],
     copy_small_max_bytes: int = DEFAULT_COPY_SMALL_MAX_BYTES,
+    prefer: Literal["auto", "ro"] = "auto",
 ) -> SqliteRead:
     """Open ``path`` under the DESIGN §3.4 tier ladder.
 
@@ -139,6 +140,12 @@ def read_db(
         path: Database file to read (never written).
         tmp_root: Caller-owned directory for private temp copies (created if absent).
         copy_small_max_bytes: Files larger than this are never copied (tier 4).
+        prefer: ``"auto"`` (default) keeps the historical ladder. ``"ro"`` (M3.2,
+            DESIGN §6.7.3) prefers the direct ``mode=ro`` handle when a ``-wal``
+            sidecar proves a live writer, and otherwise reads the private copy tier
+            directly. It never opens read-write in place and never changes the
+            no-write guarantee; a failed ``mode=ro`` attempt falls back to the
+            standard ladder.
 
     Returns:
         A :class:`SqliteRead`; use it as a context manager so temp files are removed.
@@ -166,11 +173,49 @@ def read_db(
         )
 
     shm = _sidecar(db, "-shm")
+    live_wal = _sidecar(db, "-wal").exists()
+    first_ro_error: str | None = None
+    if prefer == "ro":
+        #: M3.2 (DESIGN §6.7.3): the kanban keyset reader wants one short direct read
+        #: per page, not a per-page backup. A ``-wal`` sidecar is the measured proof
+        #: that a writer holds the DB and the WAL is readable. No ``-wal`` means the
+        #: board is quiescent, where a bare ``mode=ro`` open is known to fail with
+        #: SQLITE_CANTOPEN; go straight to the private copy tier instead.
+        if live_wal:
+            try:
+                src = _open_ro(db)
+            except sqlite3.Error as exc:
+                # Fall through to the auto ladder: it may still reach the copy tier.
+                first_ro_error = f"{exc}"
+            else:
+                return SqliteRead(
+                    path=db,
+                    tier="ro",
+                    conn=src,
+                    temp_dir=None,
+                    reason=(
+                        "direct mode=ro (-wal present; prefer=ro); SQLite may create "
+                        "the -shm sidecar itself"
+                    ),
+                )
+        elif size > copy_small_max_bytes:
+            return _unreachable(
+                db,
+                "E_LOCK_ABSENT_RO_FAIL",
+                f"prefer=ro: -wal absent and file is {size} bytes "
+                f"(> {copy_small_max_bytes}); refusing to copy a state.db-class file",
+                "copy",
+            )
+        else:
+            return _copy_tier(db, root)
     if shm.exists():
         try:
             src = _open_ro(db)
         except sqlite3.Error as exc:
-            return _unreachable(db, _code_for_error(exc), f"mode=ro open failed: {exc}", "ro")
+            detail = f"mode=ro open failed: {exc}"
+            if first_ro_error is not None:
+                detail += f" (prefer=ro attempt: {first_ro_error})"
+            return _unreachable(db, _code_for_open_error(exc), detail, "ro")
         # Size gate (DESIGN §3.4 tier 1, RV-M1 R-B2-1): a per-poll full-DB backup of a
         # state.db-class file wrote ~2.2 GB on the live host. Only kanban-class files are
         # backed up; anything larger is read straight off the live ``mode=ro`` handle,
@@ -329,7 +374,7 @@ def _copy_tier(db: Path, tmp_root: Path) -> SqliteRead:
         return _unreachable(db, _code_for_error(exc), f"copy tier failed: {exc}", "copy")
     except sqlite3.Error as exc:
         shutil.rmtree(dest_dir, ignore_errors=True)
-        return _unreachable(db, "E_PARSE", f"copy tier open failed: {exc}", "copy")
+        return _unreachable(db, _code_for_open_error(exc), f"copy tier open failed: {exc}", "copy")
 
     return SqliteRead(
         path=db,
@@ -377,3 +422,18 @@ def _code_for_error(exc: BaseException) -> str:
         if exc.errno in (errno.EACCES, errno.EPERM):
             return "E_AUTH_DENIED"
     return "E_PARSE"
+
+
+def _code_for_open_error(exc: BaseException) -> str:
+    """Map an ``open`` failure to the design's lock/absence bucket (DESIGN §6.7.4).
+
+    A rollback-journal exclusive writer surfaces as **both** ``database is locked``
+    and ``disk I/O error``; a quiescent WAL board can surface as ``unable to open
+    database file`` (SQLITE_CANTOPEN). All three mean "no safe read right now", never
+    a parse fault or an empty board.
+    """
+    message = str(exc).lower()
+    for needle in ("database is locked", "disk i/o error", "unable to open database file"):
+        if needle in message:
+            return "E_LOCK_ABSENT_RO_FAIL"
+    return _code_for_error(exc)

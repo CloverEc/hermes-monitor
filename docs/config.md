@@ -67,7 +67,8 @@ Copy-paste this and edit what you need; every value shown is the built-in defaul
     "max_limit": 100,
     "max_message_chars": 4000,
     "response_budget_bytes": 65536
-  }
+  },
+  "kanban": { "enabled": true }
 }
 ```
 
@@ -201,3 +202,17 @@ a path-traversal hole.
 With that config `fleet_sessions` can read `maint-lead` and `ops` and nothing else; any
 other profile returns `E_FORBIDDEN` with the same envelope shape as an unknown profile,
 so the response cannot be used to probe which profiles exist.
+
+## `kanban` (dedicated kanban read API, DESIGN §6.7)
+
+The kanban tools are advertised even when the board allowlist is empty; `boards.include`
+still decides which boards exist for them, and an empty list means no board is readable.
+
+| key | type | default | meaning |
+| --- | --- | --- | --- |
+| `kanban.enabled` | boolean | `true` | Feature switch for the dedicated kanban read tools (M3.2). `true` ships them advertised; `false` makes every kanban call answer `unknown`/`E_KANBAN_DISABLED` instead of hiding the tool. Board visibility is always `boards.include`. |
+
+The dedicated kanban API resolves **literal** board slugs only. `boards.include` entries
+used by that API must match `[a-z0-9][a-z0-9._-]{0,63}`; fnmatch patterns, absolute
+paths and `..` are rejected with a `ConfigError` (the snapshot reader keeps fnmatch
+semantics, but a glob cannot name one database to page through).

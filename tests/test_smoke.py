@@ -73,6 +73,11 @@ EXPECTED_ERROR_CODES = (
     # §6.6.8 code: the limits read succeeded and established that no durable source exists,
     # so it is an ``unknown``-state code, not a defect. Registered by M3.4b.
     "E_LIMITS_NOT_OBSERVABLE",
+    # M3.2 additions (DESIGN §6.7.4): kanban read API. Disabled and ambiguous scope are
+    # contract states; a byte-budget trim annotates a successful read.
+    "E_KANBAN_DISABLED",
+    "E_KANBAN_LIMIT_TRUNCATED",
+    "E_KANBAN_SCOPE_AMBIGUOUS",
 )
 
 #: DESIGN §3.3 (state -> the code a coded state must carry in these tests).

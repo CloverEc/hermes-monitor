@@ -1,0 +1,746 @@
+"""Tests for the read-only kanban core (DESIGN §6.7, FM-32a.2).
+
+The suite builds real WAL databases in ``tmp_path`` — no Hermes code is imported and
+no production board is touched. It pins the measured behaviours from
+``FACT-SHEET-M3.2.md``:
+
+* a live ``-wal`` board is read through a direct ``mode=ro`` handle and *must* see
+  rows that are committed but not checkpointed (the ``immutable=1`` trap),
+* a quiescent board (no ``-wal``) falls to the private copy tier and creates nothing,
+* a failed open is an error, never an empty page,
+* cursors are opaque, filter-bound, and a missing anchor is ``E_CURSOR_INVALID``.
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import sqlite3
+import time
+from pathlib import Path
+from typing import Any, Final
+
+import pytest
+
+from hermes_fleetwatch.core.config import Config, ConfigError
+from hermes_fleetwatch.core.kanban_ro import (
+    DEFAULT_LIMIT,
+    MAX_LIMIT,
+    BoardRef,
+    KanbanError,
+    discover_boards,
+    fetch_task,
+    list_comments,
+    list_events,
+    list_tasks,
+    read_board_snapshot,
+)
+
+BASE_TS: Final = 1_796_700_000
+
+#: Richer than the shared fixture: the dedicated reader projects optional live columns
+#: (tenant, result, …) and must keep working when they are absent.
+SCHEMA: Final = """
+CREATE TABLE tasks (
+    id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    body TEXT,
+    assignee TEXT,
+    status TEXT NOT NULL,
+    priority INTEGER NOT NULL DEFAULT 0,
+    created_by TEXT,
+    created_at INTEGER NOT NULL,
+    started_at INTEGER,
+    completed_at INTEGER,
+    workspace_kind TEXT NOT NULL DEFAULT 'scratch',
+    workspace_path TEXT,
+    branch_name TEXT,
+    claim_lock TEXT,
+    claim_expires INTEGER,
+    tenant TEXT,
+    result TEXT,
+    idempotency_key TEXT,
+    consecutive_failures INTEGER NOT NULL DEFAULT 0,
+    worker_pid INTEGER,
+    last_failure_error TEXT,
+    max_runtime_seconds INTEGER,
+    last_heartbeat_at INTEGER,
+    current_run_id INTEGER,
+    session_id TEXT,
+    block_kind TEXT,
+    block_recurrences INTEGER NOT NULL DEFAULT 0,
+    model_override TEXT,
+    provider_override TEXT,
+    reasoning_effort TEXT,
+    max_retries INTEGER,
+    goal_mode INTEGER NOT NULL DEFAULT 0,
+    goal_max_turns INTEGER
+);
+CREATE TABLE task_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id TEXT NOT NULL,
+    run_id INTEGER,
+    kind TEXT NOT NULL,
+    payload TEXT,
+    created_at INTEGER NOT NULL
+);
+CREATE TABLE task_comments (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id TEXT NOT NULL,
+    author TEXT,
+    body TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
+CREATE TABLE task_runs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id TEXT NOT NULL,
+    profile TEXT,
+    status TEXT NOT NULL
+);
+"""
+
+
+def _create_db(path: Path, *, schema: str = SCHEMA) -> sqlite3.Connection:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(path)
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.executescript(schema)
+    conn.commit()
+    return conn
+
+
+def _ins(conn: sqlite3.Connection, table: str, rows: list[dict[str, Any]]) -> None:
+    for row in rows:
+        cols = ", ".join(row)
+        marks = ", ".join("?" for _ in row)
+        conn.execute(f"INSERT INTO {table} ({cols}) VALUES ({marks})", tuple(row.values()))
+
+
+def _home(tmp_path: Path) -> Path:
+    """A home with ``alpha`` (populated), ``beta`` (empty) and a stray dir."""
+    home = tmp_path / "hermes"
+    boards = home / "kanban" / "boards"
+    for slug in ("alpha", "beta", "not-a-board"):
+        (boards / slug).mkdir(parents=True, exist_ok=True)
+        (boards / slug / "board.json").write_text(json.dumps({"slug": slug}), encoding="utf-8")
+
+    alpha = _create_db(boards / "alpha" / "kanban.db")
+    _ins(
+        alpha,
+        "tasks",
+        [
+            {
+                "id": "t_0001",
+                "title": "First",
+                "body": "body one",
+                "status": "running",
+                "assignee": "maint-lead",
+                "created_at": BASE_TS + 10,
+                "tenant": None,
+            },
+            {
+                "id": "t_0002",
+                "title": "Second",
+                "body": "body two",
+                "status": "done",
+                "assignee": "review",
+                "created_at": BASE_TS + 20,
+                "tenant": None,
+            },
+            {
+                # created_at tie with t_0002: id is the documented tiebreaker
+                "id": "t_0003",
+                "title": "Third",
+                "body": "body three",
+                "status": "Done",
+                "assignee": "review",
+                "created_at": BASE_TS + 20,
+                "tenant": None,
+            },
+            {
+                "id": "t_0004",
+                "title": "Fourth",
+                "body": "body four",
+                "status": "In Review!",
+                "assignee": None,
+                "created_at": BASE_TS + 5,
+                "tenant": None,
+            },
+            {
+                "id": "t_0005",
+                "title": "Fifth",
+                "body": "body five",
+                "status": "blocked",
+                "assignee": "maint-lead",
+                "created_at": BASE_TS,
+                "tenant": None,
+            },
+        ],
+    )
+    _ins(
+        alpha,
+        "task_events",
+        [
+            {"task_id": "t_0001", "kind": "created", "payload": '{"a": 1}', "created_at": BASE_TS},
+            {
+                "task_id": "t_0001",
+                "kind": "assigned",
+                "payload": '{"b": 2}',
+                "created_at": BASE_TS + 1,
+            },
+            {
+                "task_id": "t_0001",
+                "kind": "broken",
+                "payload": "{not json",
+                "created_at": BASE_TS + 2,
+            },
+            {"task_id": "t_0002", "kind": "created", "payload": None, "created_at": BASE_TS + 3},
+        ],
+    )
+    _ins(
+        alpha,
+        "task_comments",
+        [
+            {"task_id": "t_0001", "author": "maint-lead", "body": "hello", "created_at": BASE_TS},
+            {"task_id": "t_0001", "author": "review", "body": "second", "created_at": BASE_TS + 1},
+            {"task_id": "t_0002", "author": "review", "body": "other", "created_at": BASE_TS + 2},
+        ],
+    )
+    alpha.commit()
+    alpha.close()
+
+    beta = _create_db(boards / "beta" / "kanban.db")
+    beta.commit()
+    beta.close()
+    return home
+
+
+def _cfg(home: Path, include: tuple[str, ...] = ("alpha",), enabled: bool = True) -> Config:
+    return Config.from_mapping(
+        {
+            "homes": [str(home)],
+            "boards": {"include": list(include)},
+            "kanban": {"enabled": enabled},
+        }
+    )
+
+
+def _board(home: Path, slug: str = "alpha") -> BoardRef:
+    cfg = _cfg(home, (slug,))
+    refs = discover_boards(cfg)
+    assert len(refs) == 1
+    return refs[0]
+
+
+def _iso_now() -> int:
+    return int(time.time())
+
+
+def _cursor_payload(cursor: str) -> dict[str, Any]:
+    padded = cursor + "=" * (-len(cursor) % 4)
+    return json.loads(base64.urlsafe_b64decode(padded))
+
+
+def _forge(payload: dict[str, Any]) -> str:
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
+    return base64.urlsafe_b64encode(raw).decode().rstrip("=")
+
+
+# ---------------------------------------------------------------------------
+# discovery
+# ---------------------------------------------------------------------------
+
+
+def test_empty_allowlist_yields_zero_boards_never_all(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    assert discover_boards(_cfg(home, include=())) == []
+
+
+def test_unknown_directories_are_ignored(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    refs = discover_boards(_cfg(home, include=("alpha",)))
+    assert [ref.slug for ref in refs] == ["alpha"]
+
+
+def test_allowlist_selects_only_named_boards(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    refs = discover_boards(_cfg(home, include=("beta", "alpha")))
+    # config order is preserved
+    assert [ref.slug for ref in refs] == ["beta", "alpha"]
+
+
+def test_allowlisted_but_missing_board_is_not_present_not_a_crash(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    refs = discover_boards(_cfg(home, include=("ghost",)))
+    assert len(refs) == 1
+    assert refs[0].slug == "ghost"
+    assert refs[0].db_present is False
+
+
+@pytest.mark.parametrize("pattern", ["*", "hermes-*", "Alpha", "a/b", "../etc", "/abs", "a" * 65])
+def test_discovery_rejects_non_literal_slugs(tmp_path: Path, pattern: str) -> None:
+    home = _home(tmp_path)
+    with pytest.raises(ConfigError):
+        discover_boards(_cfg(home, include=(pattern,)))
+
+
+def test_default_board_uses_the_root_database(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    (home / "kanban" / "boards" / "default").mkdir(parents=True)
+    (home / "kanban" / "boards" / "default" / "board.json").write_text("{}", encoding="utf-8")
+    conn = _create_db(home / "kanban.db")
+    conn.close()
+    refs = discover_boards(_cfg(home, include=("default",)))
+    assert len(refs) == 1
+    assert refs[0].db_present is True
+    assert refs[0].db_path == home / "kanban.db"
+
+
+def test_kanban_config_is_parsed_but_not_wired(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    assert _cfg(home).kanban.enabled is True
+    assert _cfg(home, enabled=False).kanban.enabled is False
+    assert Config.from_mapping({"homes": [str(home)]}).kanban.enabled is True
+    assert Config.from_mapping({"homes": [str(home)]}).boards.include == ()
+
+
+# ---------------------------------------------------------------------------
+# tier ladder / snapshots
+# ---------------------------------------------------------------------------
+
+
+def test_snapshot_ok_counts_and_status_vocabulary(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    snap = read_board_snapshot(_board(home), _cfg(home))
+    assert snap["state"] == "ok"
+    assert snap["code"] is None
+    value = snap["value"]
+    assert value["counts"] == {"tasks": 5, "events": 4, "comments": 3}
+    assert value["counts_by_status"]["done"] == 2  # "Done" normalised
+    assert value["unknown_statuses"] == ["in review!"]
+    assert value["tables"]["task_events"] is True
+
+
+def test_snapshot_of_live_wal_board_uses_direct_ro(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    db = home / "kanban" / "boards" / "alpha" / "kanban.db"
+    writer = sqlite3.connect(db, isolation_level=None)
+    writer.execute("PRAGMA journal_mode=WAL")
+    writer.execute("BEGIN IMMEDIATE")
+    writer.execute(
+        "INSERT INTO tasks (id, title, body, status, created_at) VALUES (?, ?, ?, ?, ?)",
+        ("t_live", "live", "x", "running", BASE_TS + 100),
+    )
+    writer.execute("COMMIT")  # committed into the WAL, deliberately not checkpointed
+    assert (db.parent / "kanban.db-wal").exists()
+    try:
+        snap = read_board_snapshot(_board(home), _cfg(home))
+        assert snap["value"]["tier"] == "ro"
+        assert snap["value"]["counts"]["tasks"] == 6
+    finally:
+        writer.close()
+
+
+def test_uncheckpointed_wal_rows_are_visible_to_list_tasks(tmp_path: Path) -> None:
+    """The immutable=1 trap: a bypassing reader would miss ``t_wal`` here."""
+    home = _home(tmp_path)
+    db = home / "kanban" / "boards" / "alpha" / "kanban.db"
+    writer = sqlite3.connect(db, isolation_level=None)
+    writer.execute("PRAGMA journal_mode=WAL")
+    writer.execute("BEGIN IMMEDIATE")
+    writer.execute(
+        "INSERT INTO tasks (id, title, body, status, created_at) VALUES (?, ?, ?, ?, ?)",
+        ("t_wal", "wal", "x", "ready", BASE_TS + 50),
+    )
+    writer.execute("COMMIT")
+    try:
+        page = list_tasks(_board(home), limit=10, cfg=_cfg(home))
+        ids = [row["id"] for row in page.rows]
+        assert "t_wal" in ids
+    finally:
+        writer.close()
+
+
+def test_quiescent_board_uses_copy_tier_and_creates_nothing(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    board = _board(home)
+    db = board.db_path
+    assert not (db.parent / "kanban.db-wal").exists()
+    before = {entry.name for entry in db.parent.iterdir()}
+    stat_before = db.stat()
+    snap = read_board_snapshot(board, _cfg(home))
+    assert snap["value"]["tier"] == "copy"
+    assert snap["value"]["counts"]["tasks"] == 5
+    after = {entry.name for entry in db.parent.iterdir()}
+    assert after == before
+    stat_after = db.stat()
+    assert (stat_after.st_size, stat_after.st_mtime_ns) == (
+        stat_before.st_size,
+        stat_before.st_mtime_ns,
+    )
+
+
+def test_reads_create_no_mode_ro_junk_file_and_leave_source_untouched(
+    tmp_path: Path,
+) -> None:
+    home = _home(tmp_path)
+    board = _board(home)
+    stat_before = board.db_path.stat()
+    list_tasks(board, limit=2, cfg=_cfg(home))
+    list_events("t_0001", board=board, limit=2, cfg=_cfg(home))
+    list_comments("t_0001", board=board, limit=2, cfg=_cfg(home))
+    read_board_snapshot(board, _cfg(home))
+    junk = [path for path in home.rglob("*") if "mode=ro" in path.name]
+    assert junk == []
+    stat_after = board.db_path.stat()
+    assert (stat_after.st_size, stat_after.st_mtime_ns) == (
+        stat_before.st_size,
+        stat_before.st_mtime_ns,
+    )
+
+
+def test_missing_database_is_unreachable_not_found(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    refs = discover_boards(_cfg(home, include=("ghost",)))
+    snap = read_board_snapshot(refs[0], _cfg(home, include=("ghost",)))
+    assert snap["state"] == "unreachable"
+    assert snap["code"] == "E_NOT_FOUND"
+    with pytest.raises(KanbanError) as caught:
+        list_tasks(refs[0], limit=5, cfg=_cfg(home, include=("ghost",)))
+    assert caught.value.code == "E_NOT_FOUND"
+    assert caught.value.state == "unreachable"
+
+
+def test_missing_required_table_is_schema_mismatch(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    db = home / "kanban" / "boards" / "alpha" / "kanban.db"
+    conn = sqlite3.connect(db)
+    conn.execute("DROP TABLE task_comments")
+    conn.commit()
+    conn.close()
+    snap = read_board_snapshot(_board(home), _cfg(home))
+    assert snap["state"] == "unknown"
+    assert snap["code"] == "E_SCHEMA_MISMATCH"
+    with pytest.raises(KanbanError) as caught:
+        list_comments("t_0001", board=_board(home), limit=5, cfg=_cfg(home))
+    assert caught.value.code == "E_SCHEMA_MISMATCH"
+
+
+def test_missing_required_column_is_schema_mismatch(tmp_path: Path) -> None:
+    home = tmp_path / "hermes"
+    board_dir = home / "kanban" / "boards" / "alpha"
+    schema = (
+        "CREATE TABLE tasks (id TEXT PRIMARY KEY, title TEXT);"
+        "CREATE TABLE task_events ("
+        "id INTEGER PRIMARY KEY, task_id TEXT, kind TEXT, created_at INTEGER);"
+        "CREATE TABLE task_comments ("
+        "id INTEGER PRIMARY KEY, task_id TEXT, body TEXT, created_at INTEGER);"
+    )
+    conn = _create_db(board_dir / "kanban.db", schema=schema)
+    conn.close()
+    snap = read_board_snapshot(_board(home), _cfg(home))
+    assert snap["code"] == "E_SCHEMA_MISMATCH"
+    assert "tasks.status" in snap["reason"]
+
+
+def test_snapshot_of_empty_board_is_empty_with_no_code(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    cfg = _cfg(home, include=("beta",))
+    snap = read_board_snapshot(discover_boards(cfg)[0], cfg)
+    assert snap["state"] == "empty"
+    assert snap["code"] is None
+    assert snap["value"]["counts"]["tasks"] == 0
+
+
+# ---------------------------------------------------------------------------
+# task paging
+# ---------------------------------------------------------------------------
+
+
+def test_task_projection_is_bodyless_and_excludes_title(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    page = list_tasks(_board(home), limit=5, cfg=_cfg(home))
+    row = next(item for item in page.rows if item["id"] == "t_0001")
+    assert "title" not in row and "body" not in row
+    assert row["has_title"] is True and row["title_chars"] == len("First")
+    assert row["has_body"] is True and row["body_chars"] == len("body one")
+    assert row["status"] == "running"
+
+
+def test_task_keyset_pagination_covers_every_row_once(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    board = _board(home)
+    seen: list[str] = []
+    cursor: str | None = None
+    pages = 0
+    while True:
+        page = list_tasks(board, limit=2, cursor=cursor, cfg=_cfg(home))
+        pages += 1
+        seen.extend(str(row["id"]) for row in page.rows)
+        if not page.has_more:
+            assert page.next_cursor is None
+            break
+        assert page.next_cursor is not None
+        cursor = page.next_cursor
+    assert seen == ["t_0003", "t_0002", "t_0001", "t_0004", "t_0005"]
+    assert len(seen) == len(set(seen))
+    assert pages == 3
+
+
+def test_task_created_at_ties_are_broken_by_id_not_rowid(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    board = _board(home)
+    first = list_tasks(board, limit=1, cfg=_cfg(home))
+    assert [row["id"] for row in first.rows] == ["t_0003"]
+    second = list_tasks(board, limit=1, cursor=first.next_cursor, cfg=_cfg(home))
+    assert [row["id"] for row in second.rows] == ["t_0002"]
+
+
+def test_status_filter_is_lowercased_and_matches_case_insensitively(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    page = list_tasks(_board(home), status="DONE", limit=10, cfg=_cfg(home))
+    assert [row["id"] for row in page.rows] == ["t_0003", "t_0002"]
+    assert {row["status"] for row in page.rows} == {"done"}
+
+
+def test_unknown_status_is_passed_through_and_flagged(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    cfg = _cfg(home)
+    page = list_tasks(_board(home), status="In Review!", limit=10, cfg=cfg)
+    assert [row["id"] for row in page.rows] == ["t_0004"]
+    assert page.rows[0]["status"] == "in review!"
+    assert page.rows[0]["status_known"] is False
+    snap = read_board_snapshot(_board(home), cfg)
+    assert snap["value"]["unknown_statuses"] == ["in review!"]
+
+
+def test_assignee_filter_is_exact(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    page = list_tasks(_board(home), assignee="maint-lead", limit=10, cfg=_cfg(home))
+    assert {row["id"] for row in page.rows} == {"t_0001", "t_0005"}
+
+
+def test_tenant_filter_is_accepted_but_cannot_widen_scope(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    page = list_tasks(_board(home), tenant="acme", limit=10, cfg=_cfg(home))
+    assert page.rows == []
+    assert page.has_more is False
+    assert page.next_cursor is None
+
+
+def test_limit_bounds_are_enforced(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    board = _board(home)
+    for bad in (0, -1, MAX_LIMIT + 1, True, "5"):  # type: ignore[list-item]
+        with pytest.raises(ValueError):
+            list_tasks(board, limit=bad, cfg=_cfg(home))  # type: ignore[arg-type]
+    assert DEFAULT_LIMIT < MAX_LIMIT
+
+
+# ---------------------------------------------------------------------------
+# cursors
+# ---------------------------------------------------------------------------
+
+
+def test_tampered_cursor_is_cursor_invalid(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    board = _board(home)
+    first = list_tasks(board, limit=2, cfg=_cfg(home))
+    payload = _cursor_payload(first.next_cursor or "")
+    payload["f"] = "0" * 16
+    with pytest.raises(KanbanError) as caught:
+        list_tasks(board, limit=2, cursor=_forge(payload), cfg=_cfg(home))
+    assert caught.value.code == "E_CURSOR_INVALID"
+    assert caught.value.state == "unknown"
+
+
+def test_cursor_from_another_board_is_cursor_invalid(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    first = list_tasks(_board(home, "alpha"), limit=2, cfg=_cfg(home, ("alpha",)))
+    with pytest.raises(KanbanError) as caught:
+        list_tasks(
+            _board(home, "beta"), limit=2, cursor=first.next_cursor, cfg=_cfg(home, ("beta",))
+        )
+    assert caught.value.code == "E_CURSOR_INVALID"
+
+
+def test_cursor_from_another_status_filter_is_cursor_invalid(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    board = _board(home)
+    first = list_tasks(board, status="done", limit=1, cfg=_cfg(home))
+    assert first.next_cursor is not None
+    with pytest.raises(KanbanError) as caught:
+        list_tasks(board, status="running", limit=1, cursor=first.next_cursor, cfg=_cfg(home))
+    assert caught.value.code == "E_CURSOR_INVALID"
+
+
+def test_cursor_with_missing_anchor_is_cursor_invalid_never_repositioned(
+    tmp_path: Path,
+) -> None:
+    home = _home(tmp_path)
+    board = _board(home)
+    first = list_tasks(board, limit=1, cfg=_cfg(home))
+    assert first.next_cursor is not None
+    db = board.db_path
+    writer = sqlite3.connect(db)
+    writer.execute("DELETE FROM tasks WHERE id = 't_0003'")
+    writer.commit()
+    writer.close()
+    with pytest.raises(KanbanError) as caught:
+        list_tasks(board, limit=1, cursor=first.next_cursor, cfg=_cfg(home))
+    assert caught.value.code == "E_CURSOR_INVALID"
+
+
+def test_garbage_and_oversized_cursors_are_rejected(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    board = _board(home)
+    for bad in ("!!!not-base64!!!", "A" * 5000, ""):
+        with pytest.raises(KanbanError) as caught:
+            list_tasks(board, limit=1, cursor=bad, cfg=_cfg(home))
+        assert caught.value.code == "E_CURSOR_INVALID"
+
+
+# ---------------------------------------------------------------------------
+# events / comments
+# ---------------------------------------------------------------------------
+
+
+def test_events_are_keyset_paged_by_id_desc(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    board = _board(home)
+    first = list_events("t_0001", board=board, limit=2, cfg=_cfg(home))
+    assert [row["id"] for row in first.rows] == [3, 2]
+    assert first.has_more is True
+    second = list_events("t_0001", board=board, limit=2, cursor=first.next_cursor, cfg=_cfg(home))
+    assert [row["id"] for row in second.rows] == [1]
+    assert second.has_more is False
+
+
+def test_event_cursor_is_bound_to_its_task(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    board = _board(home)
+    first = list_events("t_0001", board=board, limit=1, cfg=_cfg(home))
+    with pytest.raises(KanbanError) as caught:
+        list_events("t_0002", board=board, limit=1, cursor=first.next_cursor, cfg=_cfg(home))
+    assert caught.value.code == "E_CURSOR_INVALID"
+
+
+def test_malformed_event_payload_keeps_raw_string_and_does_not_fail_page(
+    tmp_path: Path,
+) -> None:
+    home = _home(tmp_path)
+    page = list_events("t_0001", board=_board(home), limit=10, cfg=_cfg(home))
+    broken = next(row for row in page.rows if row["kind"] == "broken")
+    assert broken["payload"] == "{not json"
+    assert broken["payload_json"] is False
+    good = next(row for row in page.rows if row["kind"] == "created")
+    assert good["payload"] == {"a": 1}
+    assert good["payload_json"] is True
+
+
+def test_unknown_task_history_is_an_empty_page(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    board = _board(home)
+    page = list_events("t_nope", board=board, limit=5, cfg=_cfg(home))
+    assert page.rows == [] and page.has_more is False and page.next_cursor is None
+    comments = list_comments("t_nope", board=board, limit=5, cfg=_cfg(home))
+    assert comments.rows == []
+
+
+def test_comments_are_truncated_redacted_and_paged(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    board = _board(home)
+    db = board.db_path
+    writer = sqlite3.connect(db)
+    writer.execute(
+        "INSERT INTO task_comments (task_id, author, body, created_at) VALUES (?, ?, ?, ?)",
+        ("t_0001", "review", "x" * 9000, BASE_TS + 9),
+    )
+    writer.commit()
+    writer.close()
+    page = list_comments("t_0001", board=board, limit=1, cfg=_cfg(home))
+    row = page.rows[0]
+    assert row["body_chars"] == 9000
+    assert row["body_truncated"] is True
+    assert len(row["body"]) == 4000
+    assert row["author"] == "review"
+    assert page.has_more is True
+    older = list_comments("t_0001", board=board, limit=5, cursor=page.next_cursor, cfg=_cfg(home))
+    assert [item["id"] for item in older.rows] == [2, 1]
+
+
+# ---------------------------------------------------------------------------
+# explicit body fetch
+# ---------------------------------------------------------------------------
+
+
+def test_fetch_task_truncates_title_and_body_with_flags(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    board = _board(home)
+    db = board.db_path
+    writer = sqlite3.connect(db)
+    writer.execute(
+        "UPDATE tasks SET title = ?, body = ? WHERE id = 't_0002'",
+        ("T" * 300, "B" * 9000),
+    )
+    writer.commit()
+    writer.close()
+    row = fetch_task(board, "t_0002", max_chars=100, cfg=_cfg(home))
+    assert row is not None
+    assert row["title_chars"] == 300 and row["title_truncated"] is True
+    assert len(row["title"]) == 250
+    assert row["body_chars"] == 9000 and row["body_truncated"] is True
+    assert len(row["body"]) == 100
+
+
+def test_fetch_task_absent_is_none_not_an_error(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    assert fetch_task(_board(home), "t_nope", cfg=_cfg(home)) is None
+
+
+def test_fetch_task_rejects_bad_caps(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    with pytest.raises(ValueError):
+        fetch_task(_board(home), "t_0001", max_chars=0, cfg=_cfg(home))
+
+
+# ---------------------------------------------------------------------------
+# hygiene
+# ---------------------------------------------------------------------------
+
+
+def test_module_imports_no_hermes_code_and_uses_no_immutable_or_connect() -> None:
+    import ast
+
+    module_path = Path("src/hermes_fleetwatch/core/kanban_ro.py")
+    source = module_path.read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    banned = {"hermes", "hermes_cli", "hermes_agent", "agent"}
+    imported: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imported.update(alias.name.split(".")[0] for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            imported.add(node.module.split(".")[0])
+    assert imported & banned == set()
+    # The module must never open its own SQLite handle or request immutable=1; both
+    # would bypass the tier ladder (and immutable=1 hides un-checkpointed WAL rows).
+    assert "sqlite3.connect(" not in source
+    assert "?immutable=" not in source
+    assert "mode=ro&immutable" not in source
+
+
+def test_pages_echo_revision_and_tier(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    page = list_tasks(_board(home), limit=2, cfg=_cfg(home))
+    assert page.revision["tasks"] == 5
+    assert page.revision["events_max_id"] == 4
+    assert page.tier in {"ro", "copy"}
+
+
+def test_snapshot_envelope_has_expected_signal(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    snap = read_board_snapshot(_board(home), _cfg(home))
+    assert snap["signal"] == "kanban.board"
+    assert snap["read_at"] > 0
+    assert snap["staleness_s"] == 0

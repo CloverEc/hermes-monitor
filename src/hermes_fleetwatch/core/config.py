@@ -25,13 +25,16 @@ __all__ = [
     "ConfigError",
     "HttpCfg",
     "JournalCfg",
+    "KanbanCfg",
     "NodeConfig",
     "PollCfg",
     "RedactionCfg",
     "ResourcesCfg",
     "SessionsCfg",
     "ThresholdsCfg",
+    "is_literal_board_slug",
     "is_valid_profile_name",
+    "literal_board_slugs",
     "load_json_file",
 ]
 
@@ -39,10 +42,42 @@ __all__ = [
 #: check, so a name that cannot be a single directory component can never be allowed.
 _PROFILE_NAME_RE: Final = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
 
+#: Grammar of a *literal* kanban board slug (DESIGN §6.7). ``boards.include`` accepts
+#: fnmatch patterns for the snapshot, but the dedicated kanban API resolves directories,
+#: so it only honours literal slugs. The grammar is one lowercase directory component:
+#: no ``/``, no leading ``.`` and therefore no ``..``, and at most 64 characters.
+_BOARD_SLUG_RE: Final = re.compile(r"\A[a-z0-9][a-z0-9._-]{0,63}\Z")
+
 
 def is_valid_profile_name(name: str) -> bool:
     """True when ``name`` is a legal single-component profile directory name."""
     return bool(_PROFILE_NAME_RE.match(name))
+
+
+def is_literal_board_slug(value: str) -> bool:
+    """True when ``value`` can name exactly one directory under ``kanban/boards``."""
+    return bool(_BOARD_SLUG_RE.match(value)) and not value.endswith(".")
+
+
+def literal_board_slugs(
+    patterns: Sequence[str], *, path: str = "$.boards.include"
+) -> tuple[str, ...]:
+    """Validate ``boards.include`` as literal slugs (DESIGN §6.7 scope rule).
+
+    The snapshot keeps fnmatch semantics; the kanban read API must name real
+    directories, so a glob, a path separator, an absolute path or ``..`` is a config
+    error rather than an empty result. Duplicates collapse in first-seen order.
+    """
+    seen: dict[str, None] = {}
+    for index, pattern in enumerate(patterns):
+        if not is_literal_board_slug(pattern):
+            raise ConfigError(
+                f"{path}[{index}]: {pattern!r} is not a literal board slug "
+                "(lowercase [a-z0-9][a-z0-9._-]{0,63}; absolute paths, '/', '..' "
+                "and fnmatch patterns are not allowed)"
+            )
+        seen.setdefault(pattern, None)
+    return tuple(seen)
 
 
 class ConfigError(ValueError):
@@ -326,6 +361,23 @@ class SessionsCfg:
 
 
 @dataclass(frozen=True)
+class KanbanCfg:
+    """Dedicated kanban read API switch (DESIGN §6.7.5, M3.2).
+
+    Only the feature switch is parsed in FM-32a.2; the page-size and character budgets
+    are constants on :mod:`hermes_fleetwatch.core.kanban_ro` until the tool layer
+    (FM-32a.3/4) wires them. ``enabled=True`` by default is the approved S5 decision:
+    the family ships advertised, and ``false`` makes every call answer
+    ``unknown``/``E_KANBAN_DISABLED`` instead of hiding the capability.
+    """
+
+    enabled: bool = True
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"enabled": self.enabled}
+
+
+@dataclass(frozen=True)
 class BoardScope:
     """Which kanban boards may be surfaced at all (DESIGN §6.4, RV-M1 R-B4-1).
 
@@ -366,6 +418,7 @@ class Config:
     http: HttpCfg = field(default_factory=HttpCfg)
     redaction: RedactionCfg = field(default_factory=RedactionCfg)
     sessions: SessionsCfg = field(default_factory=SessionsCfg)
+    kanban: KanbanCfg = field(default_factory=KanbanCfg)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -379,6 +432,7 @@ class Config:
             "http": self.http.to_dict(),
             "redaction": self.redaction.to_dict(),
             "sessions": self.sessions.to_dict(),
+            "kanban": self.kanban.to_dict(),
         }
 
     def to_json(self, *, indent: int | None = None) -> str:
@@ -410,6 +464,7 @@ class Config:
             http=_parse_section(HttpCfg, data.get("http", {}), "http"),
             redaction=_parse_section(RedactionCfg, data.get("redaction", {}), "redaction"),
             sessions=_parse_section(SessionsCfg, data.get("sessions", {}), "sessions"),
+            kanban=_parse_section(KanbanCfg, data.get("kanban", {}), "kanban"),
         )
 
 
@@ -444,6 +499,7 @@ _CONFIG_KEYS: Final = (
     "http",
     "redaction",
     "sessions",
+    "kanban",
 )
 _NODE_KEYS: Final = ("name", "ssh_user", "ssh_key", "enabled")
 _POLL_KEYS: Final = ("interval_s", "stale_factor", "ssh_timeout_s", "copy_small_max_bytes")
@@ -487,6 +543,7 @@ _SESSIONS_KEYS: Final = (
     "max_message_chars",
     "response_budget_bytes",
 )
+_KANBAN_KEYS: Final = ("enabled",)
 _SECTION_KEYS: Final = {
     "boards": _BOARD_KEYS,
     "poll": _POLL_KEYS,
@@ -496,6 +553,7 @@ _SECTION_KEYS: Final = {
     "http": _HTTP_KEYS,
     "redaction": _REDACTION_KEYS,
     "sessions": _SESSIONS_KEYS,
+    "kanban": _KANBAN_KEYS,
 }
 #: Fields whose value is a list/tuple rather than a scalar; validated separately.
 _LIST_FIELDS: Final = frozenset({"extra_patterns", "include", "exclude", "allow_profiles"})

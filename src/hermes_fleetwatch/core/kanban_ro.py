@@ -1,0 +1,1048 @@
+"""Read-only Kanban API core (DESIGN §6.7, M3.2 / FM-32a.2).
+
+This module is the only place the dedicated kanban tools will read board state from.
+It is deliberately small and closed:
+
+* **No Hermes code is imported.** ``hermes_cli.kanban_db.connect()`` is a *writer*
+  (it can back up, repair and migrate); importing it would make a monitoring read
+  mutate a board. Every read goes through :mod:`hermes_fleetwatch.core.sqlite_ro`,
+  whose tier ladder is the only code allowed to copy files or create temp dirs.
+* **No connection is cached.** One board is opened once per public call and closed
+  before it returns, so a cursor is the only state that crosses calls. That state is
+  opaque, versioned and bound to the scope it was issued for.
+* **Reads are not snapshot-isolated.** A keyset cursor is stable in sort order but a
+  concurrent writer can add a row *behind* it (never returned) or update a row in
+  place (returned with newer fields). ``Page.revision`` is the watermark observed for
+  the page so a caller can notice that the board moved.
+
+Tier choice (measured, FACT-SHEET-M3.2.md §4):
+
+* ``-wal`` sidecar present → direct ``mode=ro``. A read-only open lets SQLite create
+  the ``-shm`` sidecar itself; Hermes sanctions that, and the board file is untouched.
+* ``-wal`` absent (quiescent board) → the private copy tier. A bare ``mode=ro`` open
+  of a quiescent WAL database fails with ``unable to open database file``
+  (SQLITE_CANTOPEN), so the copy trio is read instead. The copy creates nothing in
+  the board directory.
+* ``immutable=1`` is never used: it ignores an un-checkpointed WAL and would hide
+  rows that are already committed.
+
+Pagination follows DESIGN §5.9: a ``+1`` probe row decides ``has_more``, the next
+cursor anchors at the last *delivered* row, and a cursor whose anchor disappeared —
+or whose scope/filter fingerprint does not match the call — is
+``E_CURSOR_INVALID`` (never a silent reposition).
+
+State/code strings stay inside :data:`hermes_fleetwatch.core.ERROR_STATES`; this
+module raises :class:`KanbanError` for a failed page and returns envelope-shaped
+dicts from :func:`read_board_snapshot`.
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import sqlite3
+import tempfile
+from collections.abc import Iterator, Mapping, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Final, Literal
+
+from . import ERROR_STATES, envelope
+from .config import Config, literal_board_slugs
+from .redact import redact_text
+from .sqlite_ro import columns_of, read_db, table_has
+
+__all__ = [
+    "BoardRef",
+    "CURSOR_VERSION",
+    "DEFAULT_LIMIT",
+    "KANBAN_SIGNAL_BOARD",
+    "KanbanError",
+    "MAX_LIMIT",
+    "Page",
+    "discover_boards",
+    "fetch_task",
+    "list_comments",
+    "list_events",
+    "list_tasks",
+    "read_board_snapshot",
+]
+
+#: Signal names the tool layer (FM-32a.3) puts on the envelopes.
+KANBAN_SIGNAL_BOARD: Final = "kanban.board"
+KANBAN_SIGNAL_BOARDS: Final = "kanban.boards"
+
+#: Cursor payload grammar. ``h``/``b`` bind the board, ``s`` the task scope, ``f`` the
+#: filter fingerprint and ``a`` the keyset anchor. ``k`` and ``d`` make a cursor from
+#: one list unusable on another even before the fingerprint check.
+CURSOR_VERSION: Final = 1
+_CURSOR_KEYS: Final = frozenset({"v", "k", "h", "b", "s", "a", "d", "f"})
+_CURSOR_MAX_CHARS: Final = 4096
+
+#: FleetWatch's own page cap (upstream has none; DESIGN §6.7.5 sets 500).
+DEFAULT_LIMIT: Final = 50
+MAX_LIMIT: Final = 500
+
+#: Real rows exceed these caps (fact sheet: titles ≤ 250 chars, comment bodies ≤ 8790,
+#: event payloads ≤ 1615), so truncation is exercised by live data, not hypothetical.
+MAX_TITLE_CHARS: Final = 250
+MAX_COMMENT_CHARS: Final = 4000
+MAX_EVENT_PAYLOAD_CHARS: Final = 1615
+
+#: Observed vocabulary (fact sheet §2). ``status`` is open, so an unlisted value is
+#: passed through lowercased and counted rather than treated as a schema error.
+KNOWN_TASK_STATUSES: Final = frozenset(
+    {"done", "archived", "blocked", "ready", "review", "running"}
+)
+
+#: Scalar task columns emitted by list rows. ``title``/``body`` are deliberately absent:
+#: a list row carries presence/length metadata only, and body text requires
+#: :func:`fetch_task` with an explicit ``max_chars``.
+_TASK_LIST_COLUMNS: Final = (
+    "id",
+    "status",
+    "assignee",
+    "priority",
+    "created_by",
+    "created_at",
+    "started_at",
+    "completed_at",
+    "workspace_kind",
+    "branch_name",
+    "project_id",
+    "claim_expires",
+    "worker_pid",
+    "consecutive_failures",
+    "max_runtime_seconds",
+    "last_heartbeat_at",
+    "current_run_id",
+    "block_kind",
+    "block_recurrences",
+    "tenant",
+    "session_id",
+    "idempotency_key",
+    "workflow_template_id",
+    "current_step_key",
+    "model_override",
+    "provider_override",
+    "reasoning_effort",
+    "max_retries",
+    "goal_mode",
+    "goal_max_turns",
+)
+
+#: Required columns for the feature-detected tables (DESIGN §6.7.2). Everything else
+#: in the live schema is optional so a schema extension never breaks the reader.
+_REQUIRED_SCHEMA: Final = {
+    "tasks": ("id", "status", "created_at"),
+    "task_events": ("id", "task_id", "kind", "created_at"),
+    "task_comments": ("id", "task_id", "body", "created_at"),
+}
+
+_READ_TMP_PREFIX: Final = "hermes-fleetwatch-kanban"
+
+
+class KanbanError(Exception):
+    """A failed kanban read, carrying the envelope state/code the tool layer needs."""
+
+    def __init__(self, code: str, reason: str, *, state: str | None = None) -> None:
+        if code not in ERROR_STATES:
+            raise ValueError(f"unknown error code {code!r}")
+        self.code = code
+        self.state = state if state is not None else ERROR_STATES[code][0]
+        self.reason = reason
+        super().__init__(reason)
+
+
+@dataclass(frozen=True, slots=True)
+class BoardRef:
+    """One allowlisted board in one home.
+
+    ``path`` is the board directory; the database is ``path/kanban.db`` except for
+    the legacy ``default`` board, whose database is ``<home>/kanban.db``.
+    ``db_present`` is a stat result only — it never proves the file is readable.
+    """
+
+    home: str
+    slug: str
+    path: Path
+    db_present: bool
+
+    @property
+    def db_path(self) -> Path:
+        if self.slug == "default":
+            return Path(self.home) / "kanban.db"
+        return self.path / "kanban.db"
+
+
+@dataclass(frozen=True)
+class Page:
+    """One keyset page plus the watermark observed while reading it.
+
+    Unpacks as the four-value contract ``rows, next_cursor, has_more,
+    truncated_reason``; ``revision``, ``tier`` and ``read_at`` are echoed metadata.
+    """
+
+    rows: list[dict[str, Any]]
+    next_cursor: str | None
+    has_more: bool
+    truncated_reason: str | None
+    revision: dict[str, Any] = field(default_factory=dict)
+    tier: str = ""
+    read_at: int = 0
+
+    def __iter__(self) -> Iterator[Any]:
+        yield self.rows
+        yield self.next_cursor
+        yield self.has_more
+        yield self.truncated_reason
+
+
+# ---------------------------------------------------------------------------
+# discovery
+# ---------------------------------------------------------------------------
+
+
+def discover_boards(cfg: Config) -> list[BoardRef]:
+    """Resolve the explicit ``boards.include`` allowlist to board references.
+
+    An empty allowlist yields **zero** boards: this API never falls back to "all".
+    Unknown directories are ignored. A slug that exists in no included home still
+    yields one reference with ``db_present=False`` so the caller can answer
+    ``E_NOT_FOUND`` for that board instead of silently dropping it. Blue-green style
+    duplicates across homes produce one reference per home that actually has the
+    directory; the tool layer refuses to guess when the caller omitted ``home``
+    (``E_KANBAN_SCOPE_AMBIGUOUS``).
+
+    Entries must be literal slugs: fnmatch patterns, absolute paths and ``..`` raise
+    :class:`hermes_fleetwatch.core.config.ConfigError` (the snapshot keeps fnmatch
+    semantics; this API cannot resolve a glob to one database).
+    """
+    slugs = literal_board_slugs(cfg.boards.include)
+    if not slugs:
+        return []
+
+    homes = [Path(home) for home in cfg.homes]
+    refs: list[BoardRef] = []
+    resolved: set[str] = set()
+    for home in homes:
+        for slug in slugs:
+            path = home / "kanban" / "boards" / slug
+            if slug == "default":
+                db_present = (home / "kanban.db").is_file()
+                if db_present or path.is_dir():
+                    refs.append(BoardRef(str(home), slug, path, db_present))
+                    resolved.add(slug)
+            elif path.is_dir():
+                refs.append(BoardRef(str(home), slug, path, (path / "kanban.db").is_file()))
+                resolved.add(slug)
+
+    # Allowlisted but absent everywhere: report it once, never crash, never invent a
+    # different board in its place.
+    fallback_home = str(homes[0]) if homes else ""
+    for slug in slugs:
+        if slug not in resolved:
+            refs.append(
+                BoardRef(
+                    fallback_home,
+                    slug,
+                    Path(fallback_home) / "kanban" / "boards" / slug,
+                    False,
+                )
+            )
+    return refs
+
+
+# ---------------------------------------------------------------------------
+# snapshot
+# ---------------------------------------------------------------------------
+
+
+def read_board_snapshot(
+    board: BoardRef,
+    cfg: Config,
+    *,
+    tmp_root: str | Path | None = None,
+    read_at: int | None = None,
+) -> dict[str, Any]:
+    """Return an envelope-shaped summary of one board.
+
+    Never raises for a read fault: a missing database is ``unreachable`` /
+    ``E_NOT_FOUND``, an unreadable one is ``unreachable`` /
+    ``E_LOCK_ABSENT_RO_FAIL`` (reason quotes the SQLite error), and a schema without
+    the required tables/columns is ``unknown`` / ``E_SCHEMA_MISMATCH``. A successful
+    read of an empty board is ``empty`` with ``code=None`` — absence proven by a
+    successful read, never by a failed open.
+    """
+    signal = KANBAN_SIGNAL_BOARD
+    source = str(board.db_path)
+    if not board.db_present:
+        return envelope(
+            signal,
+            None,
+            state="unreachable",
+            source=source,
+            reason=f"board {board.slug!r} has no kanban.db under {board.home}",
+            code="E_NOT_FOUND",
+            read_at=read_at,
+        )
+
+    try:
+        with _open(board, cfg, tmp_root=tmp_root) as read:
+            missing = _missing_schema(read.conn)
+            if missing:
+                return envelope(
+                    signal,
+                    None,
+                    state="unknown",
+                    source=source,
+                    reason="board schema is missing " + ", ".join(missing),
+                    code="E_SCHEMA_MISMATCH",
+                    read_at=read_at,
+                )
+            revision = _revision(read.conn)
+            counts = _counts(read.conn)
+            by_status = _counts_by_status(read.conn)
+            tiers = {
+                "tasks": table_has(read.conn, "tasks"),
+                "task_events": table_has(read.conn, "task_events"),
+                "task_comments": table_has(read.conn, "task_comments"),
+                "task_runs": table_has(read.conn, "task_runs"),
+            }
+    except KanbanError as exc:
+        return envelope(
+            signal,
+            None,
+            state=exc.state,
+            source=source,
+            reason=exc.reason,
+            code=exc.code,
+            read_at=read_at,
+        )
+
+    value = {
+        "home": board.home,
+        "slug": board.slug,
+        "path": str(board.db_path),
+        "tier": read.tier,
+        # A mode=ro open may have created this sidecar; disclosure is not a warning.
+        "shm_may_have_been_created": read.tier == "ro",
+        "tables": tiers,
+        "counts": counts,
+        "counts_by_status": by_status,
+        "unknown_statuses": sorted(set(by_status) - KNOWN_TASK_STATUSES),
+        "revision": revision,
+    }
+    total = counts.get("tasks", 0)
+    if total == 0:
+        return envelope(
+            signal,
+            value,
+            state="empty",
+            source=source,
+            reason="board opened successfully and holds no tasks",
+            read_at=read_at,
+        )
+    return envelope(signal, value, state="ok", source=source, read_at=read_at)
+
+
+# ---------------------------------------------------------------------------
+# task listing / body fetch
+# ---------------------------------------------------------------------------
+
+
+def list_tasks(
+    board: BoardRef,
+    *,
+    status: str | None = None,
+    assignee: str | None = None,
+    tenant: str | None = None,
+    limit: int = DEFAULT_LIMIT,
+    cursor: str | None = None,
+    cfg: Config | None = None,
+    tmp_root: str | Path | None = None,
+    read_at: int | None = None,
+) -> Page:
+    """Return one page of bodyless task rows, newest first.
+
+    Ordering is ``(created_at DESC, id DESC)`` — ``created_at`` ties are real in the
+    live board, so ``id`` is the tiebreaker and ``rowid`` is never used.
+
+    ``status`` is compared case-insensitively after trimming and recorded lowercase;
+    unknown values are legal (the column is an open vocabulary). ``assignee`` is an
+    exact match. ``tenant`` is accepted for forward compatibility but carries no
+    meaning today: the fact sheet measured ``tasks.tenant`` as NULL on 100% of rows,
+    so a tenant filter normally returns an empty page — it never widens scope.
+
+    The list projection excludes ``title``/``body`` (and other free text); rows carry
+    ``has_title``/``title_chars``/``has_body``/``body_chars`` instead. Use
+    :func:`fetch_task` to read text with an explicit ``max_chars`` cap.
+    """
+    page_size = _validate_limit(limit)
+    filters = {
+        "kind": "tasks",
+        "home": board.home,
+        "board": board.slug,
+        "status": _normalize_status(status),
+        "assignee": assignee,
+        "tenant": tenant,
+    }
+    fingerprint = _fingerprint(filters)
+
+    with _open(board, cfg, tmp_root=tmp_root) as read:
+        columns = _require_schema(read.conn, "tasks", _REQUIRED_SCHEMA["tasks"])
+        available = set(columns)
+        select_parts: list[str] = []
+        for name in _TASK_LIST_COLUMNS:
+            select_parts.append(name if name in available else f"NULL AS {name}")
+        select_parts.append(
+            "length(title) AS _title_chars" if "title" in available else "NULL AS _title_chars"
+        )
+        select_parts.append(
+            "length(body) AS _body_chars" if "body" in available else "NULL AS _body_chars"
+        )
+        select_parts.append(
+            "length(result) AS _result_chars" if "result" in available else "NULL AS _result_chars"
+        )
+
+        clauses: list[str] = []
+        params: list[Any] = []
+        if filters["status"] is not None:
+            clauses.append("lower(trim(status)) = ?")
+            params.append(filters["status"])
+        if assignee is not None:
+            clauses.append("assignee = ?")
+            params.append(assignee)
+        if tenant is not None:
+            clauses.append("tenant = ?" if "tenant" in available else "0 = 1")
+            params.append(tenant)
+        anchor = _decode_cursor(
+            cursor,
+            filters=filters,
+            fingerprint=fingerprint,
+            kind="tasks",
+            board=board,
+            task_id=None,
+        )
+        if anchor is not None:
+            anchor_ts, anchor_id = _task_anchor(anchor)
+            _assert_task_anchor(read.conn, anchor_ts, anchor_id)
+            clauses.append("(created_at < ? OR (created_at = ? AND id < ?))")
+            params.extend([anchor_ts, anchor_ts, anchor_id])
+
+        where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+        sql = (
+            f"SELECT {', '.join(select_parts)} FROM tasks{where} "
+            "ORDER BY created_at DESC, id DESC LIMIT ?"
+        )
+        params.append(page_size + 1)
+        cursor_obj = read.conn.execute(sql, params)
+        names = [description[0] for description in cursor_obj.description or ()]
+        raws = cursor_obj.fetchall()
+        has_more = len(raws) > page_size
+        delivered = raws[:page_size]
+        rows = [_task_row(dict(zip(names, raw, strict=False))) for raw in delivered]
+
+        next_cursor = None
+        if has_more and rows:
+            next_cursor = _encode_cursor(
+                kind="tasks",
+                board=board,
+                task_id=None,
+                anchor=[
+                    _int_or_zero(rows[-1].get("created_at")),
+                    str(rows[-1].get("id")),
+                ],
+                order="desc",
+                fingerprint=fingerprint,
+            )
+        revision = _revision(read.conn)
+        tier = read.tier
+        stamp = _now(read_at)
+
+    clipped = sorted({field for row in rows for field in row.get("_clipped", ())})
+    for row in rows:
+        row.pop("_clipped", None)
+    return Page(
+        rows=rows,
+        next_cursor=next_cursor,
+        has_more=has_more,
+        truncated_reason=",".join(clipped) if clipped else None,
+        revision=revision,
+        tier=tier,
+        read_at=stamp,
+    )
+
+
+def fetch_task(
+    board: BoardRef,
+    task_id: str,
+    *,
+    max_chars: int = MAX_COMMENT_CHARS,
+    cfg: Config | None = None,
+    tmp_root: str | Path | None = None,
+) -> dict[str, Any] | None:
+    """Explicitly read one task including its (redacted, capped) title and body.
+
+    Returns ``None`` when the task does not exist; that is a successful zero-row read
+    and the tool layer maps it to ``empty``, never to ``unreachable``. Text is
+    redacted first, then clipped; ``title_truncated``/``body_truncated`` are true only
+    when clipping happened. Lengths are the original character counts.
+    """
+    if not isinstance(task_id, str) or not task_id:
+        raise ValueError("task_id must be a non-empty string")
+    cap = _positive_int(max_chars, "max_chars")
+    with _open(board, cfg, tmp_root=tmp_root) as read:
+        columns = _require_schema(read.conn, "tasks", _REQUIRED_SCHEMA["tasks"])
+        available = set(columns)
+        base = [name if name in available else f"NULL AS {name}" for name in _TASK_LIST_COLUMNS]
+        for name in ("title", "body", "result"):
+            if name in available:
+                base.append(f"length({name}) AS _{name}_chars")
+        text_cols = []
+        for name in ("title", "body", "result", "last_failure_error"):
+            if name in available:
+                text_cols.append(name)
+        sql = f"SELECT {', '.join(base + text_cols)} FROM tasks WHERE id = ? LIMIT 1"
+        cursor_obj = read.conn.execute(sql, (task_id,))
+        names = [description[0] for description in cursor_obj.description or ()]
+        raw = cursor_obj.fetchone()
+        if raw is None:
+            return None
+        raw_row = dict(zip(names, raw, strict=False))
+        row = _task_row(raw_row)
+        for name in text_cols:
+            value = raw_row.get(name)
+            if value is None:
+                continue
+            text = redact_text(str(value))
+            original = len(text)
+            clipped = text
+            truncated = False
+            limit = MAX_TITLE_CHARS if name == "title" else cap
+            if len(text) > limit:
+                clipped = text[:limit]
+                truncated = True
+            row[name] = clipped
+            row[f"{name}_chars"] = original
+            row[f"{name}_truncated"] = truncated
+        return row
+
+
+# ---------------------------------------------------------------------------
+# events / comments
+# ---------------------------------------------------------------------------
+
+
+def list_events(
+    task: str,
+    *,
+    limit: int = DEFAULT_LIMIT,
+    cursor: str | None = None,
+    board: BoardRef | None = None,
+    cfg: Config | None = None,
+    tmp_root: str | Path | None = None,
+) -> Page:
+    """Return one page of a task's events, newest first (keyset by ``id DESC``).
+
+    ``payload`` is JSON-decoded when possible. A malformed payload is kept as the raw
+    string with ``payload_json=False``; it never fails the page. Payloads longer than
+    the measured 1615-character maximum are clipped and flagged.
+    """
+    if board is None:
+        raise ValueError("board is required")
+    return _list_child_rows(
+        board,
+        task=task,
+        table="task_events",
+        kind="events",
+        limit=limit,
+        cursor=cursor,
+        cfg=cfg,
+        tmp_root=tmp_root,
+    )
+
+
+def list_comments(
+    task: str,
+    *,
+    limit: int = DEFAULT_LIMIT,
+    cursor: str | None = None,
+    board: BoardRef | None = None,
+    cfg: Config | None = None,
+    tmp_root: str | Path | None = None,
+) -> Page:
+    """Return one page of a task's comments, newest first (keyset by ``id DESC``).
+
+    ``author`` is a free-text profile slug and is passed through; ``body`` is redacted
+    and clipped to :data:`MAX_COMMENT_CHARS`, with ``body_truncated`` and the original
+    ``body_chars`` emitted alongside.
+    """
+    if board is None:
+        raise ValueError("board is required")
+    return _list_child_rows(
+        board,
+        task=task,
+        table="task_comments",
+        kind="comments",
+        limit=limit,
+        cursor=cursor,
+        cfg=cfg,
+        tmp_root=tmp_root,
+    )
+
+
+def _list_child_rows(
+    board: BoardRef,
+    *,
+    task: str,
+    table: Literal["task_events", "task_comments"],
+    kind: Literal["events", "comments"],
+    limit: int,
+    cursor: str | None,
+    cfg: Config | None,
+    tmp_root: str | Path | None,
+) -> Page:
+    if not isinstance(task, str) or not task:
+        raise ValueError("task must be a non-empty task id")
+    page_size = _validate_limit(limit)
+    filters = {
+        "kind": kind,
+        "home": board.home,
+        "board": board.slug,
+        "task": task,
+    }
+    fingerprint = _fingerprint(filters)
+    with _open(board, cfg, tmp_root=tmp_root) as read:
+        columns = _require_schema(read.conn, table, _REQUIRED_SCHEMA[table])
+        available = set(columns)
+        anchor = _decode_cursor(
+            cursor,
+            filters=filters,
+            fingerprint=fingerprint,
+            kind=kind,
+            board=board,
+            task_id=task,
+        )
+        clauses = ["task_id = ?"]
+        params: list[Any] = [task]
+        if anchor is not None:
+            anchor_id = _child_anchor(anchor)
+            _assert_child_anchor(read.conn, table, anchor_id, task)
+            clauses.append("id < ?")
+            params.append(anchor_id)
+        select_parts = ["id", "task_id", "created_at"]
+        select_parts.append("kind" if "kind" in available else "NULL AS kind")
+        select_parts.append("run_id" if "run_id" in available else "NULL AS run_id")
+        select_parts.append("author" if "author" in available else "NULL AS author")
+        select_parts.append("body" if "body" in available else "NULL AS body")
+        select_parts.append("payload" if "payload" in available else "NULL AS payload")
+        sql = (
+            f"SELECT {', '.join(select_parts)} FROM {table} "
+            f"WHERE {' AND '.join(clauses)} ORDER BY id DESC LIMIT ?"
+        )
+        params.append(page_size + 1)
+        cursor_obj = read.conn.execute(sql, params)
+        names = [description[0] for description in cursor_obj.description or ()]
+        raws = cursor_obj.fetchall()
+        has_more = len(raws) > page_size
+        delivered = raws[:page_size]
+        rows = (
+            [_event_row(dict(zip(names, raw, strict=False))) for raw in delivered]
+            if kind == "events"
+            else [_comment_row(dict(zip(names, raw, strict=False))) for raw in delivered]
+        )
+        next_cursor = None
+        if has_more and rows:
+            next_cursor = _encode_cursor(
+                kind=kind,
+                board=board,
+                task_id=task,
+                anchor=[_int_or_zero(rows[-1].get("id"))],
+                order="desc",
+                fingerprint=fingerprint,
+            )
+        revision = _revision(read.conn)
+        tier = read.tier
+        stamp = _now(None)
+
+    clipped = sorted({field for row in rows for field in row.get("_clipped", ())})
+    for row in rows:
+        row.pop("_clipped", None)
+    return Page(
+        rows=rows,
+        next_cursor=next_cursor,
+        has_more=has_more,
+        truncated_reason=",".join(clipped) if clipped else None,
+        revision=revision,
+        tier=tier,
+        read_at=stamp,
+    )
+
+
+# ---------------------------------------------------------------------------
+# row shaping
+# ---------------------------------------------------------------------------
+
+
+def _task_row(raw: dict[str, Any]) -> dict[str, Any]:
+    row = {name: raw.get(name) for name in _TASK_LIST_COLUMNS}
+    row["status"] = _normalize_status(raw.get("status"))
+    row["status_known"] = row["status"] in KNOWN_TASK_STATUSES
+    title_chars = _int_or_zero(raw.get("_title_chars"))
+    body_chars = _int_or_zero(raw.get("_body_chars"))
+    result_chars = _int_or_zero(raw.get("_result_chars"))
+    row["has_title"] = title_chars > 0
+    row["has_body"] = body_chars > 0
+    row["has_result"] = result_chars > 0
+    row["title_chars"] = title_chars
+    row["body_chars"] = body_chars
+    row["result_chars"] = result_chars
+    return row
+
+
+def _event_row(raw: dict[str, Any]) -> dict[str, Any]:
+    payload = raw.get("payload")
+    clipped: list[str] = []
+    parsed: Any = None
+    is_json = False
+    if payload is None:
+        payload_text: str | None = None
+    else:
+        payload_text = str(payload)
+        if len(payload_text) > MAX_EVENT_PAYLOAD_CHARS:
+            payload_text = payload_text[:MAX_EVENT_PAYLOAD_CHARS]
+            clipped.append("payload")
+        try:
+            parsed = json.loads(payload_text)
+            is_json = True
+        except (ValueError, TypeError):
+            parsed = payload_text
+    return {
+        "id": raw.get("id"),
+        "task_id": raw.get("task_id"),
+        "kind": raw.get("kind"),
+        "run_id": raw.get("run_id"),
+        "created_at": raw.get("created_at"),
+        "payload_present": payload is not None,
+        "payload_json": is_json,
+        "payload": parsed,
+        "_clipped": clipped,
+    }
+
+
+def _comment_row(raw: dict[str, Any]) -> dict[str, Any]:
+    clipped: list[str] = []
+    body = raw.get("body")
+    original = 0
+    if body is not None:
+        text = redact_text(str(body))
+        original = len(text)
+        if len(text) > MAX_COMMENT_CHARS:
+            text = text[:MAX_COMMENT_CHARS]
+            clipped.append("body")
+    else:
+        text = None
+    return {
+        "id": raw.get("id"),
+        "task_id": raw.get("task_id"),
+        "author": raw.get("author"),
+        "body": text,
+        "body_chars": original,
+        "body_truncated": "body" in clipped,
+        "created_at": raw.get("created_at"),
+        "_clipped": clipped,
+    }
+
+
+# ---------------------------------------------------------------------------
+# cursors
+# ---------------------------------------------------------------------------
+
+
+def _fingerprint(filters: Mapping[str, Any]) -> str:
+    """Bind a cursor to its board and filters (the session-reader fingerprint idiom)."""
+    encoded = json.dumps(dict(filters), sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()[:16]
+
+
+def _b64e(payload: Mapping[str, Any]) -> str:
+    raw = json.dumps(dict(payload), sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+
+def _b64d(value: str) -> Any:
+    padded = value + "=" * (-len(value) % 4)
+    return json.loads(base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8"))
+
+
+def _encode_cursor(
+    *,
+    kind: str,
+    board: BoardRef,
+    task_id: str | None,
+    anchor: Sequence[Any],
+    order: str,
+    fingerprint: str,
+) -> str:
+    return _b64e(
+        {
+            "v": CURSOR_VERSION,
+            "k": kind,
+            "h": board.home,
+            "b": board.slug,
+            "s": task_id,
+            "a": list(anchor),
+            "d": order,
+            "f": fingerprint,
+        }
+    )
+
+
+def _decode_cursor(
+    cursor: str | None,
+    *,
+    filters: Mapping[str, Any],
+    fingerprint: str,
+    kind: str,
+    board: BoardRef,
+    task_id: str | None,
+) -> Any | None:
+    if cursor is None:
+        return None
+    if not isinstance(cursor, str) or not cursor or len(cursor) > _CURSOR_MAX_CHARS:
+        raise KanbanError("E_CURSOR_INVALID", "cursor is not a bounded non-empty string")
+    try:
+        payload = _b64d(cursor)
+    except (ValueError, TypeError, UnicodeDecodeError):
+        raise KanbanError("E_CURSOR_INVALID", "cursor is not valid base64url JSON") from None
+    if not isinstance(payload, dict) or set(payload) != _CURSOR_KEYS:
+        raise KanbanError("E_CURSOR_INVALID", "cursor has an unknown shape")
+    if payload.get("v") != CURSOR_VERSION:
+        raise KanbanError("E_CURSOR_INVALID", "cursor version is not supported")
+    if (
+        payload.get("k") != kind
+        or payload.get("h") != board.home
+        or payload.get("b") != board.slug
+        or payload.get("s") != task_id
+        or payload.get("d") != "desc"
+        or payload.get("f") != fingerprint
+    ):
+        raise KanbanError(
+            "E_CURSOR_INVALID",
+            "cursor belongs to a different board, task or filter set",
+        )
+    anchor = payload.get("a")
+    if not isinstance(anchor, list) or not anchor:
+        raise KanbanError("E_CURSOR_INVALID", "cursor has no keyset anchor")
+    if any(isinstance(part, bool) for part in anchor):
+        raise KanbanError("E_CURSOR_INVALID", "cursor anchor types are invalid")
+    return anchor
+
+
+def _task_anchor(anchor: Any) -> tuple[int, str]:
+    if (
+        not isinstance(anchor, list)
+        or len(anchor) != 2
+        or not isinstance(anchor[0], int)
+        or isinstance(anchor[0], bool)
+        or not isinstance(anchor[1], str)
+        or not anchor[1]
+    ):
+        raise KanbanError("E_CURSOR_INVALID", "task cursor anchor is malformed")
+    return int(anchor[0]), anchor[1]
+
+
+def _child_anchor(anchor: Any) -> int:
+    if (
+        not isinstance(anchor, list)
+        or len(anchor) != 1
+        or not isinstance(anchor[0], int)
+        or isinstance(anchor[0], bool)
+        or anchor[0] < 0
+    ):
+        raise KanbanError("E_CURSOR_INVALID", "event/comment cursor anchor is malformed")
+    return int(anchor[0])
+
+
+def _assert_task_anchor(conn: sqlite3.Connection, created_at: int, task_id: str) -> None:
+    found = conn.execute("SELECT created_at FROM tasks WHERE id = ?", (task_id,)).fetchone()
+    if found is None or _int_or_zero(found[0]) != created_at:
+        raise KanbanError(
+            "E_CURSOR_INVALID",
+            "cursor anchor no longer matches the board; restart pagination",
+        )
+
+
+def _assert_child_anchor(conn: sqlite3.Connection, table: str, row_id: int, task_id: str) -> None:
+    if table not in ("task_events", "task_comments"):  # pragma: no cover - internal
+        raise ValueError(f"unexpected table {table!r}")
+    found = conn.execute(f"SELECT task_id FROM {table} WHERE id = ?", (row_id,)).fetchone()
+    if found is None or str(found[0]) != task_id:
+        raise KanbanError(
+            "E_CURSOR_INVALID",
+            "cursor anchor no longer exists in this task's history; restart pagination",
+        )
+
+
+# ---------------------------------------------------------------------------
+# schema / connection helpers
+# ---------------------------------------------------------------------------
+
+
+def _missing_schema(conn: sqlite3.Connection) -> list[str]:
+    missing: list[str] = []
+    for table, columns in _REQUIRED_SCHEMA.items():
+        present = set(columns_of(conn, table))
+        if not present:
+            missing.append(table)
+            continue
+        for column in columns:
+            if column not in present:
+                missing.append(f"{table}.{column}")
+    return missing
+
+
+def _require_schema(conn: sqlite3.Connection, table: str, columns: Sequence[str]) -> list[str]:
+    present = columns_of(conn, table)
+    if not present:
+        raise KanbanError("E_SCHEMA_MISMATCH", f"board has no {table} table")
+    absent = [column for column in columns if column not in present]
+    if absent:
+        raise KanbanError(
+            "E_SCHEMA_MISMATCH",
+            f"{table} is missing required column(s): {', '.join(absent)}",
+        )
+    return present
+
+
+def _open(board: BoardRef, cfg: Config | None, *, tmp_root: str | Path | None) -> _OpenBoard:
+    return _OpenBoard(board, cfg, tmp_root=tmp_root)
+
+
+class _OpenBoard:
+    """Context manager wrapping one :func:`read_db` handle for one call.
+
+    One instance per public call; nothing survives it. The ``mode=ro`` preference is
+    deliberate (see the module docstring). No file is created here: the copy tier's
+    temp dir is owned and removed by :mod:`sqlite_ro`.
+    """
+
+    def __init__(self, board: BoardRef, cfg: Config | None, *, tmp_root: str | Path | None) -> None:
+        self._board = board
+        self._cfg = cfg
+        self._tmp_root = (
+            Path(tmp_root)
+            if tmp_root is not None
+            else Path(tempfile.gettempdir()) / _READ_TMP_PREFIX
+        )
+        self._read: Any = None
+
+    def __enter__(self) -> Any:
+        if not self._board.db_present:
+            raise KanbanError(
+                "E_NOT_FOUND",
+                f"board {self._board.slug!r} has no kanban.db under {self._board.home}",
+            )
+        max_bytes = self._cfg.poll.copy_small_max_bytes if self._cfg is not None else None
+        kwargs: dict[str, Any] = {"tmp_root": self._tmp_root, "prefer": "ro"}
+        if max_bytes is not None:
+            kwargs["copy_small_max_bytes"] = max_bytes
+        read = read_db(self._board.db_path, **kwargs)
+        if not read.ok:
+            read.close()
+            code = read.code or "E_PARSE"
+            if code == "E_PARSE" and _is_lock_text(read.reason):
+                code = "E_LOCK_ABSENT_RO_FAIL"
+            raise KanbanError(code, f"every read tier failed: {read.reason}")
+        self._read = read
+        return read
+
+    def __exit__(self, *exc_info: object) -> None:
+        if self._read is not None:
+            self._read.close()
+            self._read = None
+
+
+def _is_lock_text(reason: str) -> bool:
+    lowered = reason.lower()
+    return any(
+        needle in lowered
+        for needle in ("database is locked", "disk i/o error", "unable to open database file")
+    )
+
+
+def _counts(conn: sqlite3.Connection) -> dict[str, int]:
+    return {
+        "tasks": _scalar_int(conn, "SELECT COUNT(*) FROM tasks"),
+        "events": _scalar_int(conn, "SELECT COUNT(*) FROM task_events"),
+        "comments": _scalar_int(conn, "SELECT COUNT(*) FROM task_comments"),
+    }
+
+
+def _counts_by_status(conn: sqlite3.Connection) -> dict[str, int]:
+    rows = conn.execute(
+        "SELECT lower(trim(status)) AS status, COUNT(*) FROM tasks GROUP BY 1 ORDER BY 1"
+    ).fetchall()
+    return {str(status): int(count) for status, count in rows if status is not None}
+
+
+def _revision(conn: sqlite3.Connection) -> dict[str, Any]:
+    """Cheap watermark echoed with every page (DESIGN §6.7.3).
+
+    A caller comparing it between pages learns whether the board moved; the reader
+    itself promises ordering, not snapshot isolation.
+    """
+    return {
+        "tasks": _scalar_int(conn, "SELECT COUNT(*) FROM tasks"),
+        "tasks_max_created_at": _scalar_int(conn, "SELECT MAX(created_at) FROM tasks"),
+        "events_max_id": _scalar_int(conn, "SELECT MAX(id) FROM task_events"),
+        "comments_max_id": _scalar_int(conn, "SELECT MAX(id) FROM task_comments"),
+    }
+
+
+def _scalar_int(conn: sqlite3.Connection, sql: str) -> int:
+    value = conn.execute(sql).fetchone()[0]
+    return _int_or_zero(value)
+
+
+# ---------------------------------------------------------------------------
+# small utilities
+# ---------------------------------------------------------------------------
+
+
+def _normalize_status(value: Any) -> str | None:
+    if value is None:
+        return None
+    text = str(value).strip().lower()
+    return text or None
+
+
+def _int_or_zero(value: Any) -> int:
+    if value is None or isinstance(value, bool):
+        return 0
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _positive_int(value: Any, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(f"{name} must be a positive integer")
+    return value
+
+
+def _validate_limit(limit: int) -> int:
+    if isinstance(limit, bool) or not isinstance(limit, int):
+        raise ValueError("limit must be an integer")
+    if limit < 1 or limit > MAX_LIMIT:
+        raise ValueError(f"limit must be between 1 and {MAX_LIMIT}")
+    return limit
+
+
+def _now(read_at: int | None) -> int:
+    import time
+
+    return int(time.time()) if read_at is None else int(read_at)
