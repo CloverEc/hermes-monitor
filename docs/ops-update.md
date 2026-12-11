@@ -8,9 +8,10 @@ The script is **not** part of the MCP tool surface. It runs from a plain checkou
 `uv` on `PATH`, so it can still plan or roll back an update when the package itself is broken.
 Its only package import is the stdlib-only redactor, `hermes_fleetwatch.core.redact.redact_text`,
 resolved through a `sys.path` bootstrap relative to the script file (`../src`); if that import
-fails, a local fallback with the same rules and markers is used. No third-party dependency is
-added, and the MCP server, the `mcp` extra and the monitored Hermes state are never imported or
-opened.
+fails, a full local mirror of the same rules and markers (AKIA, JWT, Basic, URL-userinfo and
+`key=value` credentials included) is used, pinned byte-for-byte against the shared redactor by a
+test. No third-party dependency is added, and the MCP server, the `mcp` extra and the monitored
+Hermes state are never imported or opened.
 
 ## Quick start
 
@@ -78,6 +79,12 @@ means the environment is immediately re-updatable. The branch name comes from th
 `pre_branch`, written by step 1 of `--run`; `--rollback --sha` looks the branch up by that sha
 and falls back to the currently checked-out branch.
 
+Two consecutive bare `--rollback` calls (no `--sha`) therefore **toggle** between the two most
+recent anchors: a rollback line journals `pre_sha` as the commit HEAD pointed at *before* that
+rollback, so the next bare `--rollback` sees that newer commit as the newest anchor and returns
+to it. This is deliberate undo, not a no-op; pass `--sha <pre_sha>` to target one commit
+explicitly.
+
 Every failure mode is non-destructive:
 
 | situation | behaviour |
@@ -112,6 +119,17 @@ stdout is always safe. Human text — the plan banner line, progress notes, the 
 restart notice, the `update result: …` one-liner and every error message — goes to stderr.
 Without `--json`, both go to stdout as before. The four modes behave identically here:
 `--plan`, `--run`, `--check-after`, `--rollback`.
+
+Usage errors are covered too. A missing `--config`, a `--config` that is not a file, or an
+`--ops` that is not a directory still exits `2`, and under `--json` it also writes exactly one
+document to stdout:
+
+```json
+{"ok": false, "result": "usage_error", "error": {"code": "E_USAGE", "message": "…"}}
+```
+
+The human usage banner stays on stderr. Without `--json` the same usage error is stderr-only and
+stdout is empty, as before.
 
 ## Safety invariants
 
@@ -188,7 +206,7 @@ New or changed tools are visible without re-registering the tunnel:
 | --- | --- |
 | `0` | plan printed, check passed, update `ok`, or a standalone `--rollback` succeeded |
 | `1` | aborted, failed, rolled back (an update that needed rollback is still a failed update), or rollback failed |
-| `2` | usage error (missing `--config`, missing `--ops`, no rollback target, or a rollback from a detached HEAD with no branch to re-attach) |
+| `2` | usage error (missing `--config`, `--config` that is not a file, `--ops` that is not a directory, no rollback target, or a rollback from a detached HEAD with no branch to re-attach) |
 
 Known limits, stated rather than guessed:
 

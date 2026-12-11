@@ -332,20 +332,27 @@ belongs to the entry that changed it; earlier, still-correct counts stay as reco
     tunnel ID/auth and Claude/ChatGPT connector configuration are not touched, so
     re-registration is not required in principle and clients re-list tools on reconnect.
   - **`--json` purity.** With `--json`, stdout carries exactly one JSON document — the plan,
-    the run/rollback journal entry, or the check result — and every human line (restart notice,
-    progress notes, `update result: …`, errors) goes to stderr, in all four modes.
+    the run/rollback journal entry, the check result, or a usage error — and every human line
+    (usage banner, restart notice, progress notes, `update result: …`, errors) goes to stderr,
+    in all four modes. A parse-time refusal (missing `--config`, `--config` that is not a file,
+    `--ops` that is not a directory) now also writes exactly one document to stdout,
+    `{"ok": false, "result": "usage_error", "error": {"code": "E_USAGE", "message": …}}`, and
+    still exits `2`, instead of leaving stdout empty.
   - Every run appends one JSON line to `ops/update-log.jsonl` (`ts_utc`, `repo`, `pre_sha`,
     `pre_branch`, `post_sha`, `steps[].{name,status,duration_ms,reason?}`, `result`,
     `rollback_sha?`). Output and journal pass through the shared redactor
     `hermes_fleetwatch.core.redact.redact_text` (resolved via a `sys.path` bootstrap next to the
-    script; an identical local fallback is used if the import fails): `$HOME` becomes `~`,
+    script; a full local mirror of the same rules — AKIA, JWT, `Basic`, URL userinfo and
+    `key=value` credentials included, pinned against the shared redactor by a test — is used if
+    the import fails): `$HOME` becomes `~`,
     token shapes become `REDACTED`, and complete PEM private-key blocks (OPENSSH/RSA/EC/
     ENCRYPTED, fail-closed when unterminated) become `[REDACTED:PEM]`. `~/.hermes/auth.json`
     and `.env` files are never opened. The journal is git-ignored.
   - Usage, the owner-approval boundary, journal schema, rollback/re-attach design, `--json`
     contract, exit codes, limits and the ChatGPT/Claude tool re-discovery note are in
     `docs/ops-update.md`, linked from `README.md`.
-  - Tests: 1055 total (base-only 919, ignoring `tests/test_mcp_server.py`) (at 70d9cb8), adding
+  - Tests: 1058 total (base-only 919, ignoring `tests/test_mcp_server.py`) (at this commit, up
+    from 1055 at `34a2d44`), adding
     `tests/test_ops_update.py` — throwaway git repositories plus fake `uv`/`launchctl` PATH shims
     assert plan order, dirty abort, ff-only pull (including a diverged branch), journal schema
     and redaction, rollback of a failed `--check` and a failed stdio probe, a full
@@ -353,8 +360,11 @@ belongs to the entry that changed it; earlier, still-correct counts stay as reco
     rollback abort, the detached-HEAD refusal, JSON-only stdout in all four modes, the restart
     double gate (print-only even when approved, `launchctl` never invoked), a raw synthetic
     `OPENSSH PRIVATE KEY` block that must become `[REDACTED:PEM]` with no key-body fragment
-    leaking into the journal or the script's output, and the absence of `reset --hard`/push/
-    force in both the git log and the source.
+    leaking into the journal or the script's output, the absence of `reset --hard`/push/
+    force in both the git log and the source, a table-driven check that the PEM-first local
+    fallback redactor masks exactly what the shared redactor masks (AKIA, JWT, `Basic`, URL
+    userinfo, `key=value` credentials), and the `E_USAGE` document for each of the three
+    argparse refusals under `--json` with stderr-only, empty-stdout behaviour without it.
 
 ### Changed
 

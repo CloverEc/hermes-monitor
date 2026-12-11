@@ -8,6 +8,7 @@ checkout is a throwaway repository created in ``tmp_path``. No test touches this
 
 from __future__ import annotations
 
+import base64
 import importlib.util
 import json
 import os
@@ -691,3 +692,95 @@ def test_rollback_and_run_never_reach_for_destructive_git(workspace: Workspace) 
     source = SCRIPT.read_text(encoding="utf-8")
     assert "--hard" not in source
     assert "git push" not in source
+
+
+def _load_script_module() -> Any:
+    """Import the script as a module so tests can call its internals directly."""
+    spec = importlib.util.spec_from_file_location("ops_update_fleetwatch_fallback", SCRIPT)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        sys.modules.pop(spec.name, None)
+    return module
+
+
+def test_the_fallback_redactor_is_a_full_mirror_of_the_shared_redactor() -> None:
+    """Pin the local fallback against ``core.redact.redact_text`` on every rule.
+
+    The fallback runs only when the package cannot be imported (a copied script), so it must
+    mask exactly what the shared redactor masks — not just PEM. Fixtures are assembled at
+    runtime so no literal credential shape is committed.
+    """
+    from hermes_fleetwatch.core.redact import redact_text
+
+    fallback = _load_script_module()._fallback_redact_text
+
+    akia = "AKIA" + "ABCDEFGHIJKLMNOP"
+    jwt = ".".join(["eyJ" + "a" * 12, "b" * 12, "c" * 12])
+    basic = base64.b64encode(b"admin:pass").decode()  # contains "==" so the guard accepts it
+    fixtures = [
+        PEM_BLOCK,
+        "sk-" + "a" * 24,
+        "ghp_" + "b" * 30,
+        "xoxb-" + "c" * 20,
+        akia,
+        jwt,
+        "Authorization: Bearer " + "tok" + "0123456789",
+        "Authorization: Basic " + basic,
+        "https://alice:" + "s3cr3t" + "@example.test/repo.git",
+        "password=" + "hunter2",
+        '{"token": "abc123"}',
+    ]
+    prose = "plain basic authentication prose"  # the Basic guard must leave this alone
+
+    for fixture in [*fixtures, prose]:
+        assert fallback(fixture) == redact_text(fixture), fixture
+
+    # ...and the mirror really redacts the shapes a PEM-only fallback would have leaked.
+    for fixture in fixtures:
+        assert fallback(fixture) != fixture, fixture
+    assert fallback(prose) == prose
+    combined_fallback = fallback("\n".join(fixtures))
+    for secret in (akia, "s3cr3t", "hunter2", "abc123", jwt.split(".")[0]):
+        assert secret not in combined_fallback, secret
+
+
+def test_json_usage_errors_emit_one_document_and_keep_exit_2(workspace: Workspace) -> None:
+    cases = {
+        "missing --config": ["--run", "--json"],
+        "--config not a file": [
+            "--run",
+            "--json",
+            "--config",
+            str(workspace.root / "no-such-config.json"),
+        ],
+        "--ops not a directory": [
+            "--run",
+            "--json",
+            "--config",
+            str(workspace.config),
+            "--ops",
+            str(workspace.config),  # a file, not a directory
+        ],
+    }
+    for label, argv in cases.items():
+        result = _run(workspace, *argv)
+        assert result.returncode == 2, label
+        document = json.loads(result.stdout)  # exactly one JSON document on stdout
+        assert document["ok"] is False, label
+        assert document["result"] == "usage_error", label
+        assert document["error"]["code"] == "E_USAGE", label
+        assert document["error"]["message"], label
+        assert "error:" in result.stderr, label  # human usage banner still on stderr
+
+
+def test_non_json_usage_errors_stay_on_stderr_with_empty_stdout(workspace: Workspace) -> None:
+    result = _run(workspace, "--run")
+
+    assert result.returncode == 2
+    assert result.stdout == ""
+    assert "--config" in result.stderr
+    assert "E_USAGE" not in result.stderr

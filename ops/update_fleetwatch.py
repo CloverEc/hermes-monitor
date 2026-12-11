@@ -6,7 +6,8 @@ checkout with only ``git`` and ``uv`` on ``PATH``. It imports exactly one first-
 ``hermes_fleetwatch.core.redact`` (itself standard-library only), so journal lines and failure
 details are scrubbed by the same redactor the server uses; it never imports the MCP server or
 the ``mcp`` extra. When the package cannot be imported (a copied script, a moved checkout) the
-redaction layer falls back to local patterns instead of failing the update.
+redaction layer falls back to a full local mirror of the same rules instead of failing the
+update.
 
 Modes
 -----
@@ -64,7 +65,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Final
+from typing import Any, Final, NoReturn
 
 EXIT_OK: Final = 0
 EXIT_FAILED: Final = 1
@@ -134,27 +135,69 @@ PLAN_STEPS: Final[tuple[tuple[str, str], ...]] = (
 )
 
 #: Fallback rules, used only when ``hermes_fleetwatch.core.redact`` cannot be imported (a
-#: copied script, or a host without this checkout). Markers match the shared redactor so
-#: journals, docs and tests read the same on either path. PEM blocks are handled first and
-#: fail closed: an unterminated ``BEGIN`` masks through the end of the string.
-_SECRET_PATTERNS: Final[tuple[tuple[re.Pattern[str], str], ...]] = (
-    (re.compile(r"sk-[A-Za-z0-9_-]{6,}"), "REDACTED"),
-    (re.compile(r"ghp_[A-Za-z0-9]{6,}"), "REDACTED"),
-    (re.compile(r"github_pat_[A-Za-z0-9_]{6,}"), "REDACTED"),
-    (re.compile(r"xox[baprs]-[A-Za-z0-9-]{6,}"), "REDACTED"),
-    (re.compile(r"Bearer\s+[A-Za-z0-9._~+/=-]{8,}", re.IGNORECASE), "REDACTED"),
-    (
-        re.compile(
-            r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
-            re.IGNORECASE | re.DOTALL,
-        ),
-        "[REDACTED:PEM]",
-    ),
-    (
-        re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*\Z", re.IGNORECASE | re.DOTALL),
-        "[REDACTED:PEM]",
-    ),
+#: copied script, or a host without this checkout). This is a FULL MIRROR of the shared
+#: redactor's rule set — same markers, same ordering, PEM-first and fail-closed — so a
+#: recovery tool scrubs exactly what the server scrubs (AKIA, JWT, Basic, URL userinfo and
+#: ``key=value`` credentials included). Keep in sync with
+#: ``src/hermes_fleetwatch/core/redact.py``: ``tests/test_ops_update.py`` pins equivalence
+#: with a fixture table asserted against both implementations, so drift fails the suite.
+_REDACTED: Final = "REDACTED"
+_PEM_REDACTED: Final = "[REDACTED:PEM]"
+
+_PEM_BLOCK_RE: Final = re.compile(
+    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
+    re.IGNORECASE | re.DOTALL,
 )
+_PEM_UNTERMINATED_RE: Final = re.compile(
+    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*\Z", re.IGNORECASE | re.DOTALL
+)
+_TOKEN_PATTERNS: Final[tuple[re.Pattern[str], ...]] = (
+    re.compile(r"\bsk-[A-Za-z0-9][A-Za-z0-9_-]{15,}\b"),
+    re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}\b"),
+    re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b"),
+    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
+    re.compile(r"\beyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b"),
+)
+_AUTH_SCHEME_RE: Final = re.compile(r"(?i)\b(bearer)\s+([A-Za-z0-9._~+/=-]{8,})")
+_BASIC_AUTH_RE: Final = re.compile(
+    r"(?i)\b(basic)\s+((?=[A-Za-z0-9._~+/=-]*[0-9+/=])[A-Za-z0-9._~+/=-]{8,})"
+)
+_URL_USERINFO_RE: Final = re.compile(
+    r"(?i)\b(?P<scheme>[a-z][a-z0-9+.\-]*://)(?P<user>[^/\s:@]+):(?P<pass>[^/\s@]+)@"
+)
+_KV_RE: Final = re.compile(
+    r"(?i)\b(?P<key>password|passwd|secret|token|api[_-]?key|access[_-]?token|"
+    r"refresh[_-]?token|client[_-]?secret)\b(?P<quote>[\"']?)"
+    r"(?P<sep>\s*[:=]\s*)"
+    r"(?P<value>\"[^\"]*\"|'[^']*'|[^\s,;&\"'}]+)"
+)
+
+
+def _fallback_redact_text(text: str) -> str:
+    """Mirror of ``core.redact.redact_text`` for when the package cannot be imported.
+
+    Same rules and ordering as the shared redactor; see the keep-in-sync note above.
+    """
+    redacted = _PEM_BLOCK_RE.sub(_PEM_REDACTED, text)
+    redacted = _PEM_UNTERMINATED_RE.sub(_PEM_REDACTED, redacted)
+    for pattern in _TOKEN_PATTERNS:
+        redacted = pattern.sub(_REDACTED, redacted)
+    redacted = _AUTH_SCHEME_RE.sub(lambda m: f"{m.group(1)} {_REDACTED}", redacted)
+    redacted = _BASIC_AUTH_RE.sub(lambda m: f"{m.group(1)} {_REDACTED}", redacted)
+    redacted = _URL_USERINFO_RE.sub(
+        lambda m: f"{m.group('scheme')}{m.group('user')}:{_REDACTED}@", redacted
+    )
+
+    def _kv(match: re.Match[str]) -> str:
+        key = match.group("key")
+        quote = match.group("quote")
+        sep = match.group("sep")
+        value = match.group("value")
+        if len(value) >= 2 and value[0] in "\"'" and value[-1] == value[0]:
+            return f"{key}{quote}{sep}{value[0]}{_REDACTED}{value[0]}"
+        return f"{key}{quote}{sep}{_REDACTED}"
+
+    return _KV_RE.sub(_kv, redacted)
 
 
 class StepError(RuntimeError):
@@ -225,9 +268,7 @@ def redact(text: str) -> str:
     shared = _shared_redactor_or_none()
     if shared is not None:
         return shared(out)
-    for pattern, replacement in _SECRET_PATTERNS:
-        out = pattern.sub(replacement, out)
-    return out
+    return _fallback_redact_text(out)
 
 
 def _scrub_detail(text: str, limit: int = 400) -> str:
@@ -993,11 +1034,24 @@ def _head_or_none(ops: Path) -> str | None:
         return None
 
 
+def _usage_document(message: str) -> dict[str, Any]:
+    """The single JSON document a usage error emits on stdout under ``--json``.
+
+    ``result`` matches the in-mode usage envelope; ``ok``/``error.code`` make the failure
+    machine-readable without parsing prose (``E_USAGE`` mirrors the exit code's meaning).
+    """
+    return {
+        "ok": False,
+        "result": "usage_error",
+        "error": {"code": "E_USAGE", "message": redact(message)},
+    }
+
+
 def _usage_error(args: argparse.Namespace, message: str) -> int:
     """Refuse without touching anything; stderr gets the human line even under --json."""
     text = redact(message)
     if args.json:
-        print(json.dumps({"result": "usage_error", "error": text}, sort_keys=True))
+        print(json.dumps(_usage_document(message), indent=2, sort_keys=True))
     print(f"update_fleetwatch: {text}", file=sys.stderr)
     return EXIT_USAGE
 
@@ -1062,8 +1116,23 @@ def cmd_rollback(args: argparse.Namespace) -> int:
 # --- CLI -----------------------------------------------------------------------------
 
 
-def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
+class _UsageReportingParser(argparse.ArgumentParser):
+    """Remember the last usage-error message so ``main`` can also emit it as JSON.
+
+    argparse writes usage to stderr and raises ``SystemExit(2)``; under ``--json`` that left
+    stdout empty and broke the "one JSON document" contract. ``main`` catches the exit, reads
+    :attr:`last_error` and prints :func:`_usage_document` before returning the same code.
+    """
+
+    last_error: str | None = None
+
+    def error(self, message: str) -> NoReturn:
+        self.last_error = message
+        super().error(message)
+
+
+def build_parser() -> _UsageReportingParser:
+    parser = _UsageReportingParser(
         prog="update_fleetwatch.py",
         description=(
             "Plan, run, validate, or roll back a FleetWatch ops update. The default is --plan "
@@ -1115,22 +1184,42 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main(argv: Sequence[str] | None = None) -> int:
-    parser = build_parser()
-    args = parser.parse_args(argv)
-    selected = [
-        name for name in ("plan", "run", "check_after", "rollback") if getattr(args, name, False)
-    ]
-    if len(selected) > 1:  # argparse's group already prevents this, kept for embedders
-        parser.error("pick exactly one mode")
-    mode = selected[0] if selected else "plan"
+def _parse_exit(parser: _UsageReportingParser, exc: SystemExit, raw_args: Sequence[str]) -> int:
+    """Preserve argparse's exit code; under ``--json`` also emit the one JSON document.
 
-    if mode in {"run", "check_after"} and not args.config:
-        parser.error(f"--{mode.replace('_', '-')} requires --config PATH")
-    if mode in {"run", "check_after"} and not Path(args.config).expanduser().is_file():
-        parser.error(f"--config is not a file: {redact(args.config)}")
-    if mode in {"run", "check_after", "rollback"} and not Path(args.ops).expanduser().is_dir():
-        parser.error(f"--ops is not a directory: {redact(args.ops)}")
+    ``--json`` promises stdout carries exactly one JSON document, so a parse-time or
+    ``parser.error`` refusal (missing ``--config``, non-file ``--config``, non-directory
+    ``--ops``) must still leave one document there, not an empty stdout.
+    """
+    code = exc.code if isinstance(exc.code, int) else EXIT_USAGE
+    if code == EXIT_USAGE and "--json" in raw_args:
+        message = parser.last_error or "invalid arguments"
+        print(json.dumps(_usage_document(message), indent=2, sort_keys=True))
+    return code
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    raw_args = list(sys.argv[1:] if argv is None else argv)
+    parser = build_parser()
+    try:
+        args = parser.parse_args(raw_args)
+        selected = [
+            name
+            for name in ("plan", "run", "check_after", "rollback")
+            if getattr(args, name, False)
+        ]
+        if len(selected) > 1:  # argparse's group already prevents this, kept for embedders
+            parser.error("pick exactly one mode")
+        mode = selected[0] if selected else "plan"
+
+        if mode in {"run", "check_after"} and not args.config:
+            parser.error(f"--{mode.replace('_', '-')} requires --config PATH")
+        if mode in {"run", "check_after"} and not Path(args.config).expanduser().is_file():
+            parser.error(f"--config is not a file: {redact(args.config)}")
+        if mode in {"run", "check_after", "rollback"} and not Path(args.ops).expanduser().is_dir():
+            parser.error(f"--ops is not a directory: {redact(args.ops)}")
+    except SystemExit as exc:
+        return _parse_exit(parser, exc, raw_args)
 
     if mode == "plan":
         return cmd_plan(args)
