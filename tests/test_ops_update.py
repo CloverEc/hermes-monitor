@@ -25,6 +25,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = REPO_ROOT / "ops" / "update_fleetwatch.py"
 
 PLAN_ORDER = [
+    "record_pre_branch",
     "record_pre_sha",
     "check_clean",
     "git_pull_ff_only",
@@ -34,7 +35,17 @@ PLAN_ORDER = [
     "connectivity_check",
 ]
 
-SECRET_MARKERS = ("sk-", "ghp_", "xoxb", "BEGIN PRIVATE KEY")
+#: Synthetic, non-secret key material. It must reach the script RAW (through a command's
+#: stderr) and must never appear in the journal or in the script's own output. The header
+#: is assembled from parts so no file scanner mistakes this test fixture for key material.
+PEM_DASHES = "-" * 5
+PEM_HEADER = f"{PEM_DASHES}BEGIN OPENSSH PRIVATE KEY{PEM_DASHES}"
+PEM_TRAILER = f"{PEM_DASHES}END OPENSSH PRIVATE KEY{PEM_DASHES}"
+PEM_BODY = "b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZWQyNTUxOQ"
+PEM_BLOCK = "\n".join([PEM_HEADER, PEM_BODY, PEM_BODY, PEM_TRAILER])
+PEM_FRAGMENTS = (PEM_HEADER, PEM_TRAILER, PEM_BODY)
+
+SECRET_MARKERS = ("sk-", "ghp_", "xoxb", "PRIVATE KEY")
 
 FAKE_UV = r"""#!/usr/bin/env python3
 import json
@@ -72,10 +83,13 @@ if "--check" in argv:
             "error: leaked sk-" + "a" * 24 + " ghp_" + "b" * 30 + " xoxb-" + "c" * 20,
             file=sys.stderr,
         )
-        print(
-            "-----BEGIN PRIVATE KEY-----\nMIIBnotarealkey\n-----END PRIVATE KEY-----",
-            file=sys.stderr,
-        )
+        # Emitted RAW (never pre-redacted) so the script's scrubber has to mask it.
+        dashes = "-" * 5
+        body = "b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZWQyNTUxOQ"
+        print(dashes + "BEGIN OPENSSH PRIVATE KEY" + dashes, file=sys.stderr)
+        print(body, file=sys.stderr)
+        print(body, file=sys.stderr)
+        print(dashes + "END OPENSSH PRIVATE KEY" + dashes, file=sys.stderr)
         sys.exit(1)
     tools = TOOLS[:-1] if mode == "check_short" else TOOLS
     print(json.dumps({"server": "hermes-fleetwatch", "tools": tools}))
@@ -139,9 +153,9 @@ class Workspace:
     env: dict[str, str]
 
 
-def _git(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
+def _git(cwd: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        ["git", "-C", str(cwd), *args], check=True, capture_output=True, text=True
+        ["git", "-C", str(cwd), *args], check=check, capture_output=True, text=True
     )
 
 
@@ -316,7 +330,9 @@ def test_plan_prints_the_ordered_steps_and_has_no_side_effects(workspace: Worksp
     assert document["repo"] == "~/work/ops"
     assert not workspace.journal.exists()
     assert not workspace.uv_log.exists()
-    assert not workspace.git_log.exists()
+    # --plan may read HEAD (to show the branch), but must never change the checkout.
+    for line in workspace.git_log.read_text(encoding="utf-8").splitlines():
+        assert line.split()[2] in {"symbolic-ref", "rev-parse"}
 
 
 def test_plan_is_the_default_mode(workspace: Workspace) -> None:
@@ -339,10 +355,15 @@ def test_dirty_checkout_aborts_before_pull_and_records_the_reason(workspace: Wor
     entry = entries[0]
     assert entry["result"] == "aborted"
     assert entry["pre_sha"] == pre
+    assert entry["pre_branch"] == "main"
     assert entry["post_sha"] == pre
-    assert [step["name"] for step in entry["steps"]] == ["record_pre_sha", "check_clean"]
-    assert entry["steps"][1]["status"] == "aborted"
-    assert "dirty" in entry["steps"][1]["reason"].lower()
+    assert [step["name"] for step in entry["steps"]] == [
+        "record_pre_branch",
+        "record_pre_sha",
+        "check_clean",
+    ]
+    assert entry["steps"][2]["status"] == "aborted"
+    assert "dirty" in entry["steps"][2]["reason"].lower()
     assert _head(workspace.root) == pre
     assert not workspace.uv_log.exists()  # no sync, no pull-side work
 
@@ -366,6 +387,7 @@ def test_pull_is_ff_only_and_success_is_journalled_with_the_schema(
     entry = _journal(workspace.journal)[0]
     assert entry["result"] == "ok"
     assert entry["pre_sha"] == pre
+    assert entry["pre_branch"] == "main"
     assert entry["post_sha"] == post
     assert entry["repo"] == "~/work/ops"
     assert "rollback_sha" not in entry
@@ -373,8 +395,8 @@ def test_pull_is_ff_only_and_success_is_journalled_with_the_schema(
     assert [step["name"] for step in entry["steps"]] == PLAN_ORDER
     for step in entry["steps"]:
         assert isinstance(step["duration_ms"], int) and step["duration_ms"] >= 0
-    assert entry["steps"][5]["status"] == "skipped"
     assert entry["steps"][6]["status"] == "skipped"
+    assert entry["steps"][7]["status"] == "skipped"
 
     journal_text = workspace.journal.read_text(encoding="utf-8")
     assert str(workspace.home) not in journal_text
@@ -426,7 +448,9 @@ def test_failed_mcp_validation_rolls_back_to_the_pre_update_sha(
 
     assert result.returncode == 1
     assert _head(workspace.root) == pre
-    assert f"checkout {pre}" in workspace.git_log.read_text(encoding="utf-8")
+    git_log = workspace.git_log.read_text(encoding="utf-8")
+    assert f"checkout {pre}" in git_log
+    assert f"branch -f main {pre}" in git_log
 
     entry = _journal(workspace.journal)[0]
     assert entry["result"] == "rolled_back"
@@ -434,8 +458,16 @@ def test_failed_mcp_validation_rolls_back_to_the_pre_update_sha(
     assert entry["post_sha"] == pre
     statuses = {step["name"]: step["status"] for step in entry["steps"]}
     assert statuses["mcp_tool_validation"] == "failed"
+    assert statuses["rollback_check_clean"] == "ok"
     assert statuses["rollback_checkout"] == "ok"
+    assert statuses["rollback_branch_move"] == "ok"
+    assert statuses["rollback_reattach"] == "ok"
     assert statuses["rollback_sync"] == "ok"
+    # The branch is attached at pre_sha, so the environment is immediately re-updatable.
+    assert (
+        _git(workspace.root, "symbolic-ref", "--quiet", "--short", "HEAD").stdout.strip() == "main"
+    )
+    assert _git(workspace.root, "rev-parse", "main").stdout.strip() == pre
 
 
 def test_restart_flag_alone_refuses_and_never_touches_launchctl(workspace: Workspace) -> None:
@@ -477,10 +509,18 @@ def test_the_journal_never_contains_credentials_from_a_crafted_failure(
 
     assert result.returncode == 1
     journal_text = workspace.journal.read_text(encoding="utf-8")
-    for marker in SECRET_MARKERS:
-        assert marker not in journal_text
-    assert "redacted" in journal_text
     assert str(workspace.home) not in journal_text
+    # The raw failure text carried a complete synthetic PEM block; the shared redactor
+    # must have replaced the whole block, not just part of it.
+    assert "[REDACTED:PEM]" in journal_text
+    assert "redacted" in journal_text.lower()
+    for text in (journal_text, result.stdout, result.stderr):
+        for marker in SECRET_MARKERS:
+            assert marker not in text
+        for fragment in PEM_FRAGMENTS:
+            assert fragment not in text
+    # The fixture really is raw key material: it reaches the shim's stderr unmodified.
+    assert PEM_BODY in FAKE_UV and PEM_BLOCK.endswith(PEM_TRAILER)
 
 
 def test_check_after_validates_the_stdio_tool_set(workspace: Workspace) -> None:
@@ -516,3 +556,138 @@ def test_rollback_mode_restores_an_explicit_sha(workspace: Workspace) -> None:
     entry = _journal(workspace.journal)[0]
     assert entry["result"] == "rolled_back"
     assert entry["rollback_sha"] == pre
+    assert entry["pre_branch"] == "main"
+    assert _git(workspace.root, "symbolic-ref", "-q", "HEAD").returncode == 0
+    assert _git(workspace.root, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip() == "main"
+
+
+def test_rollback_reattaches_the_branch_so_the_next_update_can_run(
+    workspace: Workspace,
+) -> None:
+    pre = _head(workspace.root)
+    _advance_remote(workspace)
+
+    first = _run_mode(workspace, "--run")
+    assert first.returncode == 0, first.stderr
+    post = _head(workspace.root)
+    assert post != pre
+
+    rolled = _run(workspace, "--rollback")
+
+    assert rolled.returncode == 0, rolled.stderr
+    assert _head(workspace.root) == pre
+    # Attached, not detached: the next --run can fast-forward again.
+    assert _git(workspace.root, "symbolic-ref", "-q", "HEAD").returncode == 0
+    assert _git(workspace.root, "symbolic-ref", "-q", "--short", "HEAD").stdout.strip() == "main"
+    assert _git(workspace.root, "rev-parse", "main").stdout.strip() == pre
+
+    again = _run_mode(workspace, "--run")
+
+    assert again.returncode == 0, again.stderr
+    assert _head(workspace.root) == post
+    entries = _journal(workspace.journal)
+    assert [entry["result"] for entry in entries] == ["ok", "rolled_back", "ok"]
+    assert entries[1]["pre_sha"] == post
+    assert entries[1]["pre_branch"] == "main"
+    assert entries[1]["rollback_sha"] == pre
+    assert entries[2]["pre_sha"] == pre
+    assert entries[2]["post_sha"] == post
+
+
+def test_rollback_aborts_on_a_dirty_tree_without_touching_files(workspace: Workspace) -> None:
+    _advance_remote(workspace)
+    assert _run_mode(workspace, "--run").returncode == 0
+    post = _head(workspace.root)
+
+    readme = workspace.root / "README.md"
+    readme.write_text("local edit that must survive\n", encoding="utf-8")
+
+    result = _run(workspace, "--rollback")
+
+    assert result.returncode == 1
+    assert readme.read_text(encoding="utf-8") == "local edit that must survive\n"
+    assert _head(workspace.root) == post
+    assert "dirty" in (result.stdout + result.stderr).lower()
+    entry = _journal(workspace.journal)[-1]
+    assert entry["result"] == "aborted"
+    assert entry["steps"][0]["name"] == "rollback_check_clean"
+    assert entry["steps"][0]["status"] == "aborted"
+    assert [step["name"] for step in entry["steps"]] == ["rollback_check_clean"]
+    for line in workspace.git_log.read_text(encoding="utf-8").splitlines():
+        assert line.split()[2] != "checkout"
+
+
+def test_run_refuses_a_detached_head_and_names_the_recovery_path(workspace: Workspace) -> None:
+    pre = _head(workspace.root)
+    _advance_remote(workspace)
+    _git(workspace.root, "checkout", "--detach", pre)
+    assert _git(workspace.root, "symbolic-ref", "-q", "HEAD", check=False).returncode != 0
+
+    result = _run_mode(workspace, "--run")
+
+    assert result.returncode == 1
+    combined = result.stdout + result.stderr
+    assert "detached" in combined.lower()
+    assert "--rollback" in combined
+    entry = _journal(workspace.journal)[0]
+    assert entry["result"] == "failed"
+    assert entry["pre_sha"] is None
+    assert entry["pre_branch"] is None
+    assert entry["steps"][0]["name"] == "record_pre_branch"
+    assert entry["steps"][0]["status"] == "failed"
+    assert not workspace.uv_log.exists()
+    assert _head(workspace.root) == pre
+
+
+def test_json_stdout_carries_only_the_document_in_every_mode(workspace: Workspace) -> None:
+    plan = _run(workspace, "--plan", "--json")
+    assert plan.returncode == 0, plan.stderr
+    document = json.loads(plan.stdout)
+    assert document["side_effects"] is False
+    assert document["pre_branch"] == "main"
+    assert "plan: " in plan.stderr
+
+    _advance_remote(workspace)
+    run = _run_mode(
+        workspace,
+        "--run",
+        "--json",
+        "--restart-service",
+        env_extra={"FLEETWATCH_OWNER_APPROVED": "1"},
+    )
+    assert run.returncode == 0, run.stderr
+    entry = json.loads(run.stdout)
+    assert entry["result"] == "ok"
+    assert "launchctl kickstart" in run.stderr
+    assert "launchctl" not in run.stdout
+    assert "update result: ok" in run.stderr
+
+    check = _run_mode(workspace, "--check-after", "--json")
+    assert check.returncode == 0, check.stderr
+    assert json.loads(check.stdout)["result"] == "ok"
+    assert "MCP tool validation: ok" in check.stderr
+
+    rollback = _run(workspace, "--rollback", "--json")
+    assert rollback.returncode == 0, rollback.stderr
+    assert json.loads(rollback.stdout)["result"] == "rolled_back"
+    assert "update result: rolled_back" in rollback.stderr
+
+
+def test_rollback_and_run_never_reach_for_destructive_git(workspace: Workspace) -> None:
+    _advance_remote(workspace)
+    assert _run_mode(workspace, "--run").returncode == 0
+    assert _run(workspace, "--rollback").returncode == 0
+    assert _run_mode(workspace, "--run").returncode == 0
+
+    argv_lines = [
+        line.split()[2:] for line in workspace.git_log.read_text(encoding="utf-8").splitlines()
+    ]
+    for argv in argv_lines:
+        assert argv[0] not in {"reset", "push", "clean", "stash", "rebase", "filter-branch"}
+        assert "--force" not in argv
+    # The pointer move that makes rollback re-attachable is the only "forced" thing used.
+    assert any(argv[:2] == ["branch", "-f"] and argv[2] == "main" for argv in argv_lines)
+
+    source = SCRIPT.read_text(encoding="utf-8")
+    assert "--hard" not in source
+    assert "git push" not in source

@@ -1,28 +1,34 @@
 #!/usr/bin/env python3
 """FleetWatch ops update helper (M3.3) — plan, run, validate, and roll back.
 
-This is a first-class, standard-library-only operations artifact. It deliberately does not
-import ``hermes_fleetwatch``: it must run from a plain checkout with only ``git`` and ``uv``
-on ``PATH``, and it must never drag the package (or the ``mcp`` extra) into the process that
-is deciding whether an update is safe.
+This is a first-class, standard-library-only operations artifact: it runs from a plain
+checkout with only ``git`` and ``uv`` on ``PATH``. It imports exactly one first-party module,
+``hermes_fleetwatch.core.redact`` (itself standard-library only), so journal lines and failure
+details are scrubbed by the same redactor the server uses; it never imports the MCP server or
+the ``mcp`` extra. When the package cannot be imported (a copied script, a moved checkout) the
+redaction layer falls back to local patterns instead of failing the update.
 
 Modes
 -----
 ``--plan`` (default)
-    Print the ordered steps and the exact commands they run. No side effects, no journal.
+    Print the ordered steps and the exact commands they run, plus the branch ``--run`` would
+    record. No side effects, no journal.
 ``--run``
-    Record the pre-update commit, refuse a dirty checkout, ``git pull --ff-only``,
-    ``uv sync --extra mcp --locked``, validate the MCP server (``--check`` plus an
-    initialize + ``tools/list`` stdio probe), take the owner-gated tunnel step, probe
-    connectivity, and append one JSON line to the update journal. A failing sync/check is
-    rolled back to the recorded pre-update commit.
+    Record the checked-out branch and the pre-update commit, refuse a dirty checkout or a
+    detached HEAD, ``git pull --ff-only``, ``uv sync --extra mcp --locked``, validate the MCP
+    server (``--check`` plus an initialize + ``tools/list`` stdio probe), take the
+    owner-gated tunnel step, probe connectivity, and append one JSON line to the update
+    journal. A failing sync/check is rolled back to the recorded pre-update commit and the
+    branch is re-attached, so the next ``--run`` can fast-forward again.
 ``--check-after``
     Run only the MCP tool validation against an existing checkout. Useful after a manual
     update or as a CI/liveness probe.
 ``--rollback``
-    Restore a recorded pre-update commit (``--sha`` or the newest journal entry) with
-    ``git checkout <sha>`` + ``uv sync --extra mcp --locked``. It never fetches, never
-    forces, and never rewrites history.
+    Restore a recorded pre-update commit (``--sha`` or the newest journal entry): abort on a
+    dirty tree, check the commit out detached, move the local branch pointer back to it with
+    ``git branch -f <branch> <sha>``, then ``git checkout <branch>`` so HEAD is attached and
+    the checkout is immediately re-updatable. It never fetches, never pushes, never forces a
+    remote branch, and never rewrites committed history.
 
 Safety invariants
 -----------------
@@ -32,11 +38,14 @@ Safety invariants
   is shared production infrastructure and its restart is owner-operated.
 * **No secrets.** The script never opens ``~/.hermes/auth.json``, any ``.env``, or a
   config's secret values. Anything it logs or journals is redacted: home directories
-  become ``~`` and credential-shaped strings are scrubbed.
-* **No destructive git.** A dirty checkout aborts before any pull. There is no
-  ``reset --hard``, no ``fetch --force``, and no history rewrite anywhere in this file.
-* **Bounded failure handling.** The pre-update SHA is captured before anything changes, so
-  a failed sync/check can always return to ``git checkout <pre_sha>``.
+  become ``~``, PEM private-key blocks become ``[REDACTED:PEM]``, and credential-shaped
+  strings become ``REDACTED``.
+* **No destructive git.** A dirty checkout aborts before any pull and before any rollback.
+  Nothing is discarded, stashed, reset or force-pushed; rollback only rewinds the local
+  branch pointer to a commit that already exists.
+* **Bounded failure handling.** The pre-update SHA and branch are captured before anything
+  changes, so a failed sync/check can always return to ``git checkout <pre_sha>`` with an
+  attached HEAD.
 """
 
 from __future__ import annotations
@@ -94,6 +103,11 @@ EXPECTED_TOOLS: Final[tuple[str, ...]] = (
 #: Ordered plan. ``--run`` executes exactly these names in this order.
 PLAN_STEPS: Final[tuple[tuple[str, str], ...]] = (
     (
+        "record_pre_branch",
+        "git -C <ops> symbolic-ref --quiet --short HEAD (the branch rollback re-attaches; "
+        "a detached HEAD is refused here)",
+    ),
+    (
         "record_pre_sha",
         "git -C <ops> rev-parse HEAD (the rollback anchor; no side effects)",
     ),
@@ -119,18 +133,26 @@ PLAN_STEPS: Final[tuple[tuple[str, str], ...]] = (
     ),
 )
 
+#: Fallback rules, used only when ``hermes_fleetwatch.core.redact`` cannot be imported (a
+#: copied script, or a host without this checkout). Markers match the shared redactor so
+#: journals, docs and tests read the same on either path. PEM blocks are handled first and
+#: fail closed: an unterminated ``BEGIN`` masks through the end of the string.
 _SECRET_PATTERNS: Final[tuple[tuple[re.Pattern[str], str], ...]] = (
-    (re.compile(r"sk-[A-Za-z0-9_-]{6,}"), "[redacted-credential]"),
-    (re.compile(r"ghp_[A-Za-z0-9]{6,}"), "[redacted-credential]"),
-    (re.compile(r"github_pat_[A-Za-z0-9_]{6,}"), "[redacted-credential]"),
-    (re.compile(r"xox[baprs]-[A-Za-z0-9-]{6,}"), "[redacted-credential]"),
-    (re.compile(r"Bearer\s+[A-Za-z0-9._~+/=-]{8,}", re.IGNORECASE), "[redacted-credential]"),
+    (re.compile(r"sk-[A-Za-z0-9_-]{6,}"), "REDACTED"),
+    (re.compile(r"ghp_[A-Za-z0-9]{6,}"), "REDACTED"),
+    (re.compile(r"github_pat_[A-Za-z0-9_]{6,}"), "REDACTED"),
+    (re.compile(r"xox[baprs]-[A-Za-z0-9-]{6,}"), "REDACTED"),
+    (re.compile(r"Bearer\s+[A-Za-z0-9._~+/=-]{8,}", re.IGNORECASE), "REDACTED"),
     (
         re.compile(
-            r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----",
-            re.DOTALL,
+            r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
+            re.IGNORECASE | re.DOTALL,
         ),
-        "[redacted-private-key]",
+        "[REDACTED:PEM]",
+    ),
+    (
+        re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*\Z", re.IGNORECASE | re.DOTALL),
+        "[REDACTED:PEM]",
     ),
 )
 
@@ -161,6 +183,38 @@ class StepResult:
 
 # --- redaction -----------------------------------------------------------------------
 
+#: This checkout's package sources. ``ops/`` and ``src/`` are siblings, and the documented
+#: invocation is ``uv run python ops/update_fleetwatch.py`` from the repository root, so a
+#: relative bootstrap keeps the checkout's own redactor authoritative even when the package
+#: is not installed into the active environment.
+_SRC_DIR: Final = Path(__file__).resolve().parents[1] / "src"
+if _SRC_DIR.is_dir() and str(_SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(_SRC_DIR))
+
+_shared_redactor: Callable[[str], str] | None = None
+_shared_redactor_probed = False
+
+
+def _shared_redactor_or_none() -> Callable[[str], str] | None:
+    """Return ``hermes_fleetwatch.core.redact.redact_text``, or None when unavailable.
+
+    Using the shared redactor means the journal cannot drift from what the server emits.
+    Only ``core.redact`` is imported — it is standard-library only, and the MCP server and
+    the ``mcp`` extra are never loaded. A checkout where the package is absent (a copied
+    script, a broken install) falls back to the local rules above so a recovery tool still
+    works precisely when the package does not.
+    """
+    global _shared_redactor, _shared_redactor_probed
+    if not _shared_redactor_probed:
+        try:
+            from hermes_fleetwatch.core.redact import redact_text
+        except ImportError:
+            _shared_redactor = None
+        else:
+            _shared_redactor = redact_text
+        _shared_redactor_probed = True
+    return _shared_redactor
+
 
 def redact(text: str) -> str:
     """Scrub a home prefix and credential-shaped strings; safe to print or journal."""
@@ -168,6 +222,9 @@ def redact(text: str) -> str:
         return text
     home = str(Path.home())
     out = text.replace(home, "~") if home and home != "/" else text
+    shared = _shared_redactor_or_none()
+    if shared is not None:
+        return shared(out)
     for pattern, replacement in _SECRET_PATTERNS:
         out = pattern.sub(replacement, out)
     return out
@@ -229,6 +286,44 @@ def _git_head(ops: Path) -> str:
     if not re.fullmatch(r"[0-9a-f]{40}", sha):
         raise StepError(f"unexpected HEAD value: {redact(sha)!r}")
     return sha
+
+
+def _valid_branch(name: str) -> bool:
+    """A local branch name safe to pass to ``git branch -f`` (never looks like a flag)."""
+    return bool(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]*", name))
+
+
+def _current_branch(ops: Path) -> str | None:
+    """Return the checked-out branch name, or None when HEAD is detached."""
+    proc = _git(ops, "symbolic-ref", "--quiet", "--short", "HEAD")
+    if proc.returncode != 0:
+        return None
+    name = proc.stdout.strip()
+    return name if _valid_branch(name) else None
+
+
+def _require_branch(ops: Path) -> str:
+    """Return the current branch or refuse with the recovery path for a detached HEAD."""
+    branch = _current_branch(ops)
+    if branch is None:
+        raise StepError(
+            "HEAD is detached (no checked-out branch), so git pull --ff-only cannot "
+            "fast-forward; run --rollback to re-attach the recorded branch, or attach one "
+            "yourself with `git switch <branch>` (or `git switch -c <branch> <sha>`) and "
+            "re-run --run"
+        )
+    return branch
+
+
+def _default_branch(ops: Path) -> str | None:
+    """Fallback when HEAD is detached and the journal predates ``pre_branch``: origin/HEAD."""
+    proc = _git(ops, "symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD")
+    if proc.returncode != 0:
+        return None
+    name = proc.stdout.strip()
+    if name.startswith("origin/"):
+        name = name[len("origin/") :]
+    return name if _valid_branch(name) else None
 
 
 def _ensure_clean(ops: Path, journal: Path | None = None) -> None:
@@ -450,7 +545,7 @@ def _mcp_validate(ops: Path, config: Path, timeout: float) -> None:
 # --- owner-gated tunnel step and connectivity ----------------------------------------
 
 
-def _restart_step(requested: bool, env: Mapping[str, str]) -> StepResult:
+def _restart_step(requested: bool, env: Mapping[str, str], args: argparse.Namespace) -> StepResult:
     """Never executes a restart. Prints the command only behind the double gate."""
     started = time.monotonic()
     if not requested:
@@ -468,8 +563,8 @@ def _restart_step(requested: bool, env: Mapping[str, str]) -> StepResult:
             f"refusing: {OWNER_APPROVAL_ENV}=1 is required to print the restart command",
         )
     command = f"launchctl kickstart -k gui/{os.getuid()}/{TUNNEL_SERVICE_LABEL}"
-    print("OWNER-APPROVED — this script will NOT execute the restart. Run it yourself:")
-    print(f"  {command}")
+    _human(args, "OWNER-APPROVED — this script will NOT execute the restart. Run it yourself:")
+    _human(args, f"  {command}")
     return StepResult(
         "tunnel_service_restart",
         "approved",
@@ -499,6 +594,18 @@ def _connectivity(config: Path) -> tuple[str, str | None]:
         raise StepError(f"tcp connect to {target}:{port} failed: {exc}") from exc
 
 
+# --- human output --------------------------------------------------------------------
+
+
+def _human(args: argparse.Namespace, text: str = "") -> None:
+    """Human-facing line: stdout normally, stderr under --json.
+
+    ``--json`` promises that stdout carries exactly one JSON document, so progress nudges,
+    the owner-approved restart notice and result one-liners move to stderr instead.
+    """
+    print(text, file=sys.stderr if args.json else sys.stdout)
+
+
 # --- journal -------------------------------------------------------------------------
 
 
@@ -512,6 +619,7 @@ def _entry(
     ops: Path,
     *,
     pre_sha: str | None,
+    pre_branch: str | None,
     post_sha: str | None,
     steps: Sequence[StepResult],
     result: str,
@@ -521,6 +629,7 @@ def _entry(
         "ts_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "repo": redact(str(ops)),
         "pre_sha": pre_sha,
+        "pre_branch": pre_branch,
         "post_sha": post_sha,
         "steps": [step.as_dict() for step in steps],
         "result": result,
@@ -537,9 +646,10 @@ def _append_journal(path: Path, entry: Mapping[str, Any]) -> None:
         handle.write(line + "\n")
 
 
-def _latest_pre_sha(path: Path) -> str | None:
+def _latest_anchor(path: Path) -> tuple[str | None, str | None]:
+    """Newest journalled ``(pre_sha, pre_branch)``; branch is None for pre-detach entries."""
     if not path.is_file():
-        return None
+        return None, None
     for line in reversed(path.read_text(encoding="utf-8").splitlines()):
         line = line.strip()
         if not line:
@@ -550,7 +660,28 @@ def _latest_pre_sha(path: Path) -> str | None:
             continue
         sha = entry.get("pre_sha") if isinstance(entry, dict) else None
         if isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{7,40}", sha):
-            return sha
+            branch = entry.get("pre_branch") if isinstance(entry, dict) else None
+            return sha, branch if isinstance(branch, str) and _valid_branch(branch) else None
+    return None, None
+
+
+def _journal_branch(path: Path, sha: str) -> str | None:
+    """Branch recorded next to ``sha`` in the journal, newest entry first."""
+    if not path.is_file():
+        return None
+    for line in reversed(path.read_text(encoding="utf-8").splitlines()):
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            entry = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(entry, dict) or entry.get("pre_sha") != sha:
+            continue
+        branch = entry.get("pre_branch")
+        if isinstance(branch, str) and _valid_branch(branch):
+            return branch
     return None
 
 
@@ -587,20 +718,27 @@ def _timed_value(
 def cmd_plan(args: argparse.Namespace) -> int:
     ops = Path(args.ops).expanduser()
     journal = _journal_path(args, ops)
+    branch = _current_branch(ops)
     if args.json:
         document = {
             "repo": redact(str(ops)),
             "journal": redact(str(journal)),
+            "pre_branch": branch,
             "steps": [
                 {"name": name, "description": description} for name, description in PLAN_STEPS
             ],
             "side_effects": False,
         }
         print(json.dumps(document, indent=2, sort_keys=True))
+        _human(args, f"plan: {len(PLAN_STEPS)} steps, no side effects (journal untouched)")
         return EXIT_OK
     print("FleetWatch ops update plan (no side effects)")
     print(f"repo:    {redact(str(ops))}")
     print(f"journal: {redact(str(journal))}")
+    if branch is None:
+        print("branch:  (detached HEAD — --run refuses until a branch is attached)")
+    else:
+        print(f"branch:  {branch}")
     print("steps:")
     for index, (name, description) in enumerate(PLAN_STEPS, start=1):
         print(f"  {index}. {name}")
@@ -609,11 +747,13 @@ def cmd_plan(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
-def _print_summary(entry: Mapping[str, Any], *, as_json: bool) -> None:
-    if as_json:
+def _print_summary(entry: Mapping[str, Any], *, args: argparse.Namespace, journal: Path) -> None:
+    if args.json:
         print(json.dumps(entry, indent=2, sort_keys=True))
+        _human(args, f"update result: {entry['result']} (journal: {redact(str(journal))})")
         return
     print(f"update result: {entry['result']}")
+    print(f"pre_branch: {entry.get('pre_branch')}")
     print(f"pre_sha:  {entry['pre_sha']}")
     print(f"post_sha: {entry['post_sha']}")
     if entry.get("rollback_sha"):
@@ -621,6 +761,7 @@ def _print_summary(entry: Mapping[str, Any], *, as_json: bool) -> None:
     for step in entry["steps"]:
         reason = f" — {step['reason']}" if "reason" in step else ""
         print(f"  {step['status']:<8} {step['name']} ({step['duration_ms']} ms){reason}")
+    print(f"journal: {redact(str(journal))}")
 
 
 def _finalize(
@@ -631,6 +772,7 @@ def _finalize(
     result: str,
     *,
     pre_sha: str | None,
+    pre_branch: str | None = None,
     post_sha: str | None,
     rollback_sha: str | None = None,
     success: bool | None = None,
@@ -638,6 +780,7 @@ def _finalize(
     entry = _entry(
         ops,
         pre_sha=pre_sha,
+        pre_branch=pre_branch,
         post_sha=post_sha,
         steps=steps,
         result=result,
@@ -646,27 +789,79 @@ def _finalize(
     try:
         _append_journal(journal, entry)
     except OSError as exc:
-        print(f"update_fleetwatch: could not write journal: {redact(str(exc))}", file=sys.stderr)
+        message = redact(str(exc))
+        if args.json:
+            print(json.dumps({"result": "failed", "error": f"could not write journal: {message}"}))
+        print(f"update_fleetwatch: could not write journal: {message}", file=sys.stderr)
         return EXIT_FAILED
-    _print_summary(entry, as_json=bool(args.json))
-    if not args.json:
-        print(f"journal: {redact(str(journal))}")
+    _print_summary(entry, args=args, journal=journal)
     ok = (result == "ok") if success is None else success
     return EXIT_OK if ok else EXIT_FAILED
 
 
-def _rollback(args: argparse.Namespace, ops: Path, pre_sha: str, steps: list[StepResult]) -> bool:
-    checkout = _timed("rollback_checkout", lambda: _git_expect(ops, "checkout", pre_sha))
+def _rollback(
+    args: argparse.Namespace,
+    ops: Path,
+    journal: Path,
+    target: str,
+    branch: str,
+    steps: list[StepResult],
+) -> bool:
+    """Rewind to ``target`` and re-attach ``branch`` so the checkout stays updatable.
+
+    ``git checkout <sha>`` detaches HEAD; while detached, ``git branch -f <branch> <sha>``
+    moves only the local branch pointer (no history rewrite, no remote force) and the final
+    ``git checkout <branch>`` re-attaches it at ``target``. A dirty tree aborts first, so no
+    local work is ever discarded.
+    """
+    clean = _timed(
+        "rollback_check_clean",
+        lambda: _ensure_clean(ops, journal),
+        error_status="aborted",
+    )
+    steps.append(clean)
+    if clean.status != "ok":
+        return False
+
+    checkout = _timed("rollback_checkout", lambda: _git_expect(ops, "checkout", target))
     steps.append(checkout)
+    if checkout.status != "ok":
+        return False
+
+    moved = _timed("rollback_branch_move", lambda: _git_expect(ops, "branch", "-f", branch, target))
+    steps.append(moved)
+    if moved.status != "ok":
+        return False
+
+    reattach = _timed("rollback_reattach", lambda: _git_expect(ops, "checkout", branch))
+    steps.append(reattach)
+    if reattach.status != "ok":
+        return False
+
     sync = _timed("rollback_sync", lambda: _uv_sync(ops, args.timeout), error_status="failed")
     steps.append(sync)
-    return checkout.status == "ok" and sync.status == "ok"
+    return sync.status == "ok"
 
 
 def cmd_run(args: argparse.Namespace) -> int:
     ops = Path(args.ops).expanduser().resolve()
     journal = _journal_path(args, ops)
     steps: list[StepResult] = []
+
+    branch, branch_step = _timed_value("record_pre_branch", lambda: _require_branch(ops))
+    steps.append(branch_step)
+    if branch_step.status != "ok" or not isinstance(branch, str):
+        # Detached HEAD: the message names --rollback and the manual re-attach commands.
+        return _finalize(
+            args,
+            ops,
+            journal,
+            steps,
+            "failed",
+            pre_sha=None,
+            pre_branch=None,
+            post_sha=None,
+        )
 
     pre_sha, pre_step = _timed_value("record_pre_sha", lambda: _git_head(ops))
     steps.append(pre_step)
@@ -678,6 +873,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             steps,
             "failed",
             pre_sha=None,
+            pre_branch=branch,
             post_sha=None,
         )
 
@@ -692,6 +888,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             steps,
             "aborted",
             pre_sha=pre_sha,
+            pre_branch=branch,
             post_sha=pre_sha,
         )
 
@@ -700,7 +897,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     if pull.status != "ok":
         changed = _head_or_none(ops) != pre_sha
         if changed:
-            rolled = _rollback(args, ops, pre_sha, steps)
+            rolled = _rollback(args, ops, journal, pre_sha, branch, steps)
             return _finalize(
                 args,
                 ops,
@@ -708,6 +905,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                 steps,
                 "rolled_back" if rolled else "rollback_failed",
                 pre_sha=pre_sha,
+                pre_branch=branch,
                 post_sha=_head_or_none(ops),
                 rollback_sha=pre_sha if rolled else None,
             )
@@ -718,13 +916,14 @@ def cmd_run(args: argparse.Namespace) -> int:
             steps,
             "failed",
             pre_sha=pre_sha,
+            pre_branch=branch,
             post_sha=pre_sha,
         )
 
     sync = _timed("uv_sync_locked", lambda: _uv_sync(ops, args.timeout))
     steps.append(sync)
     if sync.status != "ok":
-        rolled = _rollback(args, ops, pre_sha, steps)
+        rolled = _rollback(args, ops, journal, pre_sha, branch, steps)
         return _finalize(
             args,
             ops,
@@ -732,6 +931,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             steps,
             "rolled_back" if rolled else "rollback_failed",
             pre_sha=pre_sha,
+            pre_branch=branch,
             post_sha=_head_or_none(ops),
             rollback_sha=pre_sha if rolled else None,
         )
@@ -740,7 +940,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     check = _timed("mcp_tool_validation", lambda: _mcp_validate(ops, config, args.timeout))
     steps.append(check)
     if check.status != "ok":
-        rolled = _rollback(args, ops, pre_sha, steps)
+        rolled = _rollback(args, ops, journal, pre_sha, branch, steps)
         return _finalize(
             args,
             ops,
@@ -748,11 +948,12 @@ def cmd_run(args: argparse.Namespace) -> int:
             steps,
             "rolled_back" if rolled else "rollback_failed",
             pre_sha=pre_sha,
+            pre_branch=branch,
             post_sha=_head_or_none(ops),
             rollback_sha=pre_sha if rolled else None,
         )
 
-    steps.append(_restart_step(bool(args.restart_service), os.environ))
+    steps.append(_restart_step(bool(args.restart_service), os.environ, args))
 
     started = time.monotonic()
     try:
@@ -760,7 +961,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         steps.append(StepResult("connectivity_check", status, _elapsed_ms(started), reason))
     except StepError as exc:
         steps.append(StepResult("connectivity_check", "failed", _elapsed_ms(started), str(exc)))
-        rolled = _rollback(args, ops, pre_sha, steps)
+        rolled = _rollback(args, ops, journal, pre_sha, branch, steps)
         return _finalize(
             args,
             ops,
@@ -768,6 +969,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             steps,
             "rolled_back" if rolled else "rollback_failed",
             pre_sha=pre_sha,
+            pre_branch=branch,
             post_sha=_head_or_none(ops),
             rollback_sha=pre_sha if rolled else None,
         )
@@ -779,6 +981,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         steps,
         "ok",
         pre_sha=pre_sha,
+        pre_branch=branch,
         post_sha=_head_or_none(ops),
     )
 
@@ -790,12 +993,22 @@ def _head_or_none(ops: Path) -> str | None:
         return None
 
 
+def _usage_error(args: argparse.Namespace, message: str) -> int:
+    """Refuse without touching anything; stderr gets the human line even under --json."""
+    text = redact(message)
+    if args.json:
+        print(json.dumps({"result": "usage_error", "error": text}, sort_keys=True))
+    print(f"update_fleetwatch: {text}", file=sys.stderr)
+    return EXIT_USAGE
+
+
 def cmd_check_after(args: argparse.Namespace) -> int:
     ops = Path(args.ops).expanduser().resolve()
     config = Path(args.config).expanduser().resolve()
     step = _timed("mcp_tool_validation", lambda: _mcp_validate(ops, config, args.timeout))
     if args.json:
         print(json.dumps({"result": step.status, "step": step.as_dict()}, indent=2, sort_keys=True))
+        _human(args, f"MCP tool validation: {step.status}")
     else:
         print(f"MCP tool validation: {step.status}")
         if step.reason:
@@ -806,24 +1019,40 @@ def cmd_check_after(args: argparse.Namespace) -> int:
 def cmd_rollback(args: argparse.Namespace) -> int:
     ops = Path(args.ops).expanduser().resolve()
     journal = _journal_path(args, ops)
-    target = (args.sha or _latest_pre_sha(journal) or "").strip()
+
+    if args.sha:
+        target = args.sha.strip()
+        journal_branch = _journal_branch(journal, target)
+    else:
+        recorded, journal_branch = _latest_anchor(journal)
+        target = (recorded or "").strip()
     if not target:
-        print(
-            "update_fleetwatch: no --sha and no pre_sha in the journal; refusing to guess",
-            file=sys.stderr,
+        return _usage_error(args, "no --sha and no pre_sha in the journal; refusing to guess")
+
+    # Resolve the re-attach branch *before* detaching: a checkout we cannot re-attach must
+    # be left exactly as it was.
+    branch = _current_branch(ops) or journal_branch or _default_branch(ops)
+    if branch is None:
+        return _usage_error(
+            args,
+            "HEAD is detached and no branch could be determined; attach one with "
+            f"`git switch -c <branch> {redact(target)}` (or `git switch <branch>`), "
+            "then re-run --rollback",
         )
-        return EXIT_USAGE
-    pre_sha = _head_or_none(ops)
+
+    before = _head_or_none(ops)
     steps: list[StepResult] = []
-    rolled = _rollback(args, ops, target, steps)
-    result = "rolled_back" if rolled else "rollback_failed"
+    rolled = _rollback(args, ops, journal, target, branch, steps)
+    aborted = any(step.name == "rollback_check_clean" and step.status != "ok" for step in steps)
+    result = "rolled_back" if rolled else ("aborted" if aborted else "rollback_failed")
     return _finalize(
         args,
         ops,
         journal,
         steps,
         result,
-        pre_sha=pre_sha,
+        pre_sha=before,
+        pre_branch=branch,
         post_sha=_head_or_none(ops),
         rollback_sha=target if rolled else None,
         success=rolled,
@@ -852,7 +1081,7 @@ def build_parser() -> argparse.ArgumentParser:
     modes.add_argument(
         "--rollback",
         action="store_true",
-        help="restore --sha or the newest journal pre_sha, then uv sync --locked",
+        help="restore --sha or the newest journal pre_sha, re-attach the pre_branch, then uv sync",
     )
     parser.add_argument(
         "--ops",

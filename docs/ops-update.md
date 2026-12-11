@@ -4,9 +4,13 @@
 the MCP surface still works afterwards. It is standard-library-only (no new dependencies), it
 never writes to monitored Hermes state, and it never restarts a service.
 
-The script is **not** part of the MCP tool surface and does not import the package: it runs
-from a plain checkout with `git` and `uv` on `PATH`, so it can still plan or roll back an
-update when the package itself is broken.
+The script is **not** part of the MCP tool surface. It runs from a plain checkout with `git` and
+`uv` on `PATH`, so it can still plan or roll back an update when the package itself is broken.
+Its only package import is the stdlib-only redactor, `hermes_fleetwatch.core.redact.redact_text`,
+resolved through a `sys.path` bootstrap relative to the script file (`../src`); if that import
+fails, a local fallback with the same rules and markers is used. No third-party dependency is
+added, and the MCP server, the `mcp` extra and the monitored Hermes state are never imported or
+opened.
 
 ## Quick start
 
@@ -35,30 +39,92 @@ Steps run in this order, and the journal records each one:
 
 | # | step | action |
 | --- | --- | --- |
-| 1 | `record_pre_sha` | `git rev-parse HEAD` — the rollback anchor, captured before anything changes |
-| 2 | `check_clean` | `git status --porcelain`; a dirty checkout aborts here, before any pull |
-| 3 | `git_pull_ff_only` | `git pull --ff-only` — never a merge, never a rebase, never a force |
-| 4 | `uv_sync_locked` | `uv sync --extra mcp --locked` |
-| 5 | `mcp_tool_validation` | `--check` must pass **and** an `initialize` + `tools/list` stdio probe must advertise exactly the 11 expected tools |
-| 6 | `tunnel_service_restart` | skipped unless double-gated; even then it only prints a command |
-| 7 | `connectivity_check` | when config `http.enabled` is true, a TCP connect to `http.host:http.port`; otherwise an honest `skipped` |
+| 1 | `record_pre_branch` | `git symbolic-ref --quiet --short HEAD` — the branch rollback re-attaches; a detached HEAD is refused here |
+| 2 | `record_pre_sha` | `git rev-parse HEAD` — the rollback anchor, captured before anything changes |
+| 3 | `check_clean` | `git status --porcelain`; a dirty checkout aborts here, before any pull |
+| 4 | `git_pull_ff_only` | `git pull --ff-only` — never a merge, never a rebase, never a force |
+| 5 | `uv_sync_locked` | `uv sync --extra mcp --locked` |
+| 6 | `mcp_tool_validation` | `--check` must pass **and** an `initialize` + `tools/list` stdio probe must advertise exactly the 11 expected tools |
+| 7 | `tunnel_service_restart` | skipped unless double-gated; even then it only prints a command |
+| 8 | `connectivity_check` | when config `http.enabled` is true, a TCP connect to `http.host:http.port`; otherwise an honest `skipped` |
 
-A failure in steps 4, 5 or 7 triggers the rollback path: `git checkout <pre_sha>` followed by
-`uv sync --extra mcp --locked`, and the journal records `result: "rolled_back"` plus
-`rollback_sha`. A failure in step 3 only rolls back if HEAD actually moved.
+A failure in steps 5, 6 or 8 triggers the rollback path, which re-attaches the branch (see
+below) and then runs `uv sync --extra mcp --locked`; the journal records
+`result: "rolled_back"` plus `rollback_sha`. A failure in step 4 only rolls back if HEAD
+actually moved.
+
+`--run` refuses to start on a detached HEAD: step 1 fails with a message that points at
+`--rollback` or at `git switch -c <branch>` / `git switch <branch>` to re-attach manually. It
+cannot fast-forward a branch that is not checked out, so failing there is the honest outcome.
 
 The script never runs `git reset --hard`, never runs `git fetch --force`, never rewrites
 history, and never invokes a shell (`subprocess` is called with an argument list).
 
+## Rollback and branch re-attach
+
+`--rollback` first repeats `check_clean`: a dirty checkout aborts it exactly like `--run`, and
+no file is touched. Then it does four things, in this order:
+
+1. `git checkout <pre_sha>` — a detached checkout of the recorded anchor (`rollback_checkout`).
+2. `git branch -f <pre_branch> <pre_sha>` — while HEAD is detached this moves **only the local
+   branch pointer** to the anchor (`rollback_branch_move`). It is not a history rewrite, it is
+   not `reset --hard`, it never pushes, and it never touches working-tree files.
+3. `git checkout <pre_branch>` — HEAD is attached again, at the anchor (`rollback_reattach`).
+4. `uv sync --extra mcp --locked` — the environment matches the anchor (`rollback_sync`).
+
+Step 3 is the point of the design: a checkout left detached cannot be fast-forwarded, so the
+next `--run` would fail at `git pull --ff-only` with "not currently on a branch". Re-attaching
+means the environment is immediately re-updatable. The branch name comes from the journal's
+`pre_branch`, written by step 1 of `--run`; `--rollback --sha` looks the branch up by that sha
+and falls back to the currently checked-out branch.
+
+Every failure mode is non-destructive:
+
+| situation | behaviour |
+| --- | --- |
+| working tree dirty | `result: "aborted"`, only `rollback_check_clean` is journalled, files untouched, exit `1` |
+| HEAD detached and no branch recoverable | usage error, exit `2`, nothing checked out or moved — the message names `git switch -c <branch> <sha>` |
+| `git checkout` / `git branch -f` fails | `result: "rollback_failed"`, exit `1`; no `reset --hard` fallback exists |
+
+### Recovering a checkout that was rolled back by the old behaviour
+
+Before this change `--rollback` stopped after `git checkout <pre_sha>`, leaving HEAD detached.
+Such a checkout still has the right commit but is unusable for `--run`. Choose one:
+
+```bash
+# Preferred: let the journal decide. It records the branch, moves the pointer, re-attaches.
+uv run python ops/update_fleetwatch.py --rollback --sha <pre_sha>
+
+# If no journal entry exists (or you want to do it by hand), pick the branch you want back:
+git -C <ops> switch -c <branch> <pre_sha>   # create it at the current commit
+# or, when the branch already exists at that sha:
+git -C <ops> switch <branch>
+```
+
+After either path `git symbolic-ref --quiet --short HEAD` prints the branch name and a plain
+`--run` fast-forwards normally. No step requires `reset --hard`, a force-push, or manual file
+surgery.
+
+## `--json` output contract
+
+With `--json` the machine-readable document is the **only** thing on stdout; `json.loads` on
+stdout is always safe. Human text — the plan banner line, progress notes, the owner-approved
+restart notice, the `update result: …` one-liner and every error message — goes to stderr.
+Without `--json`, both go to stdout as before. The four modes behave identically here:
+`--plan`, `--run`, `--check-after`, `--rollback`.
+
 ## Safety invariants
 
-- **Dirty checkout means abort.** `check_clean` runs before `git pull`. The journal records
-  `result: "aborted"` with the first porcelain line as the reason; the exit code is non-zero.
+- **Dirty checkout means abort.** `check_clean` runs before `git pull`, and `--rollback` runs
+  the same check first. The journal records `result: "aborted"` with the first porcelain line as
+  the reason; the exit code is non-zero and no file is touched.
 - **Fast-forward only.** A diverged branch fails the step rather than creating a merge commit.
 - **No secrets.** The script never opens `~/.hermes/auth.json`, any `.env`, or a config's
-  secret values. Everything printed or journalled goes through redaction: paths under `$HOME`
-  become `~/…`, and credential-shaped strings (API keys, GitHub tokens, Slack tokens, bearer
-  headers, PEM private keys) become `[redacted-credential]` / `[redacted-private-key]`.
+  secret values. Everything printed or journalled goes through the shared redactor
+  (`hermes_fleetwatch.core.redact.redact_text`): paths under `$HOME` become `~/…`,
+  credential-shaped strings become `REDACTED`, and a complete PEM private-key block — including
+  `OPENSSH`, `RSA`, `EC` and `ENCRYPTED` — becomes `[REDACTED:PEM]`. The PEM rule runs first and
+  fails closed: an unterminated `BEGIN … PRIVATE KEY` masks everything after it.
 - **No service control.** See the owner-approval boundary below.
 - **No writes to monitored state.** The only files it creates are the update journal and
   whatever `uv sync` writes inside the checkout (`.venv`, lock metadata).
@@ -95,13 +161,14 @@ committed by the script. Its own untracked file never counts as a dirty checkout
 update does not abort on the first update's journal.
 
 ```json
-{"ts_utc":"2026-12-11T08:20:01Z","repo":"~/work/ops","pre_sha":"<40-hex>","post_sha":"<40-hex>","steps":[{"name":"record_pre_sha","status":"ok","duration_ms":12},{"name":"check_clean","status":"ok","duration_ms":9}],"result":"ok"}
+{"ts_utc":"2026-12-11T08:20:01Z","repo":"~/work/ops","pre_sha":"<40-hex>","pre_branch":"main","post_sha":"<40-hex>","steps":[{"name":"record_pre_branch","status":"ok","duration_ms":11},{"name":"record_pre_sha","status":"ok","duration_ms":12}],"result":"ok"}
 ```
 
-Required fields: `ts_utc`, `repo`, `pre_sha`, `post_sha`, `steps` (each `name`, `status`,
-`duration_ms`, optional scrubbed `reason`), `result`. `rollback_sha` is present when the
-result is `rolled_back`. `result` is one of `ok`, `aborted`, `failed`, `rolled_back`,
-`rollback_failed`.
+Required fields: `ts_utc`, `repo`, `pre_sha`, `pre_branch`, `post_sha`, `steps` (each `name`,
+`status`, `duration_ms`, optional scrubbed `reason`), `result`. `pre_branch` is the branch HEAD
+pointed at when the run started, and is what `--rollback` re-attaches; it is `null` only on the
+line for a run that refused a detached HEAD. `rollback_sha` is present when the result is
+`rolled_back`. `result` is one of `ok`, `aborted`, `failed`, `rolled_back`, `rollback_failed`.
 
 ## After an update: ChatGPT / Claude tool re-discovery
 
@@ -121,7 +188,7 @@ New or changed tools are visible without re-registering the tunnel:
 | --- | --- |
 | `0` | plan printed, check passed, update `ok`, or a standalone `--rollback` succeeded |
 | `1` | aborted, failed, rolled back (an update that needed rollback is still a failed update), or rollback failed |
-| `2` | usage error (missing `--config`, missing `--ops`, no rollback target) |
+| `2` | usage error (missing `--config`, missing `--ops`, no rollback target, or a rollback from a detached HEAD with no branch to re-attach) |
 
 Known limits, stated rather than guessed:
 
