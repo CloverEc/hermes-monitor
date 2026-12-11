@@ -1,0 +1,103 @@
+name: Feature request
+description: Propose a change to FleetWatch's reads, rules, MCP tools, CLI or docs
+title: "[feature] "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        FleetWatch only reads, and only from sources its documentation names. A proposal is
+        strongest when it shows which read path it adds or changes, who is allowed to see
+        it, and what evidence a rule would cite. Fill in the security section even for a
+        docs-only idea - "no new read" is a valid answer.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem statement
+      description: What operator question cannot be answered today? Describe the situation, not the implementation.
+      render: markdown
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: The smallest change that solves it - tool, CLI flag, rule, config key or doc. Include the shape of the output you expect (fields, envelope state, exit code).
+      render: markdown
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Other approaches, existing tools, or doing nothing. Say why each falls short.
+      render: markdown
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance criteria
+      description: What must be demonstrably true when this ships?
+      value: |
+        - [ ] The new behavior is exercised by a test that fails before the change.
+        - [ ] Documented behavior covers the new surface, and the read-path disclosure lists any new source.
+        - [ ] No read-only invariant is weakened.
+    validations:
+      required: true
+  - type: markdown
+    attributes:
+      value: |
+        ## Security and permission impact
+
+        The invariants this project will not trade away: **no writes** to any Hermes home or
+        database, **no network egress** beyond what the operator configured, **no credentials**
+        (`auth.json`, `.env`, keychain or OAuth tokens are never opened), **default-deny
+        allowlists** (`sessions.allow_profiles` and `boards.include` are checked before any
+        file is opened, and a denied name is never echoed), and a **stdlib-only core**.
+  - type: textarea
+    id: security_impact
+    attributes:
+      label: Security and permission impact
+      description: Which files or directories would this read? Does it cross an allowlist (a new profile, board, ledger or config section)? Does it add network access, a subprocess, or a write of any kind? Which strings need redaction? If the answer is "none", say so explicitly.
+      render: markdown
+    validations:
+      required: true
+  - type: dropdown
+    id: surface
+    attributes:
+      label: Surface affected
+      description: Where the change lands. Pick the closest one.
+      options:
+        - core collector or rule (src/hermes_fleetwatch/core)
+        - CLI (hermes-fleetwatch snapshot, findings, sessions)
+        - MCP server or tool schema (src/hermes_fleetwatch/mcp_server)
+        - configuration and validation (docs/config.md, schema)
+        - documentation only
+    validations:
+      required: true
+  - type: textarea
+    id: test_plan
+    attributes:
+      label: Test plan
+      description: Which test files and cases prove it - fixtures, refusal paths, redaction, cursor behavior. Note anything that needs a live install rather than a fixture.
+      render: markdown
+    validations:
+      required: true
+  - type: textarea
+    id: docs_plan
+    attributes:
+      label: Documentation plan
+      description: Which pages change - README, docs/config.md, the tool schema, CHANGELOG. Write "no docs change needed" only if the change is invisible to operators.
+      render: markdown
+    validations:
+      required: true
+  - type: checkboxes
+    id: confirmations
+    attributes:
+      label: Before submitting
+      options:
+        - label: This proposal adds no write path and no credential read; any new read is named in the read-path disclosure.
+          required: true
+        - label: I read the existing tool list and docs, and this is not already covered.
+          required: true

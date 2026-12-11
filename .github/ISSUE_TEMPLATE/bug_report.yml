@@ -1,0 +1,155 @@
+name: Bug report
+description: Something in FleetWatch is wrong - snapshot, findings, sessions, MCP tools or CLI
+title: "[bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        FleetWatch is a read-only monitor pointed at a live Hermes install, so a bug report
+        can carry far more data than it needs. Read **Sanitized evidence** below before you
+        paste anything: no secrets, no raw transcripts, no private board contents, no full
+        paths under your home directory.
+  - type: input
+    id: fleetwatch_version
+    attributes:
+      label: FleetWatch version
+      description: "Output of `uv run hermes-fleetwatch-mcp --version`, or the commit sha you ran."
+      placeholder: "hermes-fleetwatch 0.0.1"
+    validations:
+      required: true
+  - type: input
+    id: hermes_version
+    attributes:
+      label: Hermes Agent version
+      description: "First line of `hermes --version`."
+      placeholder: "Hermes Agent v0.23.6 (2026.9.24) · stable"
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: OS and Python
+      description: Operating system version, and the Python interpreter that runs FleetWatch.
+      placeholder: "macOS 26.7.3, Python 3.12.8"
+    validations:
+      required: true
+  - type: dropdown
+    id: transport
+    attributes:
+      label: Transport
+      description: How FleetWatch was running when the problem appeared.
+      options:
+        - stdio (default; Claude Desktop, Codex and other stdio MCP clients)
+        - StreamableHTTP (--transport streamable-http, or the --http alias)
+        - CLI only (hermes-fleetwatch snapshot, findings or sessions)
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Reproduction steps
+      description: The exact commands, config keys and client actions, in order. A minimal config beats a complete one.
+      placeholder: |
+        1. uv run hermes-fleetwatch snapshot --homes <HERMES_HOME> --json
+        2. ...
+      render: markdown
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+      description: What the documentation says should happen. Cite the README or docs page if you can.
+      render: markdown
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+      description: What happened instead. Include the exit code and, when there is one, the envelope state or error code (for example state insufficient_evidence, E_CURSOR_INVALID, exit 3).
+      render: text
+    validations:
+      required: true
+  - type: markdown
+    attributes:
+      value: |
+        ## Before you paste evidence
+
+        - **No secrets.** No bearer tokens, API keys, `auth.json` contents, `.env` lines,
+          OAuth or session cookies, or private keys. A PEM block
+          (`-----BEGIN ... PRIVATE KEY-----`) must never appear in an issue; if a key was
+          exposed, revoke and rotate it first, then report only that it happened.
+        - **No raw transcripts.** Do not paste `state.db` rows or session messages. Quote at
+          most the one redacted line that shows the defect, and replace the rest with `...`.
+        - **No private board contents.** Task titles, comments, goals and cron payloads
+          belong to whoever runs that board. Use shape-only stand-ins: `task "X"`,
+          `profile-a`, `board-b`.
+        - **Shorten paths under your home directory.** `~/.hermes/profiles/<name>` becomes
+          `<HERMES_HOME>/profiles/<profile>`; keep only the suffix that matters.
+        - Prefer a synthetic reproduction against a fixture home over a real snapshot. If
+          you must use a real `--json` document, cut it down to the offending envelope and
+          pass it through FleetWatch's redaction helpers (`redact_text` / `redact_obj` in
+          `core/redact.py`) first.
+        - FleetWatch never reads `auth.json` or the keychain. If a field could only have
+          come from a credential store, that is itself the bug - say so without pasting the
+          value.
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Sanitized evidence
+      description: Redacted commands, config snippets, envelope excerpts or traceback, with local paths replaced. Leave this empty rather than pasting raw output.
+      render: text
+    validations:
+      required: false
+  - type: dropdown
+    id: severity
+    attributes:
+      label: Severity
+      description: These mirror the severities FleetWatch itself emits on a finding.
+      options:
+        - critical - wrong verdict about a live fleet, a crash or hang, or a read-only invariant was violated (a write, or a read outside the allowlist)
+        - error - a documented read returns the wrong answer and fails reproducibly
+        - warning - a real defect with a workaround (one signal, one edge case, formatting)
+        - info - cosmetic or documentation-level
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance criteria
+      description: What must be true for this to count as fixed? Keep each item checkable.
+      value: |
+        - [ ] A failing case reproduces the defect described above.
+        - [ ] The fix makes that case pass without weakening a read-only invariant.
+        - [ ] README and docs describe the fixed behavior.
+    validations:
+      required: true
+  - type: textarea
+    id: regression_test
+    attributes:
+      label: Regression test note
+      description: Which test file should own this regression, or why a unit test is not possible and what fixture it would need. Tests run offline - no live home directory, no network.
+      placeholder: "tests/test_sessions.py - cursor replay over the existing fixture database."
+    validations:
+      required: true
+  - type: textarea
+    id: live_verification
+    attributes:
+      label: Live verification note
+      description: How the fix can be checked against a real install without exposing it - the command, the shape of the fleet (counts only), and what the operator should see.
+      placeholder: "snapshot --homes <HERMES_HOME> --json on a 2-profile install; boards.<board>.state should be ok instead of unreachable."
+    validations:
+      required: false
+  - type: checkboxes
+    id: confirmations
+    attributes:
+      label: Before submitting
+      options:
+        - label: Every field is free of secrets, tokens, PEM blocks, auth.json contents and raw transcript text.
+          required: true
+        - label: Board, goal, cron and comment contents are replaced with stand-ins, and home-directory paths are shortened.
+          required: true
+        - label: I searched existing issues and this is not a duplicate.
+          required: true
