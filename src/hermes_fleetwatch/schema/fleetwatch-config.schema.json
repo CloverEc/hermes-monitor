@@ -392,7 +392,8 @@
         "comment_body_budget_bytes": {
           "type": "integer",
           "minimum": 1,
-          "description": "Per-call ceiling on returned comment body characters after redaction and clipping; exhaustion omits later rows and sets body_bytes in truncated_reason.",
+          "maximum": 1048576,
+          "description": "Per-call ceiling on returned comment body characters after redaction and clipping; exhaustion omits later rows and sets body_bytes in truncated_reason. Values above 1048576 are clamped down to it at load time.",
           "default": 32768
         },
         "max_comment_chars": {

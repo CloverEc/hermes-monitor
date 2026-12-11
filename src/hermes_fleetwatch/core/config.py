@@ -360,6 +360,11 @@ class SessionsCfg:
         }
 
 
+#: Upper bound for ``kanban.comment_body_budget_bytes`` (1 MiB). A larger value is
+#: clamped down silently so a misconfiguration cannot effectively disable the budget.
+MAX_COMMENT_BODY_BUDGET_BYTES: Final = 1_048_576
+
+
 @dataclass(frozen=True)
 class KanbanCfg:
     """Dedicated kanban read API switch and budgets (DESIGN §6.7.5, M3.2).
@@ -370,13 +375,20 @@ class KanbanCfg:
 
     Comment bodies are **opt-in**: ``include_comment_body=False`` is the default, so a
     comment page carries ``body_chars``/``has_body`` but never the text unless the caller
-    asks for it. When bodies are requested, at most ``comment_body_budget_bytes`` characters
-    of (redacted, per-comment-capped) body text are returned per call and each body is
-    capped at ``max_comment_chars``. ``comment_page_limit`` is the default page size for
-    comment listing; an explicit ``limit`` argument is still honoured (up to the module
-    hard ceiling). The budget does *not* need to be at least ``max_comment_chars``: a single
-    body larger than the whole budget is delivered whole (never partially) and the page
-    stops after it, so callers always make progress.
+    asks for it. Those two fields are content-derived metadata (length and existence),
+    not body text, and are safe to expose in default mode. When bodies are requested, at
+    most ``comment_body_budget_bytes`` characters of (redacted, per-comment-capped) body
+    text are returned per call and each body is capped at ``max_comment_chars``.
+    ``comment_page_limit`` is the default page size for comment listing; an explicit
+    ``limit`` argument is still honoured (up to the module hard ceiling). The budget does
+    *not* need to be at least ``max_comment_chars``: a single body larger than the whole
+    budget is delivered whole (never partially) and the page stops after it, so callers
+    always make progress.
+
+    ``comment_body_budget_bytes`` is clamped down to
+    :data:`MAX_COMMENT_BODY_BUDGET_BYTES` (1 MiB). The clamp is silent and only ever
+    shrinks: a larger configured value cannot switch the budget off, mirroring how
+    ``comment_page_limit`` is capped at the module limit.
     """
 
     enabled: bool = True
@@ -394,6 +406,8 @@ class KanbanCfg:
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, int) or value < 1:
                 raise ConfigError(f"$.kanban.{name} must be >= 1")
+        if self.comment_body_budget_bytes > MAX_COMMENT_BODY_BUDGET_BYTES:
+            object.__setattr__(self, "comment_body_budget_bytes", MAX_COMMENT_BODY_BUDGET_BYTES)
 
     def to_dict(self) -> dict[str, Any]:
         return {

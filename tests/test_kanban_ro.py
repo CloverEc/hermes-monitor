@@ -1105,3 +1105,33 @@ def test_query_guard_leaves_success_paths_unchanged(tmp_path: Path) -> None:
     assert list_comments("t_0001", board=board, limit=5, cfg=cfg).rows
     fetched = fetch_task(board, "t_0001", cfg=cfg)
     assert fetched is not None and fetched["id"] == "t_0001"
+
+
+def test_comment_body_budget_is_clamped_down_to_one_mib(tmp_path: Path) -> None:
+    """F-3: a huge budget is silently shrunk, never allowed to switch the cap off."""
+    home = _home(tmp_path)
+    cfg = _cfg_kanban(home, comment_body_budget_bytes=50_000_000)
+    assert cfg.kanban.comment_body_budget_bytes == 1_048_576
+    assert cfg.kanban.to_dict()["comment_body_budget_bytes"] == 1_048_576
+    at_cap = _cfg_kanban(home, comment_body_budget_bytes=1_048_576)
+    assert at_cap.kanban.comment_body_budget_bytes == 1_048_576
+
+
+def test_comment_body_masks_pem_key_before_the_char_cap(tmp_path: Path) -> None:
+    """Issue #19: a PEM block in an opted-in body is gone before slicing (no fragment)."""
+    home = _home(tmp_path)
+    pem = (
+        "-----BEGIN RSA PRIVATE KEY-----\n"
+        "MIIEowIBAAKCAQEAfakekeymaterial\n"
+        "-----END RSA PRIVATE KEY-----"
+    )
+    _add_comments(home, "t_0003", [f"intro {pem} outro"])
+    cfg = _cfg_kanban(home, max_comment_chars=20)
+    page = list_comments("t_0003", board=_board(home), include_body=True, cfg=cfg)
+    row = page.rows[0]
+    assert "fakekeymaterial" not in row["body"]
+    assert "BEGIN" not in row["body"] and "END" not in row["body"]
+    assert "[REDACTED:PEM]" in row["body"]
+    assert len(row["body"]) == 20
+    assert row["body_truncated"] is True
+    assert row["body_chars"] == len("intro [REDACTED:PEM] outro")
