@@ -34,10 +34,13 @@ from hermes_fleetwatch.core import envelope, is_platform_skip
 from hermes_fleetwatch.core.config import Config
 from hermes_fleetwatch.core.kanban_ro import (
     KANBAN_SIGNAL_BOARDS,
+    KANBAN_SIGNAL_TASK_COMMENTS,
     KANBAN_SIGNAL_TASK_DETAIL,
+    KANBAN_SIGNAL_TASK_EVENTS,
     KANBAN_SIGNAL_TASKS,
     KANBAN_SIGNAL_WORKERS,
     MAX_LIMIT,
+    TASK_COMMENT_BODY_CHARS,
     TASK_DETAIL_BODY_CHARS,
     TASK_DETAIL_LINK_LIMIT,
     TASK_PAGE_BUDGET_BYTES,
@@ -47,7 +50,9 @@ from hermes_fleetwatch.core.kanban_ro import (
     discover_boards,
     list_task_page,
     read_board_snapshot,
+    read_task_comments,
     read_task_detail,
+    read_task_events,
     read_workers,
 )
 from hermes_fleetwatch.core.nodes import node_id
@@ -69,7 +74,9 @@ __all__ = [
     "guard_internal_errors",
     "findings_document",
     "kanban_boards_document",
+    "kanban_task_comments_document",
     "kanban_task_detail_document",
+    "kanban_task_events_document",
     "kanban_tasks_document",
     "kanban_workers_document",
     "session_messages_document",
@@ -101,6 +108,8 @@ TOOL_NAMES: Final[tuple[str, ...]] = (
     "fleet_boards",
     "fleet_tasks",
     "fleet_task_detail",
+    "fleet_task_comments",
+    "fleet_task_events",
     "fleet_workers",
 )
 
@@ -116,6 +125,11 @@ _KANBAN_BOARDS_BUDGET_BYTES: Final = 65536
 #: already capped at :data:`TASK_DETAIL_BODY_CHARS`; this is the outer guard for the whole
 #: row, and the body is dropped (not silently clipped again) when the row alone exceeds it.
 _KANBAN_DETAIL_BUDGET_BYTES: Final = 65536
+
+#: Response byte budget for one ``fleet_task_comments``/``fleet_task_events`` document.
+#: Same 65,536-byte ceiling as task pages and task detail: bodies (comments) are withheld
+#: first, then the oldest rows, until the delivered envelope fits.
+_KANBAN_CHILD_BUDGET_BYTES: Final = 65536
 
 
 def _now(read_at: int | None = None) -> int:
@@ -1352,6 +1366,513 @@ def kanban_task_detail_document(
     final_reason = _withholding_reason()
     final_code = "E_KANBAN_LIMIT_TRUNCATED" if final_reason else None
     return _document(final_reason, final_code)
+
+
+def _kanban_child_board_gate(
+    cfg: Config,
+    board: str,
+    *,
+    signal: str,
+    value: dict[str, Any],
+    read_at: int,
+) -> tuple[Any, dict[str, Any]] | dict[str, Any]:
+    """Shared allowlist gate for the part-3 tools: return ``(ref, scoped_value)`` or an envelope.
+
+    Wording is ``fleet_task_detail``'s, word for word: an out-of-policy slug is
+    ``E_FORBIDDEN`` (never confirming existence), a slug under two homes is
+    ``E_KANBAN_SCOPE_AMBIGUOUS``, and an allowlisted board with no ``kanban.db`` is
+    ``E_NOT_FOUND``.
+    """
+    slug = board.strip()
+    refs = [ref for ref in discover_boards(cfg) if ref.slug == slug]
+    if not refs:
+        return _kanban_forbidden(slug, signal=signal, value=value, read_at=read_at)
+    if len(refs) > 1:
+        return envelope(
+            signal,
+            value=value,
+            state="unknown",
+            code="E_KANBAN_SCOPE_AMBIGUOUS",
+            reason=(
+                f"board {slug!r} is allowlisted under more than one home; "
+                "the task read cannot choose one for the caller"
+            ),
+            source="",
+            read_at=read_at,
+        )
+    ref = refs[0]
+    scoped = {**value, "board": slug, "home": ref.home}
+    if not ref.db_present:
+        return envelope(
+            signal,
+            value=scoped,
+            state="unreachable",
+            code="E_NOT_FOUND",
+            reason=f"board {slug!r} has no kanban.db under {ref.home}",
+            source=str(ref.db_path),
+            read_at=read_at,
+        )
+    return ref, scoped
+
+
+def _kanban_child_parse_error(
+    signal: str,
+    value: dict[str, Any],
+    reason: str,
+    *,
+    source: str,
+    read_at: int,
+) -> dict[str, Any]:
+    return envelope(
+        signal,
+        value=value,
+        state="unknown",
+        code="E_PARSE",
+        reason=reason,
+        source=source,
+        read_at=read_at,
+    )
+
+
+def _kanban_child_read_error(
+    signal: str,
+    *,
+    exc: Exception,
+    value: dict[str, Any],
+    ref: Any,
+    read_at: int,
+) -> dict[str, Any]:
+    """Map a core read failure exactly as ``fleet_task_detail`` does."""
+    if isinstance(exc, ValueError):
+        return _kanban_child_parse_error(
+            signal, value, str(exc), source=str(ref.db_path), read_at=read_at
+        )
+    assert isinstance(exc, KanbanError)  # noqa: S101 - the caller only passes read errors
+    code = "E_UNAVAILABLE" if exc.state == "unreachable" and ref.db_present else exc.code
+    return envelope(
+        signal,
+        value=value,
+        state=exc.state,
+        code=code,
+        reason=exc.reason,
+        source=str(ref.db_path),
+        read_at=read_at,
+    )
+
+
+def _kanban_since_or_error(
+    signal: str,
+    since: int | None,
+    *,
+    value: dict[str, Any],
+    source: str,
+    read_at: int,
+) -> dict[str, Any] | None:
+    if since is None:
+        return None
+    if isinstance(since, bool) or not isinstance(since, int):
+        return _kanban_child_parse_error(
+            signal,
+            value,
+            "since must be an integer unix timestamp (seconds)",
+            source=source,
+            read_at=read_at,
+        )
+    if since < 0:
+        return _kanban_child_parse_error(
+            signal,
+            value,
+            "since must be a non-negative unix timestamp (seconds)",
+            source=source,
+            read_at=read_at,
+        )
+    return None
+
+
+def kanban_task_comments_document(
+    cfg: Config,
+    board: str,
+    task_id: str,
+    since: int | None = None,
+    limit: int | None = None,
+    include_body: bool = False,
+    *,
+    tmp_root: str | Path | None = None,
+    read_at: int | None = None,
+) -> dict[str, Any]:
+    """``fleet_task_comments``: one task's comments, newest first, bodies opt-in.
+
+    Privacy default: ``include_body`` is ``False``, so no comment text is emitted at all —
+    only ``id``/``author``/``created_at``/``chars``/``has_body``. Opted-in bodies are
+    redacted, capped at :data:`TASK_COMMENT_BODY_CHARS` per row, and the whole document is
+    held under the 65,536-byte guard by withholding bodies first and then the oldest rows
+    (``bodies_withheld``/``dropped``/``total`` say what was withheld).
+
+    A task id that is not on a readable board is ``E_NOT_FOUND``; a readable board whose
+    task genuinely has no comments is ``state="empty"`` with a reason naming the task.
+    """
+    stamp = _now(read_at)
+    empty_value: dict[str, Any] = {
+        "board": None,
+        "task_id": task_id,
+        "comments": [],
+        "count": 0,
+    }
+    if not cfg.kanban.enabled:
+        return envelope(
+            KANBAN_SIGNAL_TASK_COMMENTS,
+            value=empty_value,
+            state="unknown",
+            code="E_KANBAN_DISABLED",
+            reason="kanban tools are disabled (kanban.enabled=false); no board was read",
+            source="",
+            read_at=stamp,
+        )
+    if not isinstance(task_id, str) or not task_id.strip():
+        return _kanban_child_parse_error(
+            KANBAN_SIGNAL_TASK_COMMENTS,
+            empty_value,
+            "task_id must be a non-empty string",
+            source="",
+            read_at=stamp,
+        )
+
+    gated = _kanban_child_board_gate(
+        cfg, board, signal=KANBAN_SIGNAL_TASK_COMMENTS, value=empty_value, read_at=stamp
+    )
+    if isinstance(gated, dict):
+        return gated
+    ref, scoped = gated
+
+    bad_since = _kanban_since_or_error(
+        KANBAN_SIGNAL_TASK_COMMENTS,
+        since,
+        value=scoped,
+        source=str(ref.db_path),
+        read_at=stamp,
+    )
+    if bad_since is not None:
+        return bad_since
+    if limit is not None and (isinstance(limit, bool) or not isinstance(limit, int) or limit < 1):
+        return _kanban_child_parse_error(
+            KANBAN_SIGNAL_TASK_COMMENTS,
+            scoped,
+            "limit must be a positive integer",
+            source=str(ref.db_path),
+            read_at=stamp,
+        )
+    if not isinstance(include_body, bool):
+        return _kanban_child_parse_error(
+            KANBAN_SIGNAL_TASK_COMMENTS,
+            scoped,
+            "include_body must be a boolean",
+            source=str(ref.db_path),
+            read_at=stamp,
+        )
+    requested = TASK_PAGE_LIMIT if limit is None else limit
+    clamped = requested > MAX_LIMIT
+    effective = min(requested, MAX_LIMIT)
+
+    try:
+        read = read_task_comments(
+            ref,
+            task_id,
+            since=since,
+            limit=effective,
+            include_body=include_body,
+            cfg=cfg,
+            tmp_root=tmp_root,
+            read_at=stamp,
+            prefer="copy",
+        )
+    except (KanbanError, ValueError) as exc:
+        return _kanban_child_read_error(
+            KANBAN_SIGNAL_TASK_COMMENTS,
+            exc=exc,
+            value=scoped,
+            ref=ref,
+            read_at=stamp,
+        )
+
+    if read is None:
+        return envelope(
+            KANBAN_SIGNAL_TASK_COMMENTS,
+            value=scoped,
+            state="unreachable",
+            code="E_NOT_FOUND",
+            reason=f"task {task_id!r} does not exist on board {ref.slug!r}",
+            source=str(ref.db_path),
+            read_at=stamp,
+        )
+
+    rows = [dict(row) for row in read.rows]
+    value: dict[str, Any] = {
+        **scoped,
+        "path": str(ref.db_path),
+        "since": since,
+        "limit": effective,
+        "limit_clamped": clamped,
+        "include_body": include_body,
+        "comments": rows,
+        "count": len(rows),
+        "total": read.total,
+        "truncated": False,
+        "dropped": 0,
+        "bodies_withheld": False,
+        "body_budget_chars": TASK_COMMENT_BODY_CHARS,
+        "revision": read.revision,
+        "tier": read.tier,
+    }
+    if not rows:
+        reason = (
+            f"comments on board {ref.slug!r} were read successfully and task {task_id!r} has none"
+        )
+        if since is not None:
+            reason += f" since {since}"
+        return envelope(
+            KANBAN_SIGNAL_TASK_COMMENTS,
+            value=value,
+            state="empty",
+            code=None,
+            reason=reason,
+            source=str(ref.db_path),
+            read_at=stamp,
+        )
+
+    budget_hit = False
+
+    def _flags() -> None:
+        delivered = len(rows)
+        value["count"] = delivered
+        value["dropped"] = read.total - delivered
+        value["truncated"] = value["dropped"] > 0 or budget_hit
+
+    def _reason() -> str:
+        parts: list[str] = []
+        if value["bodies_withheld"]:
+            parts.append(
+                f"the comment document exceeds the {_KANBAN_CHILD_BUDGET_BYTES}-byte response "
+                "budget; body excerpts were withheld"
+            )
+        if value["dropped"]:
+            parts.append(
+                f"{value['dropped']} comment(s) withheld by the {effective}-row limit and/or "
+                f"the {_KANBAN_CHILD_BUDGET_BYTES}-byte response budget; the newest "
+                f"{len(rows)} are delivered (total carries the full count)"
+            )
+        return "; ".join(parts)
+
+    def _document() -> dict[str, Any]:
+        reason = _reason()
+        return envelope(
+            KANBAN_SIGNAL_TASK_COMMENTS,
+            value=_redactor(cfg)(value),
+            state="ok",
+            code="E_KANBAN_LIMIT_TRUNCATED" if reason else None,
+            reason=reason,
+            source=str(ref.db_path),
+            read_at=stamp,
+        )
+
+    def _size() -> int:
+        return len(json.dumps(_document(), separators=(",", ":"), default=str).encode("utf-8"))
+
+    def _withhold_bodies() -> bool:
+        if not include_body or not any("body" in row for row in rows):
+            return False
+        for row in rows:
+            row["body"] = None
+            row["body_omitted"] = True
+        value["bodies_withheld"] = True
+        return True
+
+    _flags()
+    if _size() > _KANBAN_CHILD_BUDGET_BYTES:
+        budget_hit = _withhold_bodies()
+    # Newest rows are the useful ones: drop oldest-first until the delivered envelope fits.
+    while rows and _size() > _KANBAN_CHILD_BUDGET_BYTES:
+        rows.pop()
+        _flags()
+    _flags()
+    return _document()
+
+
+def kanban_task_events_document(
+    cfg: Config,
+    board: str,
+    task_id: str | None = None,
+    since: int | None = None,
+    limit: int | None = None,
+    *,
+    tmp_root: str | Path | None = None,
+    read_at: int | None = None,
+) -> dict[str, Any]:
+    """``fleet_task_events``: one board's event log (optionally one task), newest first.
+
+    The raw ``payload`` blob is never returned: rows carry ``type`` (the board's ``kind``),
+    ``actor``, ``created_at``, ``task_id``, ``run_id`` and only allowlisted payload scalars
+    (``payload_omitted`` counts keys withheld, ``payload_truncated`` flags clipped text).
+    Same board/task/limit semantics as :func:`kanban_task_comments_document`; the byte
+    guard trims the oldest rows tail-first.
+    """
+    stamp = _now(read_at)
+    empty_value: dict[str, Any] = {
+        "board": None,
+        "task_id": task_id,
+        "events": [],
+        "count": 0,
+    }
+    if not cfg.kanban.enabled:
+        return envelope(
+            KANBAN_SIGNAL_TASK_EVENTS,
+            value=empty_value,
+            state="unknown",
+            code="E_KANBAN_DISABLED",
+            reason="kanban tools are disabled (kanban.enabled=false); no board was read",
+            source="",
+            read_at=stamp,
+        )
+    if task_id is not None and (not isinstance(task_id, str) or not task_id.strip()):
+        return _kanban_child_parse_error(
+            KANBAN_SIGNAL_TASK_EVENTS,
+            empty_value,
+            "task_id must be a non-empty string when given",
+            source="",
+            read_at=stamp,
+        )
+
+    gated = _kanban_child_board_gate(
+        cfg, board, signal=KANBAN_SIGNAL_TASK_EVENTS, value=empty_value, read_at=stamp
+    )
+    if isinstance(gated, dict):
+        return gated
+    ref, scoped = gated
+
+    bad_since = _kanban_since_or_error(
+        KANBAN_SIGNAL_TASK_EVENTS,
+        since,
+        value=scoped,
+        source=str(ref.db_path),
+        read_at=stamp,
+    )
+    if bad_since is not None:
+        return bad_since
+    if limit is not None and (isinstance(limit, bool) or not isinstance(limit, int) or limit < 1):
+        return _kanban_child_parse_error(
+            KANBAN_SIGNAL_TASK_EVENTS,
+            scoped,
+            "limit must be a positive integer",
+            source=str(ref.db_path),
+            read_at=stamp,
+        )
+    requested = TASK_PAGE_LIMIT if limit is None else limit
+    clamped = requested > MAX_LIMIT
+    effective = min(requested, MAX_LIMIT)
+
+    try:
+        read = read_task_events(
+            ref,
+            task_id,
+            since=since,
+            limit=effective,
+            cfg=cfg,
+            tmp_root=tmp_root,
+            read_at=stamp,
+            prefer="copy",
+        )
+    except (KanbanError, ValueError) as exc:
+        return _kanban_child_read_error(
+            KANBAN_SIGNAL_TASK_EVENTS,
+            exc=exc,
+            value=scoped,
+            ref=ref,
+            read_at=stamp,
+        )
+
+    if read is None:
+        return envelope(
+            KANBAN_SIGNAL_TASK_EVENTS,
+            value=scoped,
+            state="unreachable",
+            code="E_NOT_FOUND",
+            reason=f"task {task_id!r} does not exist on board {ref.slug!r}",
+            source=str(ref.db_path),
+            read_at=stamp,
+        )
+
+    rows = [dict(row) for row in read.rows]
+    value: dict[str, Any] = {
+        **scoped,
+        "path": str(ref.db_path),
+        "since": since,
+        "limit": effective,
+        "limit_clamped": clamped,
+        "events": rows,
+        "count": len(rows),
+        "total": read.total,
+        "truncated": False,
+        "dropped": 0,
+        "revision": read.revision,
+        "tier": read.tier,
+    }
+    if not rows:
+        if task_id is None:
+            reason = f"board {ref.slug!r} was read successfully and records no events"
+        else:
+            reason = (
+                f"events on board {ref.slug!r} were read successfully and task {task_id!r} has none"
+            )
+        if since is not None:
+            reason += f" since {since}"
+        return envelope(
+            KANBAN_SIGNAL_TASK_EVENTS,
+            value=value,
+            state="empty",
+            code=None,
+            reason=reason,
+            source=str(ref.db_path),
+            read_at=stamp,
+        )
+
+    budget_hit = False
+
+    def _flags() -> None:
+        delivered = len(rows)
+        value["count"] = delivered
+        value["dropped"] = read.total - delivered
+        value["truncated"] = value["dropped"] > 0 or budget_hit
+
+    def _reason() -> str:
+        if not value["dropped"]:
+            return ""
+        return (
+            f"{value['dropped']} event(s) withheld by the {effective}-row limit and/or the "
+            f"{_KANBAN_CHILD_BUDGET_BYTES}-byte response budget; the newest {len(rows)} are "
+            "delivered (total carries the full count)"
+        )
+
+    def _document() -> dict[str, Any]:
+        reason = _reason()
+        return envelope(
+            KANBAN_SIGNAL_TASK_EVENTS,
+            value=_redactor(cfg)(value),
+            state="ok",
+            code="E_KANBAN_LIMIT_TRUNCATED" if reason else None,
+            reason=reason,
+            source=str(ref.db_path),
+            read_at=stamp,
+        )
+
+    def _size() -> int:
+        return len(json.dumps(_document(), separators=(",", ":"), default=str).encode("utf-8"))
+
+    _flags()
+    while rows and _size() > _KANBAN_CHILD_BUDGET_BYTES:
+        rows.pop()
+        budget_hit = True
+        _flags()
+    _flags()
+    return _document()
 
 
 def kanban_workers_document(
