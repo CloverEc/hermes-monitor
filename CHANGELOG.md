@@ -301,6 +301,26 @@ belongs to the entry that changed it; earlier, still-correct counts stay as reco
     `schema/fleetwatch-config.schema.json` document every config section, validated by a
     stdlib-only test.
 
+- **FM-33c — issue forms that ask for sanitized evidence.** `.github/ISSUE_TEMPLATE/` gains a
+  bug report and a feature request, both as GitHub issue forms (`name`/`description`/`labels`
+  plus typed `body` fields):
+  - **Bug report** collects the FleetWatch version (`hermes-fleetwatch-mcp --version`), the
+    Hermes Agent version, OS/Python, and the transport (stdio, StreamableHTTP, or CLI only),
+    then repro steps, expected/actual, severity, acceptance criteria, a regression-test note
+    and a live-verification note. Its **sanitized evidence** section states the rules — no
+    secrets, no raw transcripts, no private board contents, no full paths under the user's
+    home, and never a PEM block or `auth.json` value — and a pre-submit checklist repeats
+    them.
+  - **Feature request** asks for the problem statement, the smallest proposed solution,
+    alternatives, acceptance criteria, a security/permission-impact field naming the
+    read-only invariants and the `sessions.allow_profiles`/`boards.include` allowlists, and a
+    test-and-docs plan.
+  - `config.yml` disables blank issues and links the README read-path disclosure, so a report
+    cannot skip the form. README gains a "Reporting issues" section.
+  - Tests: 0 new tests (documentation only); full suite 1002 passed, including
+    `tests/test_mcp_server.py` (at `02d7bdf`).
+  - A follow-up polish commit (independent-review fixes) tightens the copy — the `critical`
+
 - **M3.3 — owner-gated ops update script (`ops/update_fleetwatch.py`, card `t_f2f45e94`).**
   A stdlib-only operator tool that updates an ops checkout, proves the MCP surface, and can
   roll back without touching monitored state. It imports only the stdlib-only redactor from the
