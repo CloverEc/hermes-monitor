@@ -70,13 +70,16 @@ from .sqlite_ro import read_db
 
 __all__ = [
     "BoardRef",
+    "ChildRead",
     "COMMENT_BODY_BUDGET_BYTES",
     "COMMENT_PAGE_LIMIT",
     "CURSOR_VERSION",
     "DEFAULT_LIMIT",
     "KANBAN_SIGNAL_BOARD",
     "KANBAN_SIGNAL_BOARDS",
+    "KANBAN_SIGNAL_TASK_COMMENTS",
     "KANBAN_SIGNAL_TASK_DETAIL",
+    "KANBAN_SIGNAL_TASK_EVENTS",
     "KANBAN_SIGNAL_TASKS",
     "KANBAN_SIGNAL_WORKERS",
     "KanbanError",
@@ -84,6 +87,8 @@ __all__ = [
     "Page",
     "TaskDetail",
     "TaskPage",
+    "TASK_CHILD_PAGE_LIMIT",
+    "TASK_COMMENT_BODY_CHARS",
     "TASK_DETAIL_BODY_CHARS",
     "TASK_DETAIL_LINK_LIMIT",
     "TASK_PAGE_BUDGET_BYTES",
@@ -98,7 +103,9 @@ __all__ = [
     "list_task_page",
     "list_tasks",
     "read_board_snapshot",
+    "read_task_comments",
     "read_task_detail",
+    "read_task_events",
     "read_workers",
 ]
 
@@ -107,7 +114,18 @@ KANBAN_SIGNAL_BOARD: Final = "kanban.board"
 KANBAN_SIGNAL_BOARDS: Final = "kanban.boards"
 KANBAN_SIGNAL_TASKS: Final = "kanban.tasks"
 KANBAN_SIGNAL_TASK_DETAIL: Final = "kanban.task_detail"
+KANBAN_SIGNAL_TASK_COMMENTS: Final = "kanban.task_comments"
+KANBAN_SIGNAL_TASK_EVENTS: Final = "kanban.task_events"
 KANBAN_SIGNAL_WORKERS: Final = "kanban.workers"
+
+#: Default page sizes for the part-3 observability tools (FM-32a.4.3). Both clamp to
+#: :data:`MAX_LIMIT` (500) exactly like ``fleet_tasks``/``fleet_workers``.
+TASK_CHILD_PAGE_LIMIT: Final = 100
+
+#: ``fleet_task_comments`` body excerpt budget, post-redaction characters. Comment bodies
+#: are **opt-in**: with ``include_body=false`` (the default) no body text is emitted at
+#: all, only ``chars``/``has_body``.
+TASK_COMMENT_BODY_CHARS: Final = 2000
 
 #: ``fleet_task_detail`` body excerpt budget (post-redaction characters). Comment bodies
 #: and event payloads stay out of this tool; only the task's own body is excerpted.
@@ -336,6 +354,23 @@ class TaskDetail:
     event_count: int | None
     revision: dict[str, Any]
     tier: str
+    read_at: int
+
+
+@dataclass(frozen=True, slots=True)
+class ChildRead:
+    """One bounded, newest-first read of a task's comments or events (FM-32a.4.3).
+
+    ``rows`` are already shaped for the wire (comments: metadata only unless
+    ``include_body``; events: allowlisted payload scalars only — never the raw payload
+    text). ``total`` is the exact count of rows matching the same ``since`` filter, so a
+    capped page can say how many rows it did not deliver.
+    """
+
+    rows: list[dict[str, Any]]
+    total: int
+    tier: str
+    revision: dict[str, Any]
     read_at: int
 
 
@@ -1142,6 +1177,302 @@ def _comment_row(raw: dict[str, Any], *, include_body: bool, max_chars: int) -> 
         row["body_truncated"] = "body" in clipped
     row["_clipped"] = clipped
     return row
+
+
+# ---------------------------------------------------------------------------
+# tool-grade comments / events reads (FM-32a.4.3)
+# ---------------------------------------------------------------------------
+
+#: Payload keys ``fleet_task_events`` may echo. They are identity/status/count fields
+#: observed on the live board (FM-32a.4.3 schema probe); nothing here can embed prose.
+_EVENT_PAYLOAD_SCALARS: Final = frozenset(
+    {
+        "assigned_at",
+        "assignee",
+        "author",
+        "branch_name",
+        "by",
+        "claimer",
+        "child",
+        "child_id",
+        "creator_task_id",
+        "demoted",
+        "effective_limit",
+        "exit_code",
+        "expires",
+        "failures",
+        "from",
+        "from_decompose_of",
+        "goal_mode",
+        "implementer",
+        "kind",
+        "len",
+        "manual",
+        "model_override",
+        "parent",
+        "parent_id",
+        "pid",
+        "prev_pid",
+        "profile",
+        "project_id",
+        "provider_override",
+        "recurrences",
+        "reviewer",
+        "run_id",
+        "shard",
+        "source_status",
+        "started_at",
+        "status",
+        "sticky",
+        "tenant",
+        "termination_attempted",
+        "to",
+        "trigger_outcome",
+        "workspace_kind",
+    }
+)
+
+#: Payload keys that are short free text: emitted only after redaction and a hard cap,
+#: with ``payload_truncated`` telling the caller a value was clipped.
+_EVENT_PAYLOAD_TEXT: Final = frozenset({"error", "reason", "summary"})
+
+_EVENT_PAYLOAD_VALUE_CHARS: Final = 120
+_EVENT_PAYLOAD_TEXT_CHARS: Final = 160
+
+
+def _validate_since(since: int | None) -> int | None:
+    """Validate the ``since`` bound: an inclusive, non-negative unix timestamp."""
+    if since is None:
+        return None
+    if isinstance(since, bool) or not isinstance(since, int):
+        raise ValueError("since must be an integer unix timestamp (seconds)")
+    if since < 0:
+        raise ValueError("since must be a non-negative unix timestamp (seconds)")
+    return since
+
+
+def _task_exists(conn: sqlite3.Connection, task_id: str) -> bool:
+    """Whether the board holds the task; the schema is required, not assumed."""
+    _require_schema(conn, "tasks", _REQUIRED_SCHEMA["tasks"])
+    found = conn.execute("SELECT 1 FROM tasks WHERE id = ? LIMIT 1", (task_id,)).fetchone()
+    return found is not None
+
+
+def read_task_comments(
+    board: BoardRef,
+    task_id: str,
+    *,
+    since: int | None = None,
+    limit: int = TASK_CHILD_PAGE_LIMIT,
+    include_body: bool = False,
+    body_max_chars: int = TASK_COMMENT_BODY_CHARS,
+    cfg: Config | None = None,
+    tmp_root: str | Path | None = None,
+    read_at: int | None = None,
+    prefer: Literal["ro", "copy"] = "ro",
+) -> ChildRead | None:
+    """One task's comments, newest first, metadata-only unless ``include_body``.
+
+    Bodies are **opt-in**: with ``include_body=False`` each row carries
+    ``id``/``author``/``created_at``/``chars``/``has_body`` and no body text — ``chars`` is
+    still the post-redaction length, computed in memory and never emitted. With
+    ``include_body=True`` a redacted excerpt capped at ``body_max_chars`` is added with
+    ``body_truncated``. ``since`` is an inclusive lower bound on ``created_at``.
+
+    Returns ``None`` when the board is readable but does not hold ``task_id``: an
+    explicit id that is not there is a "task not found" fact for the tool layer, never
+    an empty page that would read like "the task has no comments".
+    """
+    if not isinstance(task_id, str) or not task_id.strip():
+        raise ValueError("task_id must be a non-empty string")
+    page_size = _validate_limit(limit)
+    since_at = _validate_since(since)
+    if not isinstance(include_body, bool):
+        raise ValueError("include_body must be a boolean")
+    max_chars = _positive_int(body_max_chars, "body_max_chars")
+    stamp = _now(read_at)
+    with _query_open(
+        board, cfg, tmp_root=tmp_root, action="list task comments", prefer=prefer
+    ) as read:
+        available = set(
+            _require_schema(read.conn, "task_comments", _REQUIRED_SCHEMA["task_comments"])
+        )
+        if not _task_exists(read.conn, task_id):
+            return None
+        select_parts = ["id", "task_id", "author", "created_at"]
+        select_parts.append("body" if "body" in available else "NULL AS body")
+        clauses = ["task_id = ?"]
+        params: list[Any] = [task_id]
+        if since_at is not None:
+            clauses.append("created_at >= ?")
+            params.append(since_at)
+        where = " WHERE " + " AND ".join(clauses)
+        total = int(
+            read.conn.execute(f"SELECT COUNT(*) FROM task_comments{where}", params).fetchone()[0]
+            or 0
+        )
+        cursor_obj = read.conn.execute(
+            f"SELECT {', '.join(select_parts)} FROM task_comments{where} ORDER BY id DESC LIMIT ?",
+            [*params, page_size],
+        )
+        names = [description[0] for description in cursor_obj.description or ()]
+        rows = [
+            _comment_summary_row(
+                dict(zip(names, raw, strict=False)),
+                include_body=include_body,
+                max_chars=max_chars,
+            )
+            for raw in cursor_obj.fetchall()
+        ]
+        revision = _revision(read.conn)
+        tier = read.tier
+    return ChildRead(rows=rows, total=total, tier=tier, revision=revision, read_at=stamp)
+
+
+def read_task_events(
+    board: BoardRef,
+    task_id: str | None = None,
+    *,
+    since: int | None = None,
+    limit: int = TASK_CHILD_PAGE_LIMIT,
+    cfg: Config | None = None,
+    tmp_root: str | Path | None = None,
+    read_at: int | None = None,
+    prefer: Literal["ro", "copy"] = "ro",
+) -> ChildRead | None:
+    """One board's events, newest first, optionally narrowed to one task.
+
+    The raw ``payload`` column is never echoed. Only small scalar fields on
+    :data:`_EVENT_PAYLOAD_SCALARS` are emitted, plus :data:`_EVENT_PAYLOAD_TEXT` values
+    after :func:`redact_text` and a hard character cap; every other key (arrays, nested
+    objects, free text such as ``worker_output``/``last_output``, paths, locks, opaque
+    session/request ids) is counted in ``payload_omitted`` and withheld. A payload that
+    is not a JSON object is withheld whole (``payload_present: true``,
+    ``payload_omitted: 1``) rather than leaked or mistaken for "no payload".
+
+    ``since`` is inclusive; ``task_id`` that is not on the board yields ``None`` for the
+    same reason as :func:`read_task_comments`.
+    """
+    if task_id is not None and (not isinstance(task_id, str) or not task_id.strip()):
+        raise ValueError("task_id must be a non-empty string when given")
+    page_size = _validate_limit(limit)
+    since_at = _validate_since(since)
+    stamp = _now(read_at)
+    with _query_open(
+        board, cfg, tmp_root=tmp_root, action="list task events", prefer=prefer
+    ) as read:
+        available = set(_require_schema(read.conn, "task_events", _REQUIRED_SCHEMA["task_events"]))
+        if task_id is not None and not _task_exists(read.conn, task_id):
+            return None
+        select_parts = ["id", "task_id", "kind", "created_at"]
+        select_parts.append("run_id" if "run_id" in available else "NULL AS run_id")
+        select_parts.append("payload" if "payload" in available else "NULL AS payload")
+        clauses: list[str] = []
+        params: list[Any] = []
+        if task_id is not None:
+            clauses.append("task_id = ?")
+            params.append(task_id)
+        if since_at is not None:
+            clauses.append("created_at >= ?")
+            params.append(since_at)
+        where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+        total = int(
+            read.conn.execute(f"SELECT COUNT(*) FROM task_events{where}", params).fetchone()[0] or 0
+        )
+        cursor_obj = read.conn.execute(
+            f"SELECT {', '.join(select_parts)} FROM task_events{where} ORDER BY id DESC LIMIT ?",
+            [*params, page_size],
+        )
+        names = [description[0] for description in cursor_obj.description or ()]
+        rows = [
+            _event_summary_row(dict(zip(names, raw, strict=False))) for raw in cursor_obj.fetchall()
+        ]
+        revision = _revision(read.conn)
+        tier = read.tier
+    return ChildRead(rows=rows, total=total, tier=tier, revision=revision, read_at=stamp)
+
+
+def _comment_summary_row(
+    raw: Mapping[str, Any], *, include_body: bool, max_chars: int
+) -> dict[str, Any]:
+    """One comment row: metadata always, a redacted excerpt only when opted in."""
+    body = raw.get("body")
+    text = "" if body is None else redact_text(str(body))
+    clipped = include_body and len(text) > max_chars
+    row: dict[str, Any] = {
+        "id": raw.get("id"),
+        "author": raw.get("author"),
+        "created_at": raw.get("created_at"),
+        "chars": len(text),
+        "has_body": bool(text),
+    }
+    if include_body:
+        row["body"] = None if body is None else (text[:max_chars] if clipped else text)
+        row["body_truncated"] = clipped
+    return row
+
+
+def _event_summary_row(raw: Mapping[str, Any]) -> dict[str, Any]:
+    """One event row: identity fields plus allowlisted payload scalars, never the blob."""
+    payload = raw.get("payload")
+    fields: dict[str, Any] = {}
+    omitted = 0
+    clipped = False
+    if payload is None:
+        parsed: dict[str, Any] | None = None
+    else:
+        try:
+            decoded = json.loads(str(payload))
+        except (TypeError, ValueError):
+            decoded = None
+        if not isinstance(decoded, dict):
+            parsed = None
+            omitted = 1
+        else:
+            for key, value in decoded.items():
+                if key in _EVENT_PAYLOAD_TEXT:
+                    if isinstance(value, str):
+                        text = redact_text(value)
+                        if len(text) > _EVENT_PAYLOAD_TEXT_CHARS:
+                            text = text[:_EVENT_PAYLOAD_TEXT_CHARS]
+                            clipped = True
+                        fields[key] = text
+                    elif isinstance(value, (int, float)) and not isinstance(value, bool):
+                        fields[key] = value
+                    else:
+                        omitted += 1
+                elif key in _EVENT_PAYLOAD_SCALARS:
+                    if isinstance(value, str):
+                        text = redact_text(value)
+                        if len(text) > _EVENT_PAYLOAD_VALUE_CHARS:
+                            text = text[:_EVENT_PAYLOAD_VALUE_CHARS]
+                            clipped = True
+                        fields[key] = text
+                    elif isinstance(value, bool) or isinstance(value, (int, float)):
+                        fields[key] = value
+                    else:
+                        omitted += 1
+                else:
+                    omitted += 1
+            parsed = fields
+    actor = None
+    for name in ("actor", "by", "author", "claimer", "reviewer", "assignee"):
+        candidate = parsed.get(name) if parsed else None
+        if isinstance(candidate, str) and candidate:
+            actor = candidate
+            break
+    return {
+        "id": raw.get("id"),
+        "task_id": raw.get("task_id"),
+        "type": raw.get("kind"),
+        "actor": actor,
+        "run_id": raw.get("run_id"),
+        "created_at": raw.get("created_at"),
+        "payload": parsed if parsed else None,
+        "payload_present": payload is not None,
+        "payload_omitted": omitted,
+        "payload_truncated": clipped,
+    }
 
 
 # ---------------------------------------------------------------------------
