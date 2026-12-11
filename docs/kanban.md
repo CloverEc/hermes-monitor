@@ -1,9 +1,14 @@
 # Kanban tools: `fleet_boards` and `fleet_tasks`
 
-The kanban surface is read-only: it opens a board's `kanban.db` through the copy-tier reader
-(`core/kanban_ro.py`), so every read is a consistent snapshot — the `-wal` file is carried
-along, which means a live writer's committed rows are visible — and no statement that writes
-is ever executed, not even a `PRAGMA` that would create a `-shm` outside the temporary copy.
+The kanban surface is read-only: it opens a board's `kanban.db` through the copy tier of
+`core/sqlite_ro.py`, selected with `prefer="copy"`. The database and its `-wal` sidecar (and
+`-shm`, if one is already there) are copied into a private temporary directory and every query
+runs against that copy. The live file is never opened — not even with a `mode=ro` handle, which
+SQLite is allowed to back with a `-shm` it creates in the board directory. So a read here
+creates no `-shm` and no `-wal` next to the board and never runs a statement that writes; the
+copy carries the `-wal`, so a live writer's committed rows are visible, at worst one checkpoint
+behind. A board file larger than `poll.copy_small_max_bytes` is not copied (the copy is for
+kanban-class files): the row reports `E_LOCK_ABSENT_RO_FAIL` instead.
 
 Both tools are advertised on the stdio and the HTTP transport from the same registry
 (`mcp_server/tools.py` + `mcp_server/server.py`), so their names, descriptions and input
@@ -43,8 +48,12 @@ A board that cannot be read keeps its place in the answer:
 * `fleet_tasks` returns `tasks: []` **with** `state="unreachable"` and a code. An empty
   `tasks` list alone only ever means "read succeeded, nothing matched".
 
-`state="empty"` on `fleet_boards` therefore means exactly one thing: the allowlist itself is
-empty, which is a successful read of zero boards — not a failure and not a hidden board.
+`state="empty"` on the `fleet_boards` **envelope** therefore means exactly one thing: the
+allowlist itself is empty, so zero boards were read — a successful read of nothing, not a
+failure and not a hidden board. A row may have `state="empty"` (the board was read and holds no
+tasks); that per-row state describes the board, while the envelope describes the read. An
+allowlist that names boards which all exist and are all empty is therefore `state="ok"` with
+one `state="empty"` row per board: the reads happened.
 
 ## `fleet_boards`
 
@@ -59,19 +68,20 @@ No arguments. One row per allowlisted board:
 | `workspace` | the board directory the reader resolved |
 | `db_present` | whether `kanban.db` exists for that board |
 | `state`, `code`, `reason` | this board's own availability, before the envelope aggregates it |
-| `counts_by_status` | task counts keyed by the status the board stored (it is not normalised) |
+| `counts_by_status` | task counts keyed by `lower(trim(status))`, so `"Ready "` and `"ready"` both count as `ready` |
 | `task_count` | total tasks, including any status the vocabulary does not know |
 | `last_activity_at` | newest timestamp the board itself records (tasks, events, comments) |
-| `tier` | which read tier served the snapshot (`copy` / `ro` / `immutable`) |
+| `tier` | which read tier served the snapshot: always `copy` for this tool (the copy tier above), or `null` when the board could not be read |
 
 `last_activity_at` is derived from rows, never from a file mtime: a writer that touches the
 database without committing is not activity. It is `null` when the board was read
 successfully and records no timestamp at all — an empty board, not an unreadable one.
 
-The envelope state is the worst row state (`unreachable` beats `unknown` beats `stale` beats
-`ok`); when rows are mixed, the code and reason come from a row with that worst state. The
-value also carries `allowlist` (the slugs actually resolved, after `exclude`), `count`,
-`truncated` and `dropped`.
+The envelope state is the worst row state (`unreachable` beats `unknown` beats `ok`); `empty`
+is a per-row state and is not part of that ordering, so a non-empty allowlist of empty boards
+aggregates to `ok` (the rows are the answer, each with its own `state`). When rows are mixed,
+the code and reason come from a row with that worst state. The value also carries `allowlist`
+(the slugs actually resolved, after `exclude`), `count`, `truncated` and `dropped`.
 
 ## `fleet_tasks`
 
@@ -113,8 +123,9 @@ instead of re-reading the dropped tail.
 ### Envelope fields
 
 `filters` echoes the normalised status/assignee, `revision` carries the snapshot fingerprint
-(`tasks`, `tasks_max_created_at`, `events_max_id`, `comments_max_id`), `tier` names the read
-tier, and `read_at` is the snapshot instant (also on the envelope).
+(`tasks`, `tasks_max_created_at`, `events_max_id`, `comments_max_id`), `tier` is the read tier
+serving the page — always `copy`, as above — and `read_at` is the snapshot instant (also on the
+envelope).
 
 ## Configuration
 

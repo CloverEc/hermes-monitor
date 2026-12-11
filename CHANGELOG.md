@@ -403,11 +403,18 @@ belongs to the entry that changed it; earlier, still-correct counts stay as reco
   (`truncated`/`dropped`, code `E_KANBAN_LIMIT_TRUNCATED`) so a page re-anchors at the last
   delivered row. A board outside the allowlist is refused with `E_FORBIDDEN` and one wording
   that never confirms or denies whether the board exists; `kanban.enabled=false` answers
-  `E_KANBAN_DISABLED`. Reads stay copy-tier and write-free (WAL snapshot included).
+  `E_KANBAN_DISABLED`. Reads use the copy tier only (`prefer="copy"`): the db and its
+  `-wal` are copied into a private temp dir and queried there, so no `-shm`/`-wal` is ever
+  created in a board directory and the live file is never opened; a live writer's committed
+  rows are still visible, at worst one checkpoint behind. An allowlist of boards that all
+  exist and are all empty reports `state="ok"` with one `state="empty"` row per board, and an
+  excluded board is refused with one policy wording that does not blame `boards.include`.
   `docs/kanban.md` is new; `README.md` and `docs/chatgpt-connect.md` gained a row each for
-  both tools. Tests: 1079 passed (at this commit), adding the first HTTP `tools/list` parity
-  check, allowlist/exclude/forbidden/not-found/unavailable/disabled cases, offset paging, the
-  limit clamp and the byte-budget drop, plus schema-shape assertions.
+  both tools. Tests: 1085 passed (at this commit), adding the first HTTP `tools/list` parity
+  check, allowlist/exclude/forbidden/not-found/unavailable/disabled cases, an allowlist whose
+  boards all exist and are all empty (a row, not "no board read"), the copy-tier read of a
+  WAL-active board with no `-shm` created beside it, offset paging, the limit clamp and the
+  byte-budget drop, plus schema-shape assertions.
 
 ### Changed
 
