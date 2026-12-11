@@ -1,4 +1,4 @@
-# Kanban tools: `fleet_boards`, `fleet_tasks`, `fleet_task_detail`, `fleet_workers`
+# Kanban tools: `fleet_boards`, `fleet_tasks`, `fleet_task_detail`, `fleet_task_comments`, `fleet_task_events`, `fleet_workers`
 
 The kanban surface is read-only: it opens a board's `kanban.db` through the copy tier of
 `core/sqlite_ro.py`, selected with `prefer="copy"`. The database and its `-wal` sidecar (and
@@ -10,10 +10,10 @@ copy carries the `-wal`, so a live writer's committed rows are visible, at worst
 behind. A board file larger than `poll.copy_small_max_bytes` is not copied (the copy is for
 kanban-class files): the row reports `E_LOCK_ABSENT_RO_FAIL` instead.
 
-Both tools are advertised on the stdio and the HTTP transport from the same registry
+Every tool here is advertised on the stdio and the HTTP transport from the same registry
 (`mcp_server/tools.py` + `mcp_server/server.py`), so their names, descriptions and input
-schemas are identical on both. Both declare `readOnlyHint: true`; a client that treats tools
-without the hint as write actions (ChatGPT) sees them as reads.
+schemas are identical on both. All of them declare `readOnlyHint: true`; a client that treats
+tools without the hint as write actions (ChatGPT) sees them as reads.
 
 ## Scope: the allowlist is the whole story
 
@@ -205,6 +205,80 @@ read itself succeeded.
 
 Counts are `null`, never `0`, when the board has no `task_comments`/`task_events` table — missing
 is not empty. `tier` is always `copy`: the read uses the copy rung, never the live file.
+
+## `fleet_task_comments`
+
+| argument | meaning |
+| --- | --- |
+| `board` (required) | allowlisted board slug |
+| `task_id` (required) | exact kanban task id, no glob or prefix match |
+| `since` | inclusive lower bound on `created_at`, in unix seconds |
+| `limit` | rows to return: default `100`, hard cap `500` (`limit_clamped` says when a larger ask was clamped) |
+| `include_body` | **default `false`** — when false, no comment text is returned at all |
+
+One task's comments, **newest first** (`created_at DESC, id DESC`), the same direction
+`fleet_tasks` pages in. The board gate, the `E_NOT_FOUND`-for-unknown-task rule, the
+`E_KANBAN_SCOPE_AMBIGUOUS` duplicate-home refusal and the `E_UNAVAILABLE` unreadable-board
+mapping are `fleet_task_detail`'s, worded identically.
+
+**Privacy default: bodies are OFF.** With `include_body: false` a row carries only
+`id`, `author`, `created_at`, `chars` and `has_body` — `chars` is the **post-redaction
+length** of the stored body, never the text itself. `include_body: true`
+adds `body`: redacted with `redact_text` first (PEM private-key blocks, bearer tokens and
+`ghp_`-style tokens come out masked), then clipped to **`TASK_COMMENT_BODY_CHARS` (2,000)**
+characters with `body_truncated` set; `body_budget_chars` repeats the budget.
+
+The document is bounded by the same **65,536-byte** guard the other kanban tools use, and the
+withholding order is explicit: (1) if the document would exceed the guard, **every** body is
+withheld (`body: null`, `body_omitted: true` on each row, `bodies_withheld: true` on the value)
+while ids, authors and lengths stay answerable; (2) if it *still* would not fit, the oldest rows
+are trimmed until the delivered document fits. Either step sets `truncated`/`dropped`/`total`
+as `fleet_tasks` does (`count` is what was delivered, `total` the full count under the same
+`since`) and code `E_KANBAN_LIMIT_TRUNCATED` with a reason naming what was withheld; `state`
+stays `ok`.
+
+A task with genuinely no comments is `state="empty"` with a reason naming the board and task —
+reading a board that has no comments is a successful read, not a missing row. A board whose
+`task_comments` table is absent or missing a required column is refused with its
+`E_SCHEMA_MISMATCH` code instead of an empty list (missing is not empty). An unreadable board is
+`E_UNAVAILABLE`; a slug outside `boards.include` keeps the one policy sentence, whether the
+board exists elsewhere or never did.
+
+## `fleet_task_events`
+
+| argument | meaning |
+| --- | --- |
+| `board` (required) | allowlisted board slug |
+| `task_id` | optional exact task id; omitted reads the whole board's event log |
+| `since` | inclusive lower bound on `created_at`, in unix seconds |
+| `limit` | rows to return: default `100`, hard cap `500`; newest first |
+
+Event rows, newest first, reduced to what is safe to show. Each row carries `id`, `task_id`,
+`type` (the board's `kind` column), `actor`, `run_id`, `created_at` and a **filtered** `payload`.
+
+The raw `payload` blob is never returned. Only small scalar keys observed on the live board are
+kept — `status`, `assignee`, `author`, `by`, `claimer`, `reviewer`, `profile`, `run_id`,
+`exit_code`, `pid`, `parent_id`, `child_id`, `from`/`to`, `assigned_at`, `started_at`,
+`expires`, `branch_name`, `workspace_kind`, `kind`, `len`, `manual`, `sticky`, `demoted`,
+`failures`, `recurrences`, `shard`, `tenant`, `goal_mode`, `model_override`,
+`provider_override`, `project_id`, `creator_task_id`, `from_decompose_of`, `parent`, `child`,
+`implementer`, `source_status`, `trigger_outcome`, `termination_attempted`,
+`effective_limit` — with string values redacted and clipped to 120 characters; three short
+free-text keys (`error`, `reason`, `summary`) are redacted and clipped to 160 with
+`payload_truncated` set. Non-scalar values (nested objects such as `worker_lost`,
+arrays such as `parents`/`child_ids`, free text such as `worker_output`) are dropped, and every
+key that did not survive is counted in `payload_omitted`. A row with no payload says
+`payload: null, payload_present: false, payload_omitted: 0`; a payload that is not a JSON
+object is withheld with `payload_present: true` and `payload_omitted: 1`. `actor` is a
+*payload-derived* hint: the first of `actor`/`by`/`author`/`claimer`/`reviewer`/`assignee`
+present as a short string, redacted, else `null` — the schema has no actor column and this tool
+never invents one.
+
+`task_id` narrows to one task; a name that is not on the readable board is `E_NOT_FOUND` (not an
+empty log), while a board or task with genuinely no events is `state="empty"` with a reason
+naming what was read. `since`/`limit` work as in `fleet_task_comments`; the 65,536-byte guard
+trims the oldest rows tail-first with `dropped`/`total`/`truncated` and
+`E_KANBAN_LIMIT_TRUNCATED`, and `tier` is always `copy`.
 
 ## `fleet_workers`
 

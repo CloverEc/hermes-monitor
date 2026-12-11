@@ -490,6 +490,38 @@ belongs to the entry that changed it; earlier, still-correct counts stay as reco
   reason naming the profile it matched (and not naming one the board could not apply), and the
   two-home first-home-without-database fixture.
 
+- **FM-32a.4.3 — fleet_task_comments + fleet_task_events MCP tools (card `t_832945dc`).**
+  Part 3 of the kanban surface, on the same single registry (17 tools total; stdio and HTTP
+  advertise byte-identical schemas and `ops/update_fleetwatch.py`'s expected inventory moves with
+  them). `fleet_task_comments(board, task_id, since?, limit?, include_body=false)` reads one
+  task's comments newest-first from the copy tier only, with `fleet_task_detail`'s board gate word
+  for word (`E_FORBIDDEN` for a slug outside `boards.include` whether or not it exists,
+  `E_KANBAN_SCOPE_AMBIGUOUS` for a slug under two homes, `E_NOT_FOUND` for an allowlisted board
+  with no database, `E_UNAVAILABLE` for an unreadable one) and a task id that is not on the board
+  as `E_NOT_FOUND` with a task-not-found reason, never an empty success. **Comment bodies are opt-in
+  and default OFF**: with `include_body: false` a row carries `id`/`author`/`created_at`/`chars`/
+  `has_body` only, where `chars` is the post-redaction length computed in memory; `include_body:
+  true` adds a `redact_text`-ed excerpt clipped to `TASK_COMMENT_BODY_CHARS` (2,000) with
+  `body_truncated`. The document is held under the same 65,536-byte guard as the other kanban
+  tools, withholding **all** bodies first (`body: null`, `body_omitted`, `bodies_withheld`) and then
+  trimming the oldest rows, with `count`/`total`/`dropped`/`truncated` and
+  `E_KANBAN_LIMIT_TRUNCATED` describing what was withheld. A readable board whose task has no
+  comments is `state="empty"` with a reason naming the board and task. `fleet_task_events(board,
+  task_id?, since?, limit?)` returns event rows newest-first with `type` (the board's `kind`),
+  `actor`, `run_id`, `created_at`, `task_id` and a filtered `payload`: only small allowlisted
+  scalar keys are echoed (strings redacted and clipped to 120; `error`/`reason`/`summary` clipped
+  to 160 with `payload_truncated`), nested objects/arrays/free-text blobs such as `worker_output`
+  are dropped and counted in `payload_omitted`, and a non-object payload is withheld whole rather
+  than echoed. Both tools pass `prefer="copy"`, read no auth/env file and add no dependency;
+  `README.md`, `docs/chatgpt-connect.md` and `docs/kanban.md` gain a row/section each, including the
+  privacy note that bodies are opt-in and OFF by default. Tests: 1126 passed (at this commit),
+  covering default-off bodies leaking nothing from a PEM/bearer/`ghp_` fixture, opted-in redaction
+  and clipping, the zero-comment empty reason, unknown task/board/policy/unreadable distinctions
+  with wording identical to `fleet_task_detail`, the `since` filter and newest-first ordering, the
+  body-withholding budget branch under 65,536 bytes, event payload reduction with omission counts,
+  the duplicate-home `E_KANBAN_SCOPE_AMBIGUOUS` parity, and a crashed-writer WAL fixture whose
+  directory sha256 and file list are unchanged after both reads (tier `copy`, no `-shm`).
+
 ### Changed
 
 - **FM-31f — `fleet_status` detail rows are scoped to `sessions.allow_profiles`.**

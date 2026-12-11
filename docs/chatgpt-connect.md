@@ -50,7 +50,7 @@ asserted here. Codex stdio is the shortest path regardless; §4.2 has the exact 
 
 ## 1. What the connector gets
 
-Eleven read-only tools, each answering with one DESIGN §3.2 envelope:
+Seventeen read-only tools, each answering with one DESIGN §3.2 envelope:
 
 | tool | what it reads |
 | --- | --- |
@@ -68,6 +68,8 @@ Eleven read-only tools, each answering with one DESIGN §3.2 envelope:
 | `fleet_boards` | the boards named in `boards.include`, each with host identity, counts by status and last activity; an unreadable board keeps a coded row instead of vanishing ([contract](kanban.md)) |
 | `fleet_tasks` | one allowed board's task rows, offset-paged with `has_more` / `next_offset`, titles redacted and the page bounded by a byte budget ([contract](kanban.md)) |
 | `fleet_task_detail` | one task by id, with a redacted body excerpt, parent/child links and comment/event **counts** only; an unknown id is `E_NOT_FOUND` ([contract](kanban.md)) |
+| `fleet_task_comments` | one task's comments, newest first, **bodies off by default** (id/author/created_at/chars/has_body only); opted-in excerpts are redacted and capped at 2,000 chars, and the document stays under the 65,536-byte guard ([contract](kanban.md)) |
+| `fleet_task_events` | one board's or one task's events, newest first, payloads reduced to allowlisted scalars with `payload_omitted`/`payload_truncated` — the raw payload blob is never returned ([contract](kanban.md)) |
 | `fleet_workers` | open task claims per board from `task_runs`, tagged host/home/board with claim and heartbeat ages — a liveness caveat, not a liveness verdict ([contract](kanban.md)) |
 
 There is no write path, no shell, no process control, and no file access. Every tool also
@@ -76,7 +78,7 @@ detection: We respect the `readOnlyHint` tool annotation… Tools without this h
 write actions", and write actions require confirmation (the approval can be remembered for a
 conversation)
 ([custom MCP server docs](https://developers.openai.com/api/docs/guides/custom-mcp-server.md)).
-So the fifteen tools are not treated as writes at all; a tool that lacked the hint would be.
+So the seventeen tools are not treated as writes at all; a tool that lacked the hint would be.
 
 ## 2. The authentication reality check (read this before anything else)
 
@@ -238,7 +240,7 @@ your build ships.
    first or every call returns `401`.
 6. Review the risk warning, tick **I understand and want to continue**, then select
    **Create as a plugin**.
-7. Review the discovered tools and metadata (all fifteen, each flagged read-only). Only
+7. Review the discovered tools and metadata (all seventeen, each flagged read-only). Only
    admins/owners can **Publish** the plugin for the workspace — Admin Console → **Plugins** →
    **Drafts** → **Publish**; Enterprise/Edu testers can use it before it is published.
 
