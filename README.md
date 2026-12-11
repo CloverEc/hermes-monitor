@@ -307,6 +307,15 @@ source tree that already has `__main__.py`.
 The core package must stay stdlib-only; `tests/test_import_guard.py` fails the build if any
 third-party or `hermes*` import appears under `src/hermes_fleetwatch/core/`.
 
+## Reporting issues
+
+Bugs and feature requests go through the issue forms in
+[`.github/ISSUE_TEMPLATE`](.github/ISSUE_TEMPLATE). Blank issues are disabled on purpose:
+both forms ask for **sanitized** evidence, because FleetWatch is pointed at a live install.
+No tokens or `auth.json`/PEM contents, no raw session transcripts, no private board
+contents, and no full paths under your home directory — a real snapshot should be cut down
+to the one offending envelope, not pasted whole.
+
 ## License
 
 MIT — see [LICENSE](LICENSE).
