@@ -17,12 +17,19 @@ It is deliberately small and closed:
 
 Tier choice (measured, FACT-SHEET-M3.2.md §4):
 
-* ``-wal`` sidecar present → direct ``mode=ro``. A read-only open lets SQLite create
-  the ``-shm`` sidecar itself; Hermes sanctions that, and the board file is untouched.
-* ``-wal`` absent (quiescent board) → the private copy tier. A bare ``mode=ro`` open
-  of a quiescent WAL database fails with ``unable to open database file``
-  (SQLITE_CANTOPEN), so the copy trio is read instead. The copy creates nothing in
-  the board directory.
+* Callers choose with ``prefer``. The default (``"ro"``) keeps the M3.2 ladder below;
+  the MCP kanban tools pass ``"copy"`` because their contract says a read must create
+  nothing beside the board (FM-32a.4.1).
+* ``prefer="copy"`` → the private copy tier, always. No live handle of any kind is
+  opened, so no ``-shm`` is created in the board directory; the copy carries the
+  ``-wal`` and sees a live writer's committed rows.
+* ``prefer="ro"`` with a ``-wal`` sidecar present → direct ``mode=ro``. A read-only
+  open lets SQLite create the ``-shm`` sidecar itself; Hermes sanctions that, and the
+  board file is untouched.
+* ``prefer="ro"`` with no ``-wal`` (quiescent board) → the private copy tier. A bare
+  ``mode=ro`` open of a quiescent WAL database fails with ``unable to open database
+  file`` (SQLITE_CANTOPEN), so the copy trio is read instead. The copy creates nothing
+  in the board directory.
 * ``immutable=1`` is never used: it ignores an un-checkpointed WAL and would hide
   rows that are already committed.
 
@@ -335,6 +342,7 @@ def read_board_snapshot(
     *,
     tmp_root: str | Path | None = None,
     read_at: int | None = None,
+    prefer: Literal["ro", "copy"] = "ro",
 ) -> dict[str, Any]:
     """Return an envelope-shaped summary of one board.
 
@@ -361,7 +369,9 @@ def read_board_snapshot(
         )
 
     try:
-        with _query_open(board, cfg, tmp_root=tmp_root, action="board snapshot") as read:
+        with _query_open(
+            board, cfg, tmp_root=tmp_root, action="board snapshot", prefer=prefer
+        ) as read:
             missing = _missing_schema(read.conn)
             if missing:
                 return envelope(
@@ -577,6 +587,7 @@ def list_task_page(
     tmp_root: str | Path | None = None,
     read_at: int | None = None,
     budget_bytes: int = TASK_PAGE_BUDGET_BYTES,
+    prefer: Literal["ro", "copy"] = "ro",
 ) -> TaskPage:
     """One offset-addressed page of tasks, newest first, with redacted titles.
 
@@ -606,7 +617,7 @@ def list_task_page(
     if assignee_filter is not None and assignee_filter.strip() == "":
         raise ValueError("assignee must be a non-empty string")
 
-    with _query_open(board, cfg, tmp_root=tmp_root, action="list tasks") as read:
+    with _query_open(board, cfg, tmp_root=tmp_root, action="list tasks", prefer=prefer) as read:
         available = _columns(read.conn, "tasks")
         _require_schema(read.conn, "tasks", ("id", "status", "created_at"))
         select_parts = [
@@ -1206,21 +1217,36 @@ def _require_schema(conn: sqlite3.Connection, table: str, columns: Sequence[str]
     return present
 
 
-def _open(board: BoardRef, cfg: Config | None, *, tmp_root: str | Path | None) -> _OpenBoard:
-    return _OpenBoard(board, cfg, tmp_root=tmp_root)
+def _open(
+    board: BoardRef,
+    cfg: Config | None,
+    *,
+    tmp_root: str | Path | None,
+    prefer: Literal["ro", "copy"] = "ro",
+) -> _OpenBoard:
+    return _OpenBoard(board, cfg, tmp_root=tmp_root, prefer=prefer)
 
 
 class _OpenBoard:
     """Context manager wrapping one :func:`read_db` handle for one call.
 
-    One instance per public call; nothing survives it. The ``mode=ro`` preference is
-    deliberate (see the module docstring). No file is created here: the copy tier's
-    temp dir is owned and removed by :mod:`sqlite_ro`.
+    One instance per public call; nothing survives it. The read tier is the caller's
+    choice (see the module docstring): ``ro`` keeps the live ``mode=ro`` fast path,
+    ``copy`` never opens the live file. No file is created here: the copy tier's temp
+    dir is owned and removed by :mod:`sqlite_ro`.
     """
 
-    def __init__(self, board: BoardRef, cfg: Config | None, *, tmp_root: str | Path | None) -> None:
+    def __init__(
+        self,
+        board: BoardRef,
+        cfg: Config | None,
+        *,
+        tmp_root: str | Path | None,
+        prefer: Literal["ro", "copy"] = "ro",
+    ) -> None:
         self._board = board
         self._cfg = cfg
+        self._prefer = prefer
         self._tmp_root = (
             Path(tmp_root)
             if tmp_root is not None
@@ -1235,7 +1261,7 @@ class _OpenBoard:
                 f"board {self._board.slug!r} has no kanban.db under {self._board.home}",
             )
         max_bytes = self._cfg.poll.copy_small_max_bytes if self._cfg is not None else None
-        kwargs: dict[str, Any] = {"tmp_root": self._tmp_root, "prefer": "ro"}
+        kwargs: dict[str, Any] = {"tmp_root": self._tmp_root, "prefer": self._prefer}
         if max_bytes is not None:
             kwargs["copy_small_max_bytes"] = max_bytes
         read = read_db(self._board.db_path, **kwargs)
@@ -1269,6 +1295,7 @@ def _query_open(
     *,
     tmp_root: str | Path | None,
     action: str,
+    prefer: Literal["ro", "copy"] = "ro",
 ) -> Iterator[Any]:
     """Open one board and map every ``sqlite3.Error`` to :class:`KanbanError`.
 
@@ -1284,7 +1311,7 @@ def _query_open(
     unchanged.
     """
     try:
-        with _open(board, cfg, tmp_root=tmp_root) as read:
+        with _open(board, cfg, tmp_root=tmp_root, prefer=prefer) as read:
             yield read
     except KanbanError:
         raise

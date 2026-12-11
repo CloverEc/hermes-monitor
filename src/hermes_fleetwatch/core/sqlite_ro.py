@@ -132,7 +132,7 @@ def read_db(
     *,
     tmp_root: str | os.PathLike[str],
     copy_small_max_bytes: int = DEFAULT_COPY_SMALL_MAX_BYTES,
-    prefer: Literal["auto", "ro"] = "auto",
+    prefer: Literal["auto", "ro", "copy"] = "auto",
 ) -> SqliteRead:
     """Open ``path`` under the DESIGN §3.4 tier ladder.
 
@@ -145,7 +145,12 @@ def read_db(
             sidecar proves a live writer, and otherwise reads the private copy tier
             directly. It never opens read-write in place and never changes the
             no-write guarantee; a failed ``mode=ro`` attempt falls back to the
-            standard ladder.
+            standard ladder. ``"copy"`` (FM-32a.4.1 rework) never opens the live
+            file at all — not even a read-only handle, which SQLite may back with a
+            ``-shm`` it creates in the board directory — and serves the read from
+            the private copy of the db + ``-wal`` trio, so no sidecar appears next
+            to the caller's database. A file above ``copy_small_max_bytes`` is
+            ``unreachable`` / ``E_LOCK_ABSENT_RO_FAIL`` rather than copied.
 
     Returns:
         A :class:`SqliteRead`; use it as a context manager so temp files are removed.
@@ -175,6 +180,21 @@ def read_db(
     shm = _sidecar(db, "-shm")
     live_wal = _sidecar(db, "-wal").exists()
     first_ro_error: str | None = None
+    if prefer == "copy":
+        #: FM-32a.4.1: a read that must not touch the board directory at all. A
+        #: ``mode=ro`` handle on a WAL database is allowed to create the ``-shm``
+        #: sidecar itself, which is exactly what these callers promise not to do;
+        #: the copy tier copies db + ``-wal`` (and ``-shm`` when present) into a
+        #: private temp dir instead and opens only the copy.
+        if size > copy_small_max_bytes:
+            return _unreachable(
+                db,
+                "E_LOCK_ABSENT_RO_FAIL",
+                f"prefer=copy: file is {size} bytes (> {copy_small_max_bytes}); "
+                "refusing to copy a state.db-class file",
+                "copy",
+            )
+        return _copy_tier(db, root)
     if prefer == "ro":
         #: M3.2 (DESIGN §6.7.3): the kanban keyset reader wants one short direct read
         #: per page, not a per-page backup. A ``-wal`` sidecar is the measured proof

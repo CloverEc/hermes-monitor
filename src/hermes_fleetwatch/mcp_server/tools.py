@@ -872,7 +872,7 @@ def kanban_boards_document(
     stamp = _now(read_at)
     rows: list[dict[str, Any]] = []
     for ref in refs:
-        snapshot = read_board_snapshot(ref, cfg, tmp_root=tmp_root, read_at=stamp)
+        snapshot = read_board_snapshot(ref, cfg, tmp_root=tmp_root, read_at=stamp, prefer="copy")
         value = snapshot.get("value")
         payload = value if isinstance(value, dict) else {}
         identity = node_id(ref.home).get("value") or {}
@@ -914,6 +914,11 @@ def kanban_boards_document(
         worst = next(row for row in kept if row.get("state") == state)
         code = worst.get("code")
         reason = str(worst.get("reason") or "")
+    elif state == "empty" and refs:
+        # A non-empty allowlist whose boards were all read and are all empty: the
+        # reads happened, so the envelope reports that fact and each row keeps its
+        # own ``state="empty"``. Only a genuinely empty allowlist is "no board read".
+        state = "ok"
     elif state == "empty":
         reason = (
             "boards.include names no board, so no board was read "
@@ -1012,6 +1017,7 @@ def kanban_tasks_document(
             cfg=cfg,
             tmp_root=tmp_root,
             read_at=read_at,
+            prefer="copy",
         )
     except ValueError as exc:  # a caller-supplied argument the page cannot honour
         return envelope(
@@ -1075,10 +1081,11 @@ def kanban_tasks_document(
 
 
 def _kanban_forbidden(slug: str) -> dict[str, Any]:
-    """Refuse a board the allowlist does not name, without confirming it exists.
+    """Refuse a board that board policy does not allow, without confirming it exists.
 
-    The wording is identical for "no such directory" and "there is one but you may not
-    see it": the caller learns the scope rule, not the filesystem.
+    One wording covers "never named", "subtracted by ``boards.exclude``" and "there is
+    a directory of that name you may not see": the caller learns the scope rule, not
+    the filesystem and not which list did the subtraction.
     """
     return envelope(
         KANBAN_SIGNAL_TASKS,
@@ -1086,7 +1093,7 @@ def _kanban_forbidden(slug: str) -> dict[str, Any]:
         state="unreachable",
         code="E_FORBIDDEN",
         reason=(
-            f"board {slug!r} is not allowed by boards.include; only allowlisted boards are readable"
+            f"board {slug!r} is not allowed by board policy; only allowlisted boards are readable"
         ),
         source="",
     )

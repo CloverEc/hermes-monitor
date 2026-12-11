@@ -1216,6 +1216,41 @@ def _kanban(home: Home, slug: str, rows: list[tuple[Any, ...]] = ()) -> Path:
     return path
 
 
+def _wal_kanban(home: Home, slug: str, rows: list[tuple[Any, ...]] = ()) -> Path:
+    """A board with an uncheckpointed ``-wal`` and no ``-shm``, as a crashed writer leaves it.
+
+    The db + ``-wal`` are staged while a writer holds them; closing the writer removes
+    both sidecars, so they are put back afterwards. That leaves the directory in the one
+    state where a live ``mode=ro`` open creates a ``-shm`` — the sidecar the copy tier
+    must never create.
+    """
+    path = home.root / "kanban" / "boards" / slug / "kanban.db"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    stage = home.root / ".kanban-stage"
+    stage.mkdir()
+    con = sqlite3.connect(path)
+    try:
+        con.execute("PRAGMA journal_mode=WAL")
+        con.execute("PRAGMA wal_autocheckpoint=0")
+        con.executescript(KANBAN_SCHEMA)
+        con.executemany(
+            "INSERT INTO tasks (id, title, status, assignee, priority, created_by,"
+            " created_at, last_heartbeat_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            rows,
+        )
+        con.commit()
+        shutil.copy2(path, stage / "kanban.db")
+        shutil.copy2(path.with_name("kanban.db-wal"), stage / "kanban.db-wal")
+    finally:
+        con.close()
+    for name in ("kanban.db", "kanban.db-wal"):
+        shutil.copy2(stage / name, path.parent / name)
+    shutil.rmtree(stage)
+    assert (path.parent / "kanban.db-wal").exists()
+    assert not (path.parent / "kanban.db-shm").exists()
+    return path
+
+
 def _task(row: int, title: str | None = None, *, status: str = "running") -> tuple[Any, ...]:
     return (
         f"t{row}",
@@ -1457,3 +1492,69 @@ def test_boards_honours_exclude_over_include(home: Home, tmp_path: Path) -> None
     assert [board["board"] for board in payload["value"]["boards"]] == ["alpha"]
     _, tasks, _ = _call(cfg, "fleet_tasks", {"board": "beta"}, tmp_path)
     assert tasks["code"] == "E_FORBIDDEN"
+
+
+def test_boards_all_allowlisted_boards_empty_is_ok_not_empty(home: Home, tmp_path: Path) -> None:
+    """An allowlisted board that exists and holds no tasks is a row, not "no board read"."""
+    _kanban(home, "quiet")
+    cfg = _kanban_cfg(home, ["quiet"])
+    is_error, payload, _ = _call(cfg, "fleet_boards", {}, tmp_path)
+    assert is_error is False
+    assert payload["state"] == "ok"
+    assert payload["code"] is None
+    assert payload["reason"] == ""
+    value = payload["value"]
+    assert value["count"] == 1
+    assert value["allowlist"] == ["quiet"]
+    assert value["boards"][0]["board"] == "quiet"
+    assert value["boards"][0]["state"] == "empty"
+    assert "no board was read" not in payload["reason"]
+
+
+def test_boards_reads_a_wal_active_board_through_the_copy_tier(home: Home, tmp_path: Path) -> None:
+    """A live-WAL board is read from the private copy: tier=copy, no ``-shm`` created."""
+    path = _wal_kanban(home, "alpha", [_task(1)])
+    cfg = _kanban_cfg(home, ["alpha"])
+    is_error, payload, _ = _call(cfg, "fleet_boards", {}, tmp_path)
+    assert is_error is False
+    board = payload["value"]["boards"][0]
+    assert board["state"] == "ok"
+    assert board["tier"] == "copy"
+    assert board["task_count"] == 1
+    assert not (path.parent / "kanban.db-shm").exists()
+    assert (path.parent / "kanban.db-wal").exists()
+
+
+def test_tasks_reads_a_wal_active_board_through_the_copy_tier(home: Home, tmp_path: Path) -> None:
+    path = _wal_kanban(home, "alpha", [_task(1), _task(2)])
+    cfg = _kanban_cfg(home, ["alpha"])
+    is_error, payload, _ = _call(cfg, "fleet_tasks", {"board": "alpha"}, tmp_path)
+    assert is_error is False
+    assert payload["state"] == "ok"
+    assert payload["value"]["tier"] == "copy"
+    assert [row["id"] for row in payload["value"]["tasks"]] == ["t2", "t1"]
+    assert not (path.parent / "kanban.db-shm").exists()
+    assert (path.parent / "kanban.db-wal").exists()
+
+
+def test_excluded_and_unknown_boards_share_one_forbidden_wording(
+    home: Home, tmp_path: Path
+) -> None:
+    """``boards.exclude`` did the subtraction; the reason must not blame ``include``."""
+    _kanban(home, "beta", [_task(1)])
+    cfg = Config.from_mapping(
+        {
+            "homes": [str(home.root)],
+            "boards": {"include": ["alpha", "beta"], "exclude": ["beta"]},
+        }
+    )
+    _, excluded, _ = _call(cfg, "fleet_tasks", {"board": "beta"}, tmp_path)
+    _, unknown, _ = _call(cfg, "fleet_tasks", {"board": "never-known"}, tmp_path)
+    for payload in (excluded, unknown):
+        assert payload["state"] == "unreachable"
+        assert payload["code"] == "E_FORBIDDEN"
+        assert "board policy" in payload["reason"]
+        assert "boards.include" not in payload["reason"]
+    assert excluded["reason"].replace("'beta'", "'X'") == unknown["reason"].replace(
+        "'never-known'", "'X'"
+    )
