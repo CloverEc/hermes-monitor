@@ -25,6 +25,18 @@ belongs to the entry that changed it; earlier, still-correct counts stay as reco
   1615-character clip and expose `payload_chars`/`payload_truncated`. The new `kanban`
   config keys are validated (`>= 1`) and documented. No MCP tool surface changes yet.
 
+- **PEM private-key redaction; comment-body budget bounded above (issue #19).**
+  `core.redact.redact_text` masks a whole PEM private-key block — `-----BEGIN … PRIVATE
+  KEY-----` through the matching END line, any RSA/EC/DSA/ENCRYPTED/OPENSSH/plain label —
+  to `[REDACTED:PEM]` before the single-token rules; an unterminated BEGIN masks through
+  the end of the string (fail-closed), so truncated evidence cannot leak key material.
+  Comment bodies and event payloads are redacted before their character caps, so slicing
+  can never expose a fragment. `kanban.comment_body_budget_bytes` is clamped down to 1 MiB
+  at load time (schema `maximum` plus docs), and the default-mode `body_chars`/`has_body`
+  fields are documented as post-redaction metadata, not body text. Tests: 1035 passed
+  (at 2ac4e01), adding all PEM label variants plus unterminated, nested-object and
+  idempotence cases, the comment-body cap path, and the budget clamp.
+
 - **M1a — core engine.** A read-only, stdlib-only engine that every surface shares:
   - `core.sqlite_ro` — DESIGN §3.4 tier engine. Prefers a consistent
     `Connection.backup()` snapshot when a live `-shm` proves the DB is open; otherwise
