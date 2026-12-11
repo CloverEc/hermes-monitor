@@ -362,19 +362,47 @@ class SessionsCfg:
 
 @dataclass(frozen=True)
 class KanbanCfg:
-    """Dedicated kanban read API switch (DESIGN §6.7.5, M3.2).
+    """Dedicated kanban read API switch and budgets (DESIGN §6.7.5, M3.2).
 
-    Only the feature switch is parsed in FM-32a.2; the page-size and character budgets
-    are constants on :mod:`hermes_fleetwatch.core.kanban_ro` until the tool layer
-    (FM-32a.3/4) wires them. ``enabled=True`` by default is the approved S5 decision:
-    the family ships advertised, and ``false`` makes every call answer
-    ``unknown``/``E_KANBAN_DISABLED`` instead of hiding the capability.
+    ``enabled=True`` by default is the approved S5 decision: the family ships advertised,
+    and ``false`` makes every call answer ``unknown``/``E_KANBAN_DISABLED`` instead of
+    hiding the capability.
+
+    Comment bodies are **opt-in**: ``include_comment_body=False`` is the default, so a
+    comment page carries ``body_chars``/``has_body`` but never the text unless the caller
+    asks for it. When bodies are requested, at most ``comment_body_budget_bytes`` characters
+    of (redacted, per-comment-capped) body text are returned per call and each body is
+    capped at ``max_comment_chars``. ``comment_page_limit`` is the default page size for
+    comment listing; an explicit ``limit`` argument is still honoured (up to the module
+    hard ceiling). The budget does *not* need to be at least ``max_comment_chars``: a single
+    body larger than the whole budget is delivered whole (never partially) and the page
+    stops after it, so callers always make progress.
     """
 
     enabled: bool = True
+    include_comment_body: bool = False
+    comment_page_limit: int = 20
+    comment_body_budget_bytes: int = 32768
+    max_comment_chars: int = 4000
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.enabled, bool):
+            raise ConfigError("$.kanban.enabled must be a boolean")
+        if not isinstance(self.include_comment_body, bool):
+            raise ConfigError("$.kanban.include_comment_body must be a boolean")
+        for name in ("comment_page_limit", "comment_body_budget_bytes", "max_comment_chars"):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+                raise ConfigError(f"$.kanban.{name} must be >= 1")
 
     def to_dict(self) -> dict[str, Any]:
-        return {"enabled": self.enabled}
+        return {
+            "enabled": self.enabled,
+            "include_comment_body": self.include_comment_body,
+            "comment_page_limit": self.comment_page_limit,
+            "comment_body_budget_bytes": self.comment_body_budget_bytes,
+            "max_comment_chars": self.max_comment_chars,
+        }
 
 
 @dataclass(frozen=True)
@@ -543,7 +571,13 @@ _SESSIONS_KEYS: Final = (
     "max_message_chars",
     "response_budget_bytes",
 )
-_KANBAN_KEYS: Final = ("enabled",)
+_KANBAN_KEYS: Final = (
+    "enabled",
+    "include_comment_body",
+    "comment_page_limit",
+    "comment_body_budget_bytes",
+    "max_comment_chars",
+)
 _SECTION_KEYS: Final = {
     "boards": _BOARD_KEYS,
     "poll": _POLL_KEYS,

@@ -57,12 +57,14 @@ from pathlib import Path
 from typing import Any, Final, Literal
 
 from . import ERROR_STATES, envelope
-from .config import Config, literal_board_slugs
+from .config import Config, KanbanCfg, literal_board_slugs
 from .redact import redact_text
 from .sqlite_ro import read_db
 
 __all__ = [
     "BoardRef",
+    "COMMENT_BODY_BUDGET_BYTES",
+    "COMMENT_PAGE_LIMIT",
     "CURSOR_VERSION",
     "DEFAULT_LIMIT",
     "KANBAN_SIGNAL_BOARD",
@@ -92,10 +94,20 @@ _CURSOR_MAX_CHARS: Final = 4096
 DEFAULT_LIMIT: Final = 50
 MAX_LIMIT: Final = 500
 
+#: Page/budget defaults live on :class:`~hermes_fleetwatch.core.config.KanbanCfg` and are
+#: derived **here, once**, so a function called without a ``cfg`` can never drift from the
+#: dataclass defaults (pinned by ``test_module_defaults_derive_from_kanban_cfg``).
+_KANBAN_DEFAULTS: Final = KanbanCfg()
+
+#: Default page size for comment listing when the caller passes no ``limit``.
+COMMENT_PAGE_LIMIT: Final = _KANBAN_DEFAULTS.comment_page_limit
+#: Per-call ceiling on returned (redacted, per-comment-capped) comment body characters.
+COMMENT_BODY_BUDGET_BYTES: Final = _KANBAN_DEFAULTS.comment_body_budget_bytes
+
 #: Real rows exceed these caps (fact sheet: titles ≤ 250 chars, comment bodies ≤ 8790,
 #: event payloads ≤ 1615), so truncation is exercised by live data, not hypothetical.
 MAX_TITLE_CHARS: Final = 250
-MAX_COMMENT_CHARS: Final = 4000
+MAX_COMMENT_CHARS: Final = _KANBAN_DEFAULTS.max_comment_chars
 MAX_EVENT_PAYLOAD_CHARS: Final = 1615
 
 #: Observed vocabulary (fact sheet §2). ``status`` is open, so an unlisted value is
@@ -196,6 +208,11 @@ class Page:
     next_cursor: str | None
     has_more: bool
     truncated_reason: str | None
+    #: Machine token for a *budget* stop, not a per-field clip. Set to
+    #: ``E_KANBAN_LIMIT_TRUNCATED`` (registered in ``core.__init__`` with state ``ok``;
+    #: DESIGN §6.7.5) when the per-call byte budget ended the page; the tool layer
+    #: (FM-32a.4) maps it onto the envelope ``code``. Never invents a new code.
+    limit_code: str | None = None
     revision: dict[str, Any] = field(default_factory=dict)
     tier: str = ""
     read_at: int = 0
@@ -489,7 +506,7 @@ def fetch_task(
     board: BoardRef,
     task_id: str,
     *,
-    max_chars: int = MAX_COMMENT_CHARS,
+    max_chars: int | None = None,
     cfg: Config | None = None,
     tmp_root: str | Path | None = None,
 ) -> dict[str, Any] | None:
@@ -498,11 +515,15 @@ def fetch_task(
     Returns ``None`` when the task does not exist; that is a successful zero-row read
     and the tool layer maps it to ``empty``, never to ``unreachable``. Text is
     redacted first, then clipped; ``title_truncated``/``body_truncated`` are true only
-    when clipping happened. Lengths are the original character counts.
+    when clipping happened. Lengths are the original character counts. ``max_chars``
+    defaults to the configured ``kanban.max_comment_chars`` (4000).
     """
     if not isinstance(task_id, str) or not task_id:
         raise ValueError("task_id must be a non-empty string")
-    cap = _positive_int(max_chars, "max_chars")
+    cap = _positive_int(
+        _kanban_settings(cfg).max_comment_chars if max_chars is None else max_chars,
+        "max_chars",
+    )
     with _query_open(board, cfg, tmp_root=tmp_root, action="fetch task") as read:
         columns = _require_schema(read.conn, "tasks", _REQUIRED_SCHEMA["tasks"])
         available = set(columns)
@@ -557,8 +578,9 @@ def list_events(
     """Return one page of a task's events, newest first (keyset by ``id DESC``).
 
     ``payload`` is JSON-decoded when possible. A malformed payload is kept as the raw
-    string with ``payload_json=False``; it never fails the page. Payloads longer than
-    the measured 1615-character maximum are clipped and flagged.
+    string with ``payload_json=False``; it never fails the page. Payload text is
+    redacted, then clipped to the measured 1615-character maximum with
+    ``payload_truncated`` and the post-redaction original ``payload_chars``.
     """
     if board is None:
         raise ValueError("board is required")
@@ -567,17 +589,21 @@ def list_events(
         task=task,
         table="task_events",
         kind="events",
-        limit=limit,
+        page_size=_validate_limit(limit),
         cursor=cursor,
         cfg=cfg,
         tmp_root=tmp_root,
+        include_body=False,
+        body_budget=None,
+        max_comment_chars=_kanban_settings(cfg).max_comment_chars,
     )
 
 
 def list_comments(
     task: str,
     *,
-    limit: int = DEFAULT_LIMIT,
+    limit: int | None = None,
+    include_body: bool | None = None,
     cursor: str | None = None,
     board: BoardRef | None = None,
     cfg: Config | None = None,
@@ -585,21 +611,47 @@ def list_comments(
 ) -> Page:
     """Return one page of a task's comments, newest first (keyset by ``id DESC``).
 
-    ``author`` is a free-text profile slug and is passed through; ``body`` is redacted
-    and clipped to :data:`MAX_COMMENT_CHARS`, with ``body_truncated`` and the original
-    ``body_chars`` emitted alongside.
+    Bodies are **opt-in**. With ``include_body`` unset/false (the default, and the
+    ``kanban.include_comment_body`` config value when unset) each row carries ``id``,
+    ``task_id``, ``author``, ``created_at``, ``body_chars`` (post-redaction length) and
+    ``has_body`` — and no ``body`` key at all.
+
+    With ``include_body=True`` each ``body`` is redacted, capped at
+    ``kanban.max_comment_chars`` (4000), and flagged with ``body_truncated``. The page
+    also stops once the returned body text would exceed
+    ``kanban.comment_body_budget_bytes`` (32768) characters: the offending row and every
+    later row are omitted (bodies are never partial), ``has_more`` stays true,
+    ``next_cursor`` anchors the last **delivered** row, ``truncated_reason`` gains the
+    ``body_bytes`` token and ``Page.limit_code`` is ``E_KANBAN_LIMIT_TRUNCATED``. A single
+    body larger than the whole budget is delivered whole so pagination always advances.
+
+    ``limit`` is the page size; when omitted it is ``kanban.comment_page_limit`` (20,
+    clamped to the hard :data:`MAX_LIMIT`). An explicit ``limit`` is honoured.
     """
     if board is None:
         raise ValueError("board is required")
+    settings = _kanban_settings(cfg)
+    if include_body is None:
+        include_body = settings.include_comment_body
+    if not isinstance(include_body, bool):
+        raise ValueError("include_body must be a boolean")
+    page_size = (
+        _validate_limit(min(settings.comment_page_limit, MAX_LIMIT))
+        if limit is None
+        else _validate_limit(limit)
+    )
     return _list_child_rows(
         board,
         task=task,
         table="task_comments",
         kind="comments",
-        limit=limit,
+        page_size=page_size,
         cursor=cursor,
         cfg=cfg,
         tmp_root=tmp_root,
+        include_body=include_body,
+        body_budget=settings.comment_body_budget_bytes,
+        max_comment_chars=settings.max_comment_chars,
     )
 
 
@@ -609,14 +661,17 @@ def _list_child_rows(
     task: str,
     table: Literal["task_events", "task_comments"],
     kind: Literal["events", "comments"],
-    limit: int,
+    page_size: int,
     cursor: str | None,
     cfg: Config | None,
     tmp_root: str | Path | None,
+    include_body: bool,
+    body_budget: int | None,
+    max_comment_chars: int,
 ) -> Page:
     if not isinstance(task, str) or not task:
         raise ValueError("task must be a non-empty task id")
-    page_size = _validate_limit(limit)
+    budget_hit = False
     filters = {
         "kind": kind,
         "home": board.home,
@@ -661,8 +716,32 @@ def _list_child_rows(
         rows = (
             [_event_row(dict(zip(names, raw, strict=False))) for raw in delivered]
             if kind == "events"
-            else [_comment_row(dict(zip(names, raw, strict=False))) for raw in delivered]
+            else [
+                _comment_row(
+                    dict(zip(names, raw, strict=False)),
+                    include_body=include_body,
+                    max_chars=max_comment_chars,
+                )
+                for raw in delivered
+            ]
         )
+        if kind == "comments" and include_body and body_budget is not None:
+            # Byte budget: spend on post-redaction, post-cap body characters. Always keep
+            # the first row — a body bigger than the whole budget is delivered whole (never
+            # partial) so the cursor can advance; every later row that would overshoot is
+            # omitted, not clipped.
+            kept: list[dict[str, Any]] = []
+            spent = 0
+            for row in rows:
+                cost = len(row.get("body") or "")
+                if kept and spent + cost > body_budget:
+                    budget_hit = True
+                    break
+                kept.append(row)
+                spent += cost
+            rows = kept
+            if budget_hit:
+                has_more = True
         next_cursor = None
         if has_more and rows:
             next_cursor = _encode_cursor(
@@ -678,6 +757,8 @@ def _list_child_rows(
         stamp = _now(None)
 
     clipped = sorted({field for row in rows for field in row.get("_clipped", ())})
+    if budget_hit:
+        clipped = sorted({*clipped, "body_bytes"})
     for row in rows:
         row.pop("_clipped", None)
     return Page(
@@ -685,6 +766,7 @@ def _list_child_rows(
         next_cursor=next_cursor,
         has_more=has_more,
         truncated_reason=",".join(clipped) if clipped else None,
+        limit_code="E_KANBAN_LIMIT_TRUNCATED" if budget_hit else None,
         revision=revision,
         tier=tier,
         read_at=stamp,
@@ -717,10 +799,12 @@ def _event_row(raw: dict[str, Any]) -> dict[str, Any]:
     clipped: list[str] = []
     parsed: Any = None
     is_json = False
+    original = 0
     if payload is None:
         payload_text: str | None = None
     else:
-        payload_text = str(payload)
+        payload_text = redact_text(str(payload))
+        original = len(payload_text)
         if len(payload_text) > MAX_EVENT_PAYLOAD_CHARS:
             payload_text = payload_text[:MAX_EVENT_PAYLOAD_CHARS]
             clipped.append("payload")
@@ -738,32 +822,36 @@ def _event_row(raw: dict[str, Any]) -> dict[str, Any]:
         "payload_present": payload is not None,
         "payload_json": is_json,
         "payload": parsed,
+        "payload_chars": original,
+        "payload_truncated": "payload" in clipped,
         "_clipped": clipped,
     }
 
 
-def _comment_row(raw: dict[str, Any]) -> dict[str, Any]:
+def _comment_row(raw: dict[str, Any], *, include_body: bool, max_chars: int) -> dict[str, Any]:
     clipped: list[str] = []
     body = raw.get("body")
     original = 0
+    text: str | None = None
     if body is not None:
         text = redact_text(str(body))
         original = len(text)
-        if len(text) > MAX_COMMENT_CHARS:
-            text = text[:MAX_COMMENT_CHARS]
+        if include_body and len(text) > max_chars:
+            text = text[:max_chars]
             clipped.append("body")
-    else:
-        text = None
-    return {
+    row: dict[str, Any] = {
         "id": raw.get("id"),
         "task_id": raw.get("task_id"),
         "author": raw.get("author"),
-        "body": text,
-        "body_chars": original,
-        "body_truncated": "body" in clipped,
         "created_at": raw.get("created_at"),
-        "_clipped": clipped,
+        "body_chars": original,
+        "has_body": bool(text),
     }
+    if include_body:
+        row["body"] = text
+        row["body_truncated"] = "body" in clipped
+    row["_clipped"] = clipped
+    return row
 
 
 # ---------------------------------------------------------------------------
@@ -1086,7 +1174,13 @@ def _normalize_status(value: Any) -> str | None:
     return text or None
 
 
+def _kanban_settings(cfg: Config | None) -> KanbanCfg:
+    """The effective kanban budgets: ``cfg.kanban``, or the dataclass defaults."""
+    return cfg.kanban if cfg is not None else _KANBAN_DEFAULTS
+
+
 def _int_or_zero(value: Any) -> int:
+    """Coerce a SQLite integer-or-None to ``int`` for length fields."""
     if value is None or isinstance(value, bool):
         return 0
     try:

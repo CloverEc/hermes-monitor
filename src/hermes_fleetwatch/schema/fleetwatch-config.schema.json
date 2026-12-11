@@ -370,13 +370,36 @@
     },
     "kanban": {
       "type": "object",
-      "description": "Dedicated kanban read API (DESIGN \u00a76.7). Board visibility is still boards.include; this block only switches the tool family.",
+      "description": "Dedicated kanban read API (DESIGN \u00a76.7). Board visibility is still boards.include; this block switches the tool family and bounds comment bodies.",
       "additionalProperties": false,
       "properties": {
         "enabled": {
           "type": "boolean",
           "description": "Feature switch for the dedicated kanban read tools; true ships them advertised, false makes every kanban call answer unknown/E_KANBAN_DISABLED.",
           "default": true
+        },
+        "include_comment_body": {
+          "type": "boolean",
+          "description": "Return comment body text by default when a call omits include_body; false keeps rows to body_chars/has_body only.",
+          "default": false
+        },
+        "comment_page_limit": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Default page size for comment listing; an explicit limit argument is honoured up to the hard 500 cap.",
+          "default": 20
+        },
+        "comment_body_budget_bytes": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Per-call ceiling on returned comment body characters after redaction and clipping; exhaustion omits later rows and sets body_bytes in truncated_reason.",
+          "default": 32768
+        },
+        "max_comment_chars": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Per-comment (and task title/body) character cap applied after redaction.",
+          "default": 4000
         }
       }
     }

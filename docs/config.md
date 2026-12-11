@@ -68,7 +68,13 @@ Copy-paste this and edit what you need; every value shown is the built-in defaul
     "max_message_chars": 4000,
     "response_budget_bytes": 65536
   },
-  "kanban": { "enabled": true }
+  "kanban": {
+    "enabled": true,
+    "include_comment_body": false,
+    "comment_page_limit": 20,
+    "comment_body_budget_bytes": 32768,
+    "max_comment_chars": 4000
+  }
 }
 ```
 
@@ -211,6 +217,13 @@ still decides which boards exist for them, and an empty list means no board is r
 | key | type | default | meaning |
 | --- | --- | --- | --- |
 | `kanban.enabled` | boolean | `true` | Feature switch for the dedicated kanban read tools (M3.2). `true` ships them advertised; `false` makes every kanban call answer `unknown`/`E_KANBAN_DISABLED` instead of hiding the tool. Board visibility is always `boards.include`. |
+| `kanban.include_comment_body` | boolean | `false` | Whether comment listing returns body text when the call does not say otherwise. Off by default: comment rows carry `body_chars` and `has_body` but no `body`. An explicit `include_body` argument overrides this per call. |
+| `kanban.comment_page_limit` | integer (`>= 1`) | `20` | Default page size for comment listing (the generic page default is 50). An explicit `limit` argument is honoured (up to the hard 500 cap); the body budget still applies. Values above 500 are clamped for the default page size. |
+| `kanban.comment_body_budget_bytes` | integer (`>= 1`) | `32768` | Per-call ceiling on the total returned comment body characters (after redaction and `max_comment_chars` clipping) when bodies are requested. On exhaustion the rest of the page is omitted, `has_more` stays true, `next_cursor` anchors the last delivered row and `truncated_reason` contains `body_bytes`. It does **not** need to be at least `max_comment_chars`: one body larger than the whole budget is returned whole (never partially) so pagination always advances. |
+| `kanban.max_comment_chars` | integer (`>= 1`) | `4000` | Per-comment cap (and task title/body cap) after redaction. A clipped body keeps its post-redaction original length in `body_chars` and sets `body_truncated`. |
+
+Every integer must be at least 1; unknown `kanban` keys are rejected with a `ConfigError`
+naming the offending path (for example `$.kanban.comment_page_limit must be >= 1`).
 
 The dedicated kanban API resolves **literal** board slugs only. `boards.include` entries
 used by that API must match `[a-z0-9][a-z0-9._-]{0,63}`; fnmatch patterns, absolute

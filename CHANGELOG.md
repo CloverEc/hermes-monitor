@@ -14,6 +14,17 @@ belongs to the entry that changed it; earlier, still-correct counts stay as reco
 
 ### Added
 
+- **M3.2 — kanban comment bodies are opt-in, budgeted and redacted (FM-32a.3).**
+  `core.kanban_ro.list_comments` now returns `body_chars`/`has_body` only by default;
+  `include_body=True` (or `kanban.include_comment_body`) adds a redacted body capped at
+  `kanban.max_comment_chars`. When bodies are requested a page stops before exceeding
+  `kanban.comment_body_budget_bytes`, keeping `has_more`, anchoring `next_cursor` at the
+  last delivered row, adding `body_bytes` to `truncated_reason` and setting
+  `Page.limit_code=E_KANBAN_LIMIT_TRUNCATED`. Comment pages default to
+  `kanban.comment_page_limit` (20). Event payloads are redacted before their existing
+  1615-character clip and expose `payload_chars`/`payload_truncated`. The new `kanban`
+  config keys are validated (`>= 1`) and documented. No MCP tool surface changes yet.
+
 - **M1a — core engine.** A read-only, stdlib-only engine that every surface shares:
   - `core.sqlite_ro` — DESIGN §3.4 tier engine. Prefers a consistent
     `Connection.backup()` snapshot when a live `-shm` proves the DB is open; otherwise
