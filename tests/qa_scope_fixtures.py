@@ -493,7 +493,9 @@ def plant_q1b_channels(home: Path, *, now: int | None = None) -> Path:
     Four leaks, all synthetic:
 
     * a ``task_workspaces`` row on the *allowed* board whose ``workspace_path`` points into
-      ``profiles/qa-profile-nx/…`` (C4 evidence path);
+      ``profiles/qa-profile-nx/…`` (C4 evidence path), plus the same literal path spelled
+      inside the allowed profile's own session title, session message and a board task
+      title (C4 must scrub session-shaped payloads too);
     * a gateway heartbeat row with ``profile`` NULL but ``backend_id`` spelling ``NX`` and a
       legacy flat ``gateway_state.json`` platform key that names ``NX`` (C4 drops);
     * a comment authored by ``NX`` on ``qaT1`` (already planted) plus a task whose body
@@ -505,6 +507,11 @@ def plant_q1b_channels(home: Path, *, now: int | None = None) -> Path:
     board_db = home / "kanban" / "boards" / ALPHA / "kanban.db"
     hidden_ws = home / "profiles" / NX / "workspace" / "repo"
     hidden_ws.mkdir(parents=True, exist_ok=True)
+    # A literal denied path planted in *allowed-profile* content (session title/message,
+    # board task title).  The tool boundary must placeholder it exactly like the disk path
+    # above — the C4 redactor is content-agnostic.  This is a non-filesystem path on
+    # purpose: the leak is a string in a field, not a file that has to exist.
+    denied_path = f"/srv/h1/profiles/{NX}/workspace/repo"
 
     conn = sqlite3.connect(board_db)
     conn.row_factory = sqlite3.Row
@@ -536,8 +543,20 @@ def plant_q1b_channels(home: Path, *, now: int | None = None) -> Path:
                 "created_by": LIVE,
                 "created_at": stamp - 70,
             },
+            {
+                # The absent-body control for the denied-only body on qaT4: same created_at,
+                # so ``updated_at``/``revision`` match and the two detail payloads are
+                # structurally identical apart from id/title.
+                "id": "qaT6",
+                "title": "handoff note with no body",
+                "assignee": LIVE,
+                "status": "todo",
+                "created_by": LIVE,
+                "created_at": stamp - 80,
+            },
         ],
     )
+    conn.execute("UPDATE tasks SET title = title || ? WHERE id = 'qaT2'", (f" {denied_path}",))
     _insert(
         conn,
         "task_comments",
@@ -558,6 +577,18 @@ def plant_q1b_channels(home: Path, *, now: int | None = None) -> Path:
     )
     conn.commit()
     conn.close()
+
+    # Allowed profile's own session title + message carry the same literal denied path.
+    live_state = sqlite3.connect(home / "profiles" / LIVE / "state.db")
+    live_state.execute(
+        "UPDATE sessions SET title = title || ? WHERE id = 'qaS1'", (f" {denied_path}",)
+    )
+    live_state.execute(
+        "UPDATE messages SET content = content || ? WHERE session_id = 'qaS1'",
+        (f" {denied_path}",),
+    )
+    live_state.commit()
+    live_state.close()
 
     state = sqlite3.connect(home / "state.db")
     state.row_factory = sqlite3.Row

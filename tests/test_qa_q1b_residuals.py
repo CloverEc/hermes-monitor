@@ -118,6 +118,35 @@ def test_scrub_paths_rewrites_only_denied_segments() -> None:
     assert gate.scrub_paths(f"{NX} is mentioned", denied) == f"{NX} is mentioned"
 
 
+def test_scrub_paths_handles_every_json_terminator() -> None:
+    """A path can end at a quote, comma, sentence period, EOL or before ``/sub``.
+
+    The old ``(?=/|$)`` lookahead only saw a slash or end-of-string, so a path serialised
+    into JSON (``"…/profiles/qa-profile-nx"``) or prose (``…/qa-profile-nx.``) leaked the
+    bare last segment.  A longer name that merely *starts* with the denied one must not be
+    rewritten (prefix safety).
+    """
+    gate = ProfileGate(frozenset({LIVE}))
+    denied = frozenset({NX})
+    redacted = "/srv/profiles/<redacted>"
+    # JSON string values end at the closing quote, or a comma before the next field.
+    assert gate.scrub_paths(f'{{"path": "/srv/profiles/{NX}"}}', denied) == (
+        f'{{"path": "{redacted}"}}'
+    )
+    assert gate.scrub_paths(f"[/srv/profiles/{NX}, x]", denied) == f"[{redacted}, x]"
+    # Sentence punctuation directly after the segment.
+    assert gate.scrub_paths(f"see /srv/profiles/{NX}.", denied) == (f"see {redacted}.")
+    # End of string exactly.
+    assert gate.scrub_paths(f"/srv/profiles/{NX}", denied) == redacted
+    # A real sub-path still scrubs just the segment, tail preserved.
+    assert gate.scrub_paths(f"/srv/profiles/{NX}/sub/file", denied) == (f"{redacted}/sub/file")
+    # Prefix safety: ``qa-profile-nxyz`` is a different (allowed-shaped) name, not NX.
+    assert (
+        gate.scrub_paths(f"/srv/profiles/{NX}yz/workspace", denied)
+        == f"/srv/profiles/{NX}yz/workspace"
+    )
+
+
 def test_boundary_redactor_scrubs_denied_paths_in_any_payload() -> None:
     """Every emitted string flows through one helper at the tool boundary."""
     redact = _BoundaryRedactor(denied=[NX])
@@ -130,6 +159,36 @@ def test_boundary_redactor_scrubs_denied_paths_in_any_payload() -> None:
     assert NX not in text
     assert text.count("profiles/<redacted>/") == 2
     assert f"/h/profiles/{LIVE}/workspace" in text
+
+
+def test_session_tools_scrub_a_denied_path_in_allowed_content(cfg: Config, tmp_path: Path) -> None:
+    """F-1: session-shaped payloads go through the C4 redactor like every other tool.
+
+    The allowed profile's own session title, message and a board task title carry the
+    literal ``/srv/h1/profiles/qa-profile-nx/workspace/repo``.  ``fleet_sessions``,
+    ``fleet_session_messages``, ``fleet_session_search`` and ``fleet_session_relations``
+    previously returned it verbatim (the builders handed back ``api.*()`` untouched); each
+    must now emit ``profiles/<redacted>/`` and keep the allowed content intact.
+    """
+    calls = {
+        "fleet_sessions": {"profile": LIVE},
+        "fleet_session_messages": {"profile": LIVE, "session": "qaS1"},
+        "fleet_session_search": {"profile": LIVE, "query": "QA001"},
+        "fleet_session_relations": {"profile": LIVE, "session": "qaS1"},
+    }
+    denied_path = f"/srv/h1/profiles/{NX}/workspace/repo"
+    for name, arguments in calls.items():
+        is_error, payload, text = _call(cfg, name, arguments, tmp_path)
+        assert is_error is False, name
+        # The raw token may appear only as the placeholder the boundary writes.
+        assert NX not in text, f"{name}: denied profile name leaked verbatim"
+        assert denied_path not in text, f"{name}: denied path leaked verbatim"
+        assert "profiles/<redacted>/workspace/repo" in text, (
+            f"{name}: the redactor never ran over this payload"
+        )
+        # Positive control: the allowed sentinel is still there.
+        assert "QA001-SENTINEL-LIVE" in text, name
+        _assert_quiet(text, where=f"F-1:{name}")
 
 
 def test_findings_evidence_never_carries_a_denied_workspace_path(
@@ -207,6 +266,9 @@ def test_comment_rows_fail_closed_for_a_hidden_author(cfg: Config, tmp_path: Pat
     assert row["body"] is None
     assert row["body_truncated"] is False
     assert value["total"] == 2, "hidden-authored comments are excluded from the total"
+    assert value["count"] == value["total"] == 2, (
+        "count must report visible rows, not the raw page incl. hidden placeholders"
+    )
     assert len([r for r in value["comments"] if r["author"] is not None]) == 2
 
 
@@ -281,22 +343,65 @@ def test_comments_document_stays_inside_the_65536_byte_guard(
     _assert_quiet(text, where="comments-budget")
 
 
-def test_task_detail_withholds_a_body_that_names_only_denied_subjects(
-    cfg: Config, tmp_path: Path
+def test_task_detail_denied_only_body_collapses_to_absent(
+    cfg: Config, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """``include_body`` cannot resurrect an unattributable body — and says so."""
-    is_error, payload, text = _call(
-        cfg, "fleet_task_detail", {"board": ALPHA, "task_id": "qaT4"}, tmp_path
+    """F-2: a denied-only body is *structurally identical* to an absent body.
+
+    The hide is owner-approved (2026-12-13), but publishing ``body_omitted: true`` /
+    ``body_chars: null`` made "hidden body exists" distinguishable from "no body".  qaT4
+    (body names only NX) and qaT6 (no body at all) must now differ only in id/title —
+    never in a marker, a char count or a reason clause.  The clock is pinned so the two
+    envelopes compare strictly.
+    """
+    from hermes_fleetwatch.mcp_server import tools as tools_mod
+
+    pinned = int(time.time())  # one instant for both calls: ``read_at`` must not tick
+    monkeypatch.setattr(tools_mod, "_now", lambda read_at=None: pinned)
+
+    denied = _call(cfg, "fleet_task_detail", {"board": ALPHA, "task_id": "qaT4"}, tmp_path)
+    absent = _call(cfg, "fleet_task_detail", {"board": ALPHA, "task_id": "qaT6"}, tmp_path)
+    assert denied[0] is absent[0] is False
+    _assert_quiet(denied[2], where="F-2:denied-body")
+    _assert_quiet(absent[2], where="F-2:absent-body")
+
+    def comparable(payload: dict[str, Any]) -> dict[str, Any]:
+        """The whole payload minus the two fields that legitimately name the task."""
+        value = {k: v for k, v in payload["value"].items() if k != "task_id"}
+        task = {
+            k: v
+            for k, v in payload["value"]["task"].items()
+            if k not in ("id", "title", "title_chars")
+        }
+        value["task"] = task
+        return {**{k: v for k, v in payload.items() if k != "value"}, "value": value}
+
+    assert comparable(denied[1]) == comparable(absent[1])
+
+    for label, payload in (("denied", denied[1]), ("absent", absent[1])):
+        task = payload["value"]["task"]
+        assert task["body"] is None, label
+        assert task["body_chars"] == 0, label
+        assert task["has_body"] is False, label
+        assert task["body_truncated"] is False, label
+        # No oracle marker anywhere — not on the task, not on the document.
+        assert "body_omitted" not in task, label
+        assert "body_omitted" not in payload["value"], label
+        assert "outside the allowlist" not in payload["reason"], label
+
+
+def test_task_detail_keeps_an_allowed_body(cfg: Config, tmp_path: Path) -> None:
+    """Positive control: the collapse is not a blanket body hide."""
+    is_error, payload, _text = _call(
+        cfg, "fleet_task_detail", {"board": ALPHA, "task_id": "qaT1"}, tmp_path
     )
     assert is_error is False
-    _assert_quiet(text, where="detail-denied-body")
     task = payload["value"]["task"]
-    assert task["body"] is None
-    assert task["body_chars"] is None
-    assert task["has_body"] is False
-    assert task["body_truncated"] is False
-    assert payload["value"]["body_omitted"] is True
-    assert "outside the allowlist" in payload["reason"]
+    assert task["body"] is not None
+    assert task["has_body"] is True
+    assert task["body_chars"] == len(task["body"])
+    assert "body_omitted" not in payload["value"]
+    assert "body_omitted" not in task
 
 
 def test_task_detail_keeps_a_mixed_body_under_the_existing_permission(
@@ -311,6 +416,7 @@ def test_task_detail_keeps_a_mixed_body_under_the_existing_permission(
     assert task["body"] is not None
     assert task["has_body"] is True
     assert task["body_chars"] == len(task["body"])
+    assert "body_omitted" not in payload["value"]
     # Honest documentation of the residual: mixed free text may still carry the name.
     assert NX in text
 

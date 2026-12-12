@@ -95,7 +95,12 @@ _ATTRIBUTION_RE = re.compile(rf"profile[\"']?\s*[=:]\s*[\"']?({_NAME_CHARS})", r
 #: ``profiles/<name>/`` evidence paths embedded in text — with or without a trailing
 #: separator, so a path that ends the string is scrubbed too.
 _PATH_RE = re.compile(rf"profiles/({_NAME_CHARS})/")
-_PATH_END_RE = re.compile(rf"profiles/({_NAME_CHARS})(?=/|$)")
+#: The same segment when it is not followed by ``/`` — a path can end at the end of the
+#: string, before ``/sub``, or against JSON/sentence punctuation (``"``, ``,``, ``.``,
+#: whitespace).  ``(?<!\.)`` keeps a trailing sentence period out of the captured name, and
+#: ``\.(?=[A-Za-z0-9])`` still lets a dotted name (``qa-profile-nx.sub``) stay intact.  A
+#: name that merely *starts* with the denied one (``qa-profile-nxyz``) is never rewritten.
+_PATH_END_RE = re.compile(rf"profiles/({_NAME_CHARS})(?<!\.)(?![A-Za-z0-9_-]|\.(?=[A-Za-z0-9]))")
 
 #: Replacement for a denied profile's name inside an emitted path.  Not a legal profile
 #: name (``<`` and ``>`` are outside ``_NAME_CHARS``), so it cannot collide with one.

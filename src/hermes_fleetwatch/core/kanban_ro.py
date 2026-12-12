@@ -373,9 +373,6 @@ class TaskDetail:
     revision: dict[str, Any]
     tier: str
     read_at: int
-    #: True when the body was withheld because its only named subjects are hidden
-    #: profiles (Q1b C3), not because the byte guard dropped an excerpt.
-    body_withheld: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -2041,7 +2038,6 @@ def read_task_detail(
     ) as read:
         available = set(_require_schema(read.conn, "tasks", _REQUIRED_SCHEMA["tasks"]))
         scope = _denied_scope(cfg, board)
-        body_withheld = False
         select_parts = [
             name if name in available else f"NULL AS {name}" for name in _TASK_LIST_COLUMNS
         ]
@@ -2071,11 +2067,12 @@ def read_task_detail(
             text = redact_text(str(value))
             if name == "body" and scope is not None and scope[0].names_only_denied(text, scope[1]):
                 # A body whose only named subjects are hidden profiles is unattributable:
-                # even an excerpt or a length would describe hidden work (Q1b C3).
+                # even an excerpt or a length would describe hidden work (Q1b C3).  Collapse
+                # it to *exactly* the absent-body shape — same null field, same zero count —
+                # so "hidden body" is not distinguishable from "no body" (no oracle).
                 row[name] = None
-                row[f"{name}_chars"] = None
+                row[f"{name}_chars"] = 0
                 row[f"{name}_truncated"] = False
-                body_withheld = True
                 continue
             row[name] = text[:limit]
             row[f"{name}_chars"] = len(text)
@@ -2132,7 +2129,6 @@ def read_task_detail(
             revision=_revision(read.conn),
             tier=read.tier,
             read_at=stamp,
-            body_withheld=body_withheld,
         )
 
 

@@ -634,14 +634,19 @@ def sessions_list_document(
     api, reason = _sessions_api(cfg, node)
     if api is None:
         return _refused("fleet.sessions", reason or "no home")
-    return api.list(
-        profile,
-        limit=limit,
-        cursor=cursor,
-        order=order,
-        since=since,
-        until=until,
-        include_archived=include_archived,
+    # C4 runs at the tool boundary for *every* session-shaped payload — the builders hand
+    # back ``api.*()`` envelopes unredacted otherwise, so a denied ``profiles/<name>/``
+    # path inside an allowed profile's title/message would leak verbatim.
+    return _redactor(cfg)(
+        api.list(
+            profile,
+            limit=limit,
+            cursor=cursor,
+            order=order,
+            since=since,
+            until=until,
+            include_archived=include_archived,
+        )
     )
 
 
@@ -663,18 +668,20 @@ def session_messages_document(
     api, reason = _sessions_api(cfg)
     if api is None:
         return _refused("fleet.session.messages", reason or "no home")
-    return api.messages(
-        profile,
-        session,
-        limit=limit,
-        cursor=cursor,
-        order=order,
-        role=role,
-        since=since,
-        until=until,
-        tools=tools,
-        max_chars=max_chars,
-        include_inactive=include_inactive,
+    return _redactor(cfg)(
+        api.messages(
+            profile,
+            session,
+            limit=limit,
+            cursor=cursor,
+            order=order,
+            role=role,
+            since=since,
+            until=until,
+            tools=tools,
+            max_chars=max_chars,
+            include_inactive=include_inactive,
+        )
     )
 
 
@@ -698,19 +705,21 @@ def session_search_document(
     api, reason = _sessions_api(cfg, node)
     if api is None:
         return _refused("fleet.session.search", reason or "no home")
-    return api.search(
-        profile,
-        query,
-        limit=limit,
-        cursor=cursor,
-        order=order,
-        session=session,
-        role=role,
-        since=since,
-        until=until,
-        tools=tools,
-        max_chars=max_chars,
-        include_inactive=include_inactive,
+    return _redactor(cfg)(
+        api.search(
+            profile,
+            query,
+            limit=limit,
+            cursor=cursor,
+            order=order,
+            session=session,
+            role=role,
+            since=since,
+            until=until,
+            tools=tools,
+            max_chars=max_chars,
+            include_inactive=include_inactive,
+        )
     )
 
 
@@ -718,7 +727,7 @@ def session_relations_document(cfg: Config, profile: str, session: str) -> dict[
     api, reason = _sessions_api(cfg)
     if api is None:
         return _refused("fleet.session.relations", reason or "no home")
-    return api.relations(profile, session)
+    return _redactor(cfg)(api.relations(profile, session))
 
 
 # --- usage / agent inventory ---------------------------------------------------------
@@ -1330,24 +1339,14 @@ def kanban_task_detail_document(
         "comment_count": detail.comment_count,
         "event_count": detail.event_count,
         "body_budget_chars": TASK_DETAIL_BODY_CHARS,
-        "body_omitted": False,
         "revision": detail.revision,
         "tier": detail.tier,
     }
 
     body_omitted = False
-    if detail.body_withheld:
-        # The core withheld the body because it names only out-of-scope profiles; that is
-        # an omission, not an empty body, so say so (Q1b C3).
-        value["body_omitted"] = True
 
     def _withholding_reason() -> str:
         parts: list[str] = []
-        if detail.body_withheld:
-            parts.append(
-                "the body names only profiles outside the allowlist, so it is "
-                "unattributable and was withheld (not an empty body)"
-            )
         if body_omitted:
             parts.append(
                 f"the task row exceeds the {_KANBAN_DETAIL_BUDGET_BYTES}-byte response budget; "
@@ -1742,7 +1741,11 @@ def kanban_task_comments_document(
         # caller loses are the ones it chooses not to page to. ``oversized_skipped`` is the
         # one exception: a row that *alone* exceeds the guard can never be delivered at any
         # offset, so it is skipped (and reported by id) instead of stalling the walk.
-        value["count"] = delivered
+        #
+        # ``count`` is the number of *visible* rows.  A hidden-authored comment keeps a
+        # placeholder row (``chars is None``) only so the cursor advances; counting it would
+        # publish how many hidden rows share this page, so ``count <= total`` holds.
+        value["count"] = sum(1 for row in rows if row.get("chars") is not None)
         value["oversized_skipped"] = len(skipped)
         value["skipped"] = skipped
         value["dropped"] = fetched - delivered - len(skipped)
