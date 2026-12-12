@@ -359,16 +359,26 @@ class TaskDetail:
 
 @dataclass(frozen=True, slots=True)
 class ChildRead:
-    """One bounded, newest-first read of a task's comments or events (FM-32a.4.3).
+    """One offset-addressed, newest-first page of a task's comments or events (FM-32a.4.3).
 
     ``rows`` are already shaped for the wire (comments: metadata only unless
     ``include_body``; events: allowlisted payload scalars only — never the raw payload
-    text). ``total`` is the exact count of rows matching the same ``since`` filter, so a
-    capped page can say how many rows it did not deliver.
+    text). ``total`` is the exact count of rows matching the same ``since`` filter.
+
+    The page publishes the same continuation contract as :class:`TaskPage`:
+    ``has_more``/``next_offset`` address the rest of the history with plain integers, so a
+    caller always reaches every row no matter how small the byte budget made the page.
+    ``next_offset`` is ``None`` on the terminal page. The tool layer may still trim rows
+    with the 65,536-byte guard; it advances ``next_offset`` past the rows it delivered,
+    never past the rows it withheld.
     """
 
     rows: list[dict[str, Any]]
     total: int
+    offset: int
+    limit: int
+    has_more: bool
+    next_offset: int | None
     tier: str
     revision: dict[str, Any]
     read_at: int
@@ -1185,8 +1195,11 @@ def _comment_row(raw: dict[str, Any], *, include_body: bool, max_chars: int) -> 
 
 #: Payload keys ``fleet_task_events`` may echo. They are identity/status/count fields
 #: observed on the live board (FM-32a.4.3 schema probe); nothing here can embed prose.
+#: ``actor`` is included because the row's actor *hint* is derived from it first: a key the
+#: docs promise is honoured but that the allowlist dropped would make the hint unreachable.
 _EVENT_PAYLOAD_SCALARS: Final = frozenset(
     {
+        "actor",
         "assigned_at",
         "assignee",
         "author",
@@ -1258,12 +1271,27 @@ def _task_exists(conn: sqlite3.Connection, task_id: str) -> bool:
     return found is not None
 
 
+def _validate_offset(offset: int) -> int:
+    """Validate the ``offset`` cursor: a plain, non-negative integer.
+
+    Offset paging is the published contract for the kanban tools (see :func:`list_task_page`):
+    a repeated call with the same arguments returns the same page, and ``next_offset`` is
+    the only continuation state a client has to carry.
+    """
+    if isinstance(offset, bool) or not isinstance(offset, int):
+        raise ValueError("offset must be an integer")
+    if offset < 0:
+        raise ValueError("offset must be >= 0")
+    return offset
+
+
 def read_task_comments(
     board: BoardRef,
     task_id: str,
     *,
     since: int | None = None,
     limit: int = TASK_CHILD_PAGE_LIMIT,
+    offset: int = 0,
     include_body: bool = False,
     body_max_chars: int = TASK_COMMENT_BODY_CHARS,
     cfg: Config | None = None,
@@ -1279,6 +1307,12 @@ def read_task_comments(
     ``include_body=True`` a redacted excerpt capped at ``body_max_chars`` is added with
     ``body_truncated``. ``since`` is an inclusive lower bound on ``created_at``.
 
+    Rows are ordered ``created_at DESC, id DESC`` — the direction ``fleet_tasks`` pages in,
+    with ``id`` breaking ties so a backfilled or imported row sorts by when it happened, not
+    by when it was written. ``offset``/``has_more``/``next_offset`` are the continuation
+    contract: one probe row past ``limit`` decides ``has_more`` and the next page starts
+    exactly after the last delivered row.
+
     Returns ``None`` when the board is readable but does not hold ``task_id``: an
     explicit id that is not there is a "task not found" fact for the tool layer, never
     an empty page that would read like "the task has no comments".
@@ -1286,6 +1320,7 @@ def read_task_comments(
     if not isinstance(task_id, str) or not task_id.strip():
         raise ValueError("task_id must be a non-empty string")
     page_size = _validate_limit(limit)
+    offset_at = _validate_offset(offset)
     since_at = _validate_since(since)
     if not isinstance(include_body, bool):
         raise ValueError("include_body must be a boolean")
@@ -1312,21 +1347,34 @@ def read_task_comments(
             or 0
         )
         cursor_obj = read.conn.execute(
-            f"SELECT {', '.join(select_parts)} FROM task_comments{where} ORDER BY id DESC LIMIT ?",
-            [*params, page_size],
+            f"SELECT {', '.join(select_parts)} FROM task_comments{where} "
+            "ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?",
+            [*params, page_size + 1, offset_at],
         )
         names = [description[0] for description in cursor_obj.description or ()]
+        raws = cursor_obj.fetchall()
+        has_more = len(raws) > page_size
         rows = [
             _comment_summary_row(
                 dict(zip(names, raw, strict=False)),
                 include_body=include_body,
                 max_chars=max_chars,
             )
-            for raw in cursor_obj.fetchall()
+            for raw in raws[:page_size]
         ]
         revision = _revision(read.conn)
         tier = read.tier
-    return ChildRead(rows=rows, total=total, tier=tier, revision=revision, read_at=stamp)
+    return ChildRead(
+        rows=rows,
+        total=total,
+        offset=offset_at,
+        limit=page_size,
+        has_more=has_more,
+        next_offset=(offset_at + len(rows)) if has_more else None,
+        tier=tier,
+        revision=revision,
+        read_at=stamp,
+    )
 
 
 def read_task_events(
@@ -1335,6 +1383,7 @@ def read_task_events(
     *,
     since: int | None = None,
     limit: int = TASK_CHILD_PAGE_LIMIT,
+    offset: int = 0,
     cfg: Config | None = None,
     tmp_root: str | Path | None = None,
     read_at: int | None = None,
@@ -1350,12 +1399,15 @@ def read_task_events(
     is not a JSON object is withheld whole (``payload_present: true``,
     ``payload_omitted: 1``) rather than leaked or mistaken for "no payload".
 
-    ``since`` is inclusive; ``task_id`` that is not on the board yields ``None`` for the
-    same reason as :func:`read_task_comments`.
+    Ordering and pagination are :func:`read_task_comments`': ``created_at DESC, id DESC``
+    and the ``offset``/``has_more``/``next_offset`` continuation contract. ``since`` is
+    inclusive; ``task_id`` that is not on the board yields ``None`` for the same reason as
+    :func:`read_task_comments`.
     """
     if task_id is not None and (not isinstance(task_id, str) or not task_id.strip()):
         raise ValueError("task_id must be a non-empty string when given")
     page_size = _validate_limit(limit)
+    offset_at = _validate_offset(offset)
     since_at = _validate_since(since)
     stamp = _now(read_at)
     with _query_open(
@@ -1380,16 +1432,27 @@ def read_task_events(
             read.conn.execute(f"SELECT COUNT(*) FROM task_events{where}", params).fetchone()[0] or 0
         )
         cursor_obj = read.conn.execute(
-            f"SELECT {', '.join(select_parts)} FROM task_events{where} ORDER BY id DESC LIMIT ?",
-            [*params, page_size],
+            f"SELECT {', '.join(select_parts)} FROM task_events{where} "
+            "ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?",
+            [*params, page_size + 1, offset_at],
         )
         names = [description[0] for description in cursor_obj.description or ()]
-        rows = [
-            _event_summary_row(dict(zip(names, raw, strict=False))) for raw in cursor_obj.fetchall()
-        ]
+        raws = cursor_obj.fetchall()
+        has_more = len(raws) > page_size
+        rows = [_event_summary_row(dict(zip(names, raw, strict=False))) for raw in raws[:page_size]]
         revision = _revision(read.conn)
         tier = read.tier
-    return ChildRead(rows=rows, total=total, tier=tier, revision=revision, read_at=stamp)
+    return ChildRead(
+        rows=rows,
+        total=total,
+        offset=offset_at,
+        limit=page_size,
+        has_more=has_more,
+        next_offset=(offset_at + len(rows)) if has_more else None,
+        tier=tier,
+        revision=revision,
+        read_at=stamp,
+    )
 
 
 def _comment_summary_row(

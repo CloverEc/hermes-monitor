@@ -1496,6 +1496,7 @@ def kanban_task_comments_document(
     since: int | None = None,
     limit: int | None = None,
     include_body: bool = False,
+    offset: int = 0,
     *,
     tmp_root: str | Path | None = None,
     read_at: int | None = None,
@@ -1508,6 +1509,11 @@ def kanban_task_comments_document(
     held under the 65,536-byte guard by withholding bodies first and then the oldest rows
     (``bodies_withheld``/``dropped``/``total`` say what was withheld).
 
+    ``offset`` is the same plain-integer cursor ``fleet_tasks`` publishes: ``has_more`` and
+    ``next_offset`` continue the history past the ``limit`` cap *and* past rows the byte
+    guard could not fit, so 1,200 comments are reachable page by page. The terminal page
+    carries ``next_offset: null``, ``has_more: false`` and no truncation code.
+
     A task id that is not on a readable board is ``E_NOT_FOUND``; a readable board whose
     task genuinely has no comments is ``state="empty"`` with a reason naming the task.
     """
@@ -1517,6 +1523,9 @@ def kanban_task_comments_document(
         "task_id": task_id,
         "comments": [],
         "count": 0,
+        "offset": 0,
+        "has_more": False,
+        "next_offset": None,
     }
     if not cfg.kanban.enabled:
         return envelope(
@@ -1561,6 +1570,14 @@ def kanban_task_comments_document(
             source=str(ref.db_path),
             read_at=stamp,
         )
+    if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+        return _kanban_child_parse_error(
+            KANBAN_SIGNAL_TASK_COMMENTS,
+            scoped,
+            "offset must be a non-negative integer",
+            source=str(ref.db_path),
+            read_at=stamp,
+        )
     if not isinstance(include_body, bool):
         return _kanban_child_parse_error(
             KANBAN_SIGNAL_TASK_COMMENTS,
@@ -1579,6 +1596,7 @@ def kanban_task_comments_document(
             task_id,
             since=since,
             limit=effective,
+            offset=offset,
             include_body=include_body,
             cfg=cfg,
             tmp_root=tmp_root,
@@ -1606,16 +1624,20 @@ def kanban_task_comments_document(
         )
 
     rows = [dict(row) for row in read.rows]
+    fetched = len(rows)
     value: dict[str, Any] = {
         **scoped,
         "path": str(ref.db_path),
         "since": since,
         "limit": effective,
         "limit_clamped": clamped,
+        "offset": read.offset,
         "include_body": include_body,
         "comments": rows,
         "count": len(rows),
         "total": read.total,
+        "has_more": read.has_more,
+        "next_offset": read.next_offset,
         "truncated": False,
         "dropped": 0,
         "bodies_withheld": False,
@@ -1629,6 +1651,8 @@ def kanban_task_comments_document(
         )
         if since is not None:
             reason += f" since {since}"
+        if offset:
+            reason += f" at offset {offset}"
         return envelope(
             KANBAN_SIGNAL_TASK_COMMENTS,
             value=value,
@@ -1643,8 +1667,14 @@ def kanban_task_comments_document(
 
     def _flags() -> None:
         delivered = len(rows)
+        # ``dropped`` is what the byte guard withheld from *this* page, not from the
+        # history: the withheld rows stay reachable at ``next_offset``, so the only rows a
+        # caller loses are the ones it chooses not to page to.
         value["count"] = delivered
-        value["dropped"] = read.total - delivered
+        value["dropped"] = fetched - delivered
+        more = read.has_more or delivered < fetched
+        value["has_more"] = more
+        value["next_offset"] = (read.offset + delivered) if more else None
         value["truncated"] = value["dropped"] > 0 or budget_hit
 
     def _reason() -> str:
@@ -1656,9 +1686,9 @@ def kanban_task_comments_document(
             )
         if value["dropped"]:
             parts.append(
-                f"{value['dropped']} comment(s) withheld by the {effective}-row limit and/or "
-                f"the {_KANBAN_CHILD_BUDGET_BYTES}-byte response budget; the newest "
-                f"{len(rows)} are delivered (total carries the full count)"
+                f"{value['dropped']} comment(s) withheld from this page by the "
+                f"{_KANBAN_CHILD_BUDGET_BYTES}-byte response budget; continue at "
+                f"next_offset {value['next_offset']}"
             )
         return "; ".join(parts)
 
@@ -1704,6 +1734,7 @@ def kanban_task_events_document(
     since: int | None = None,
     limit: int | None = None,
     *,
+    offset: int = 0,
     tmp_root: str | Path | None = None,
     read_at: int | None = None,
 ) -> dict[str, Any]:
@@ -1712,8 +1743,11 @@ def kanban_task_events_document(
     The raw ``payload`` blob is never returned: rows carry ``type`` (the board's ``kind``),
     ``actor``, ``created_at``, ``task_id``, ``run_id`` and only allowlisted payload scalars
     (``payload_omitted`` counts keys withheld, ``payload_truncated`` flags clipped text).
-    Same board/task/limit semantics as :func:`kanban_task_comments_document`; the byte
-    guard trims the oldest rows tail-first.
+    Same board/task/limit semantics as :func:`kanban_task_comments_document`, including the
+    ``offset``/``has_more``/``next_offset`` continuation cursor — a 1,201-event task is
+    reachable page by page even when the byte guard fits only a fraction of a 500-row ask.
+    The byte guard trims the oldest rows tail-first and ``next_offset`` resumes at the first
+    withheld row, so no row is skipped and none is dropped unless the caller stops.
     """
     stamp = _now(read_at)
     empty_value: dict[str, Any] = {
@@ -1721,6 +1755,9 @@ def kanban_task_events_document(
         "task_id": task_id,
         "events": [],
         "count": 0,
+        "offset": 0,
+        "has_more": False,
+        "next_offset": None,
     }
     if not cfg.kanban.enabled:
         return envelope(
@@ -1768,6 +1805,14 @@ def kanban_task_events_document(
     requested = TASK_PAGE_LIMIT if limit is None else limit
     clamped = requested > MAX_LIMIT
     effective = min(requested, MAX_LIMIT)
+    if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+        return _kanban_child_parse_error(
+            KANBAN_SIGNAL_TASK_EVENTS,
+            scoped,
+            "offset must be a non-negative integer",
+            source=str(ref.db_path),
+            read_at=stamp,
+        )
 
     try:
         read = read_task_events(
@@ -1775,6 +1820,7 @@ def kanban_task_events_document(
             task_id,
             since=since,
             limit=effective,
+            offset=offset,
             cfg=cfg,
             tmp_root=tmp_root,
             read_at=stamp,
@@ -1801,15 +1847,19 @@ def kanban_task_events_document(
         )
 
     rows = [dict(row) for row in read.rows]
+    fetched = len(rows)
     value: dict[str, Any] = {
         **scoped,
         "path": str(ref.db_path),
         "since": since,
         "limit": effective,
         "limit_clamped": clamped,
+        "offset": read.offset,
         "events": rows,
         "count": len(rows),
         "total": read.total,
+        "has_more": read.has_more,
+        "next_offset": read.next_offset,
         "truncated": False,
         "dropped": 0,
         "revision": read.revision,
@@ -1824,6 +1874,8 @@ def kanban_task_events_document(
             )
         if since is not None:
             reason += f" since {since}"
+        if offset:
+            reason += f" at offset {offset}"
         return envelope(
             KANBAN_SIGNAL_TASK_EVENTS,
             value=value,
@@ -1838,17 +1890,23 @@ def kanban_task_events_document(
 
     def _flags() -> None:
         delivered = len(rows)
+        # ``dropped`` counts only rows the byte guard could not fit on this page; they stay
+        # reachable at ``next_offset``, so continuation is the fix and the counter is
+        # information, not a silent loss.
         value["count"] = delivered
-        value["dropped"] = read.total - delivered
+        value["dropped"] = fetched - delivered
+        more = read.has_more or delivered < fetched
+        value["has_more"] = more
+        value["next_offset"] = (read.offset + delivered) if more else None
         value["truncated"] = value["dropped"] > 0 or budget_hit
 
     def _reason() -> str:
         if not value["dropped"]:
             return ""
         return (
-            f"{value['dropped']} event(s) withheld by the {effective}-row limit and/or the "
-            f"{_KANBAN_CHILD_BUDGET_BYTES}-byte response budget; the newest {len(rows)} are "
-            "delivered (total carries the full count)"
+            f"{value['dropped']} event(s) withheld from this page by the "
+            f"{_KANBAN_CHILD_BUDGET_BYTES}-byte response budget; continue at "
+            f"next_offset {value['next_offset']}"
         )
 
     def _document() -> dict[str, Any]:

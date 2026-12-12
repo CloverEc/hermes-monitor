@@ -473,6 +473,7 @@ def build_server(
         since: int | None = None,
         limit: int | None = None,
         include_body: bool = False,
+        offset: int = 0,
     ) -> dict[str, Any]:
         return tool_impl.kanban_task_comments_document(
             cfg,
@@ -481,6 +482,7 @@ def build_server(
             since=since,
             limit=limit,
             include_body=include_body,
+            offset=offset,
             tmp_root=tmp_root,
         )
 
@@ -494,6 +496,7 @@ def build_server(
         task_id: str | None = None,
         since: int | None = None,
         limit: int | None = None,
+        offset: int = 0,
     ) -> dict[str, Any]:
         return tool_impl.kanban_task_events_document(
             cfg,
@@ -501,6 +504,7 @@ def build_server(
             task_id,
             since=since,
             limit=limit,
+            offset=offset,
             tmp_root=tmp_root,
         )
 
