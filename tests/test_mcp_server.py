@@ -13,6 +13,7 @@ real ``call_tool`` round-trip over memory streams, no sockets, no subprocess.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
 import re
@@ -117,7 +118,7 @@ def _list_tools(cfg: Config) -> list[Any]:
 
 
 def test_advertises_exactly_the_published_tools(cfg: Config) -> None:
-    assert len(TOOL_NAMES) == 15
+    assert len(TOOL_NAMES) == 17
     assert [tool.name for tool in _list_tools(cfg)] == list(TOOL_NAMES)
 
 
@@ -1217,7 +1218,14 @@ def _kanban(home: Home, slug: str, rows: list[tuple[Any, ...]] = ()) -> Path:
     return path
 
 
-def _wal_kanban(home: Home, slug: str, rows: list[tuple[Any, ...]] = ()) -> Path:
+def _wal_kanban(
+    home: Home,
+    slug: str,
+    rows: list[tuple[Any, ...]] = (),
+    *,
+    comments: list[tuple[Any, ...]] | tuple[()] = (),
+    events: list[tuple[Any, ...]] | tuple[()] = (),
+) -> Path:
     """A board with an uncheckpointed ``-wal`` and no ``-shm``, as a crashed writer leaves it.
 
     The db + ``-wal`` are staged while a writer holds them; closing the writer removes
@@ -1239,6 +1247,7 @@ def _wal_kanban(home: Home, slug: str, rows: list[tuple[Any, ...]] = ()) -> Path
             " created_at, last_heartbeat_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             rows,
         )
+        _insert_children(con, comments=comments, events=events)
         con.commit()
         shutil.copy2(path, stage / "kanban.db")
         shutil.copy2(path.with_name("kanban.db-wal"), stage / "kanban.db-wal")
@@ -1250,6 +1259,49 @@ def _wal_kanban(home: Home, slug: str, rows: list[tuple[Any, ...]] = ()) -> Path
     assert (path.parent / "kanban.db-wal").exists()
     assert not (path.parent / "kanban.db-shm").exists()
     return path
+
+
+def _insert_children(
+    con: sqlite3.Connection,
+    *,
+    comments: list[tuple[Any, ...]] | tuple[()] = (),
+    events: list[tuple[Any, ...]] | tuple[()] = (),
+) -> None:
+    """Seed ``task_comments``/``task_events`` on an open board connection (FM-32a.4.3)."""
+    con.executemany(
+        "INSERT INTO task_comments (task_id, author, body, created_at) VALUES (?, ?, ?, ?)",
+        comments,
+    )
+    con.executemany(
+        "INSERT INTO task_events (task_id, kind, created_at, payload, run_id)"
+        " VALUES (?, ?, ?, ?, ?)",
+        events,
+    )
+
+
+def _child_rows(
+    home: Home,
+    slug: str,
+    *,
+    comments: list[tuple[Any, ...]] | tuple[()] = (),
+    events: list[tuple[Any, ...]] | tuple[()] = (),
+) -> None:
+    con = sqlite3.connect(_board_db(home, slug))
+    try:
+        _insert_children(con, comments=comments, events=events)
+        con.commit()
+    finally:
+        con.close()
+
+
+def _dir_digest(path: Path) -> str:
+    """sha256 over every file in a board directory, names included, in name order."""
+    digest = hashlib.sha256()
+    for entry in sorted(path.iterdir()):
+        if entry.is_file():
+            digest.update(entry.name.encode("utf-8"))
+            digest.update(entry.read_bytes())
+    return digest.hexdigest()
 
 
 def _task(row: int, title: str | None = None, *, status: str = "running") -> tuple[Any, ...]:
@@ -1272,7 +1324,7 @@ def _kanban_cfg(home: Home, include: list[str], **kanban: Any) -> Config:
 
 
 def test_kanban_tools_are_advertised_over_stdio_and_http(cfg: Config) -> None:
-    """One registry, two transports: the HTTP handshake must advertise the same 15 tools."""
+    """One registry, two transports: the HTTP handshake must advertise the same 17 tools."""
     server = server_mod.build_server(cfg, host="127.0.0.1", port=8765)
     app = server.streamable_http_app()
 
@@ -2124,6 +2176,8 @@ def test_boards_duplicate_homes_first_home_without_db_is_not_found_and_hides_cou
     for name, args in (
         ("fleet_tasks", {"board": "alpha"}),
         ("fleet_task_detail", {"board": "alpha", "task_id": "t1"}),
+        ("fleet_task_comments", {"board": "alpha", "task_id": "t1"}),
+        ("fleet_task_events", {"board": "alpha", "task_id": "t1"}),
     ):
         _, ambiguous, _ = _call(cfg, name, args, tmp_path)
         assert ambiguous["code"] == "E_KANBAN_SCOPE_AMBIGUOUS", name
@@ -2139,3 +2193,692 @@ def test_boards_duplicate_homes_first_home_without_db_is_not_found_and_hides_cou
     assert all(entry["duplicate_homes"] is True for entry in entries)
     assert workers["state"] == "unreachable"
     assert workers["code"] == "E_NOT_FOUND"
+
+
+# --- kanban: fleet_task_comments / fleet_task_events (FM-32a.4.3) -------------------
+#
+# Same synthetic-home discipline. The fixtures carry genuinely sensitive strings through
+# both tools because the privacy contract is the point: bodies are OFF by default, and an
+# opted-in excerpt must come back redacted and capped, never raw.
+
+PEM_SECRET = "-----BEGIN RSA PRIVATE KEY-----\n" + "MIIEow" * 40 + "\n-----END RSA PRIVATE KEY-----"
+BEARER_SECRET = "Authorization: Bearer abcdef0123456789abcdef0123456789"
+GHP_SECRET = "ghp_" + "d" * 36
+SENSITIVE_BODY = f"{PEM_SECRET}\n{BEARER_SECRET}\ntoken {GHP_SECRET}"
+
+
+def test_comments_default_emits_no_body_text_at_all(home: Home, tmp_path: Path) -> None:
+    """include_body defaults to false: metadata only, and the wire carries no secret."""
+    _kanban(home, "alpha", [_task(1)])
+    _child_rows(home, "alpha", comments=[("t1", "alice", SENSITIVE_BODY, 1700000100)])
+    cfg = _kanban_cfg(home, ["alpha"])
+    _, payload, _ = _call(cfg, "fleet_task_comments", {"board": "alpha", "task_id": "t1"}, tmp_path)
+    assert payload["signal"] == "kanban.task_comments"
+    assert payload["state"] == "ok"
+    value = payload["value"]
+    assert value["include_body"] is False
+    assert value["count"] == value["total"] == 1
+    row = value["comments"][0]
+    assert set(row) == {"id", "author", "created_at", "chars", "has_body"}
+    assert row["author"] == "alice"
+    assert row["has_body"] is True
+    assert row["chars"] > 0
+    wire = json.dumps(payload, default=str)
+    for fragment in ("BEGIN RSA PRIVATE KEY", "Bearer abcdef", GHP_SECRET):
+        assert fragment not in wire
+
+
+def test_comments_include_body_redacts_and_clips_an_opt_in_excerpt(
+    home: Home, tmp_path: Path
+) -> None:
+    _kanban(home, "alpha", [_task(1)])
+    _child_rows(
+        home, "alpha", comments=[("t1", "alice", SENSITIVE_BODY + "\n" + "y" * 3000, 1700000100)]
+    )
+    cfg = _kanban_cfg(home, ["alpha"])
+    _, payload, _ = _call(
+        cfg,
+        "fleet_task_comments",
+        {"board": "alpha", "task_id": "t1", "include_body": True},
+        tmp_path,
+    )
+    value = payload["value"]
+    assert value["include_body"] is True
+    assert value["body_budget_chars"] == 2000
+    row = value["comments"][0]
+    assert "BEGIN RSA PRIVATE KEY" not in row["body"]
+    assert "Bearer abcdef" not in row["body"]
+    assert GHP_SECRET not in row["body"]
+    assert "REDACTED" in row["body"]
+    assert row["body_truncated"] is True
+    assert len(row["body"]) == 2000
+    assert row["chars"] > 3000
+    assert GHP_SECRET not in json.dumps(payload, default=str)
+
+
+def test_comments_empty_task_is_empty_with_a_reason_naming_the_task(
+    home: Home, tmp_path: Path
+) -> None:
+    _kanban(home, "alpha", [_task(1)])
+    cfg = _kanban_cfg(home, ["alpha"])
+    _, payload, _ = _call(cfg, "fleet_task_comments", {"board": "alpha", "task_id": "t1"}, tmp_path)
+    assert payload["state"] == "empty"
+    assert payload["code"] is None
+    assert "t1" in payload["reason"]
+    assert "none" in payload["reason"]
+    assert payload["value"]["comments"] == []
+    assert payload["value"]["count"] == payload["value"]["total"] == 0
+
+
+def test_comments_unknown_task_board_policy_and_unreadable_are_distinct(
+    home: Home, tmp_path: Path
+) -> None:
+    _kanban(home, "alpha", [_task(1)])
+    _kanban(home, "outside", [_task(1)])
+    cfg = _kanban_cfg(home, ["alpha"])
+    _, missing, _ = _call(
+        cfg, "fleet_task_comments", {"board": "alpha", "task_id": "t_nope"}, tmp_path
+    )
+    assert missing["state"] == "unreachable"
+    assert missing["code"] == "E_NOT_FOUND"
+    assert "t_nope" in missing["reason"]
+    assert "does not exist" in missing["reason"]
+
+    _, denied, _ = _call(
+        cfg, "fleet_task_comments", {"board": "outside", "task_id": "t1"}, tmp_path
+    )
+    _, detail_denied, _ = _call(
+        cfg, "fleet_task_detail", {"board": "outside", "task_id": "t1"}, tmp_path
+    )
+    assert denied["code"] == "E_FORBIDDEN"
+    assert denied["reason"].replace("'outside'", "'X'") == detail_denied["reason"].replace(
+        "'outside'", "'X'"
+    )
+    assert "not allowed by board policy" in denied["reason"]
+    assert denied["value"]["comments"] == []
+
+    broken = _board_db(home, "beta")
+    broken.parent.mkdir(parents=True)
+    broken.write_bytes(b"still not sqlite")
+    cfg_beta = _kanban_cfg(home, ["alpha", "beta"])
+    _, unreadable, _ = _call(
+        cfg_beta, "fleet_task_comments", {"board": "beta", "task_id": "t1"}, tmp_path
+    )
+    assert unreadable["state"] == "unreachable"
+    assert unreadable["code"] == "E_UNAVAILABLE"
+
+
+def test_comments_newest_first_since_filter_and_limit_page_cursor(
+    home: Home, tmp_path: Path
+) -> None:
+    _kanban(home, "alpha", [_task(1)])
+    _child_rows(
+        home,
+        "alpha",
+        comments=[
+            ("t1", "alice", "oldest", 1700001000),
+            ("t1", "bob", "middle", 1700001010),
+            ("t1", "carol", "newest", 1700001020),
+        ],
+    )
+    cfg = _kanban_cfg(home, ["alpha"])
+    _, payload, _ = _call(cfg, "fleet_task_comments", {"board": "alpha", "task_id": "t1"}, tmp_path)
+    rows = payload["value"]["comments"]
+    assert [row["author"] for row in rows] == ["carol", "bob", "alice"]
+    assert [row["created_at"] for row in rows] == [1700001020, 1700001010, 1700001000]
+
+    _, filtered, _ = _call(
+        cfg,
+        "fleet_task_comments",
+        {"board": "alpha", "task_id": "t1", "since": 1700001015},
+        tmp_path,
+    )
+    assert [row["created_at"] for row in filtered["value"]["comments"]] == [1700001020]
+    assert filtered["value"]["total"] == 1
+
+    _, limited, _ = _call(
+        cfg, "fleet_task_comments", {"board": "alpha", "task_id": "t1", "limit": 2}, tmp_path
+    )
+    assert [row["author"] for row in limited["value"]["comments"]] == ["carol", "bob"]
+    assert limited["value"]["total"] == 3
+    # A limit is a page boundary, not a silent drop: nothing was withheld, and the third
+    # comment is one offset away.
+    assert limited["value"]["dropped"] == 0
+    assert limited["value"]["truncated"] is False
+    assert limited["code"] is None
+    assert limited["value"]["has_more"] is True
+    assert limited["value"]["next_offset"] == 2
+
+    _, rest, _ = _call(
+        cfg,
+        "fleet_task_comments",
+        {"board": "alpha", "task_id": "t1", "limit": 2, "offset": limited["value"]["next_offset"]},
+        tmp_path,
+    )
+    assert [row["author"] for row in rest["value"]["comments"]] == ["alice"]
+    assert rest["value"]["has_more"] is False
+    assert rest["value"]["next_offset"] is None
+    assert rest["value"]["count"] == 1
+
+    _, bad_limit, _ = _call(
+        cfg, "fleet_task_comments", {"board": "alpha", "task_id": "t1", "limit": 0}, tmp_path
+    )
+    assert bad_limit["code"] == "E_PARSE"
+
+    _, bad_offset, _ = _call(
+        cfg, "fleet_task_comments", {"board": "alpha", "task_id": "t1", "offset": -1}, tmp_path
+    )
+    assert bad_offset["code"] == "E_PARSE"
+
+
+def test_comments_byte_budget_withholds_bodies_before_dropping_rows(
+    home: Home, tmp_path: Path
+) -> None:
+    _kanban(home, "alpha", [_task(1)])
+    comments = [
+        ("t1", f"author{index}", f"row {index} " + "z" * 4000, 1700001000 + index)
+        for index in range(40)
+    ]
+    _child_rows(home, "alpha", comments=comments)
+    cfg = _kanban_cfg(home, ["alpha"])
+    _, payload, _ = _call(
+        cfg,
+        "fleet_task_comments",
+        {"board": "alpha", "task_id": "t1", "include_body": True, "limit": 100},
+        tmp_path,
+    )
+    value = payload["value"]
+    assert payload["state"] == "ok"
+    assert payload["code"] == "E_KANBAN_LIMIT_TRUNCATED"
+    assert value["bodies_withheld"] is True
+    assert value["include_body"] is True
+    assert value["count"] == value["total"] == 40
+    assert value["dropped"] == 0
+    assert value["truncated"] is True
+    assert all(row["body"] is None and row["body_omitted"] is True for row in value["comments"])
+    assert "body excerpts were withheld" in payload["reason"]
+    assert "z" * 50 not in json.dumps(payload, default=str)
+    size = len(json.dumps(payload, separators=(",", ":"), default=str).encode("utf-8"))
+    assert size < 65536
+
+
+def test_events_reduce_payload_to_redacted_scalars_and_never_the_blob(
+    home: Home, tmp_path: Path
+) -> None:
+    _kanban(home, "alpha", [_task(1)])
+    payload_text = json.dumps(
+        {
+            "status": "done",
+            "by": "alice",
+            "exit_code": 0,
+            "summary": "failed with " + GHP_SECRET,
+            "worker_output": "blob " + "q" * 5000,
+            "worker_lost": {"reason": "nested"},
+            "parents": ["t1"],
+        }
+    )
+    _child_rows(
+        home,
+        "alpha",
+        events=[
+            ("t1", "commented", 1700002000, payload_text, 7),
+            ("t1", "heartbeat", 1700002010, None, None),
+            ("t1", "weird", 1700002020, "not json", None),
+        ],
+    )
+    cfg = _kanban_cfg(home, ["alpha"])
+    _, payload, _ = _call(cfg, "fleet_task_events", {"board": "alpha", "task_id": "t1"}, tmp_path)
+    assert payload["signal"] == "kanban.task_events"
+    assert payload["state"] == "ok"
+    rows = payload["value"]["events"]
+    assert [row["type"] for row in rows] == ["weird", "heartbeat", "commented"]
+    assert [row["id"] for row in rows] == sorted((row["id"] for row in rows), reverse=True)
+
+    odd, beat, rich = rows
+    assert odd["payload"] is None
+    assert odd["payload_present"] is True
+    assert odd["payload_omitted"] == 1
+    assert beat["payload"] is None
+    assert beat["payload_present"] is False
+    assert beat["payload_omitted"] == 0
+    assert set(rich["payload"]) == {"status", "by", "exit_code", "summary"}
+    assert rich["payload"]["status"] == "done"
+    assert rich["payload"]["exit_code"] == 0
+    assert rich["actor"] == "alice"
+    assert int(rich["run_id"]) == 7
+    assert rich["task_id"] == "t1"
+    assert rich["payload_omitted"] == 3
+    assert rich["payload_truncated"] is False
+    wire = json.dumps(payload, default=str)
+    assert GHP_SECRET not in wire
+    assert "q" * 50 not in wire
+    assert "nested" not in wire
+
+
+def test_events_since_task_scope_empty_board_and_unknown_task(home: Home, tmp_path: Path) -> None:
+    _kanban(home, "alpha", [_task(1), _task(2)])
+    _child_rows(
+        home,
+        "alpha",
+        events=[
+            ("t1", "created", 1700003000, json.dumps({"status": "queued"}), None),
+            ("t1", "claimed", 1700003010, json.dumps({"by": "alice"}), None),
+            ("t2", "created", 1700003020, json.dumps({"status": "queued"}), None),
+        ],
+    )
+    cfg = _kanban_cfg(home, ["alpha"])
+    _, scoped, _ = _call(
+        cfg, "fleet_task_events", {"board": "alpha", "task_id": "t1", "since": 1700003005}, tmp_path
+    )
+    assert [row["type"] for row in scoped["value"]["events"]] == ["claimed"]
+    assert scoped["value"]["total"] == 1
+
+    _, whole, _ = _call(cfg, "fleet_task_events", {"board": "alpha"}, tmp_path)
+    assert [row["type"] for row in whole["value"]["events"]] == ["created", "claimed", "created"]
+    assert whole["value"]["total"] == 3
+
+    _kanban(home, "beta", [_task(3)])
+    cfg_beta = _kanban_cfg(home, ["alpha", "beta"])
+    _, empty, _ = _call(cfg_beta, "fleet_task_events", {"board": "beta"}, tmp_path)
+    assert empty["state"] == "empty"
+    assert empty["code"] is None
+    assert "records no events" in empty["reason"]
+
+    _, missing, _ = _call(
+        cfg, "fleet_task_events", {"board": "alpha", "task_id": "t_nope"}, tmp_path
+    )
+    assert missing["code"] == "E_NOT_FOUND"
+    assert "does not exist" in missing["reason"]
+
+
+def test_comments_and_events_read_the_private_copy_and_never_touch_the_board(
+    home: Home, tmp_path: Path
+) -> None:
+    """A crashed-writer ``-wal`` board: copy tier, no ``-shm``, directory hash unchanged."""
+    path = _wal_kanban(
+        home,
+        "alpha",
+        [_task(1)],
+        comments=[("t1", "alice", "private body", 1700004000)],
+        events=[("t1", "created", 1700004000, json.dumps({"status": "queued"}), None)],
+    )
+    board_dir = path.parent
+    before = _dir_digest(board_dir)
+    names = sorted(entry.name for entry in board_dir.iterdir())
+    cfg = _kanban_cfg(home, ["alpha"])
+
+    _, comments, _ = _call(
+        cfg, "fleet_task_comments", {"board": "alpha", "task_id": "t1"}, tmp_path
+    )
+    _, events, _ = _call(cfg, "fleet_task_events", {"board": "alpha", "task_id": "t1"}, tmp_path)
+    assert comments["value"]["tier"] == events["value"]["tier"] == "copy"
+    assert comments["value"]["count"] == events["value"]["count"] == 1
+    assert not (board_dir / "kanban.db-shm").exists()
+    assert sorted(entry.name for entry in board_dir.iterdir()) == names
+    assert _dir_digest(board_dir) == before
+
+
+# ---------------------------------------------------------------------------
+# full-history pagination (PR #25 rework, FM-32a.4.3)
+# ---------------------------------------------------------------------------
+
+_CHILD_BUDGET_BYTES = 65_536
+_WALK_STEP_LIMIT = 500
+
+
+def _doc_size(payload: dict[str, Any]) -> int:
+    """Same measurement the tool's byte guard uses, applied to what the caller received."""
+    return len(json.dumps(payload, separators=(",", ":"), default=str).encode("utf-8"))
+
+
+def _walk(tool: str, cfg: Config, params: dict[str, Any], tmp_path: Path) -> list[dict[str, Any]]:
+    """Follow ``next_offset`` until the terminal page; assert the contract at every step."""
+    pages: list[dict[str, Any]] = []
+    offset = 0
+    for _step in range(200):
+        _, payload, _ = _call(cfg, tool, {**params, "offset": offset}, tmp_path)
+        assert payload["state"] == "ok", payload
+        value = payload["value"]
+        assert value["offset"] == offset
+        assert _doc_size(payload) <= _CHILD_BUDGET_BYTES
+        rows = value["events" if tool == "fleet_task_events" else "comments"]
+        assert value["count"] == len(rows)
+        # A page normally carries rows; the one exception is a page whose only remaining
+        # row is itself oversized, which is skipped rather than repeated forever.
+        assert value["count"] >= 1 or value["oversized_skipped"] >= 1
+        pages.append(payload)
+        if not value["has_more"]:
+            # Terminal page: no continuation cursor, nothing withheld from the page.
+            assert value["next_offset"] is None
+            assert value["dropped"] == 0
+            if not value.get("bodies_withheld") and not value["oversized_skipped"]:
+                assert payload["code"] is None
+            return pages
+        # A mid-walk page must hand back a cursor that resumes exactly after everything it
+        # consumed — the rows it delivered plus any oversized row it skipped. Never the
+        # same offset, so a ``while has_more`` walk always terminates.
+        assert value["next_offset"] == offset + value["count"] + value["oversized_skipped"]
+        assert value["next_offset"] > offset
+        offset = value["next_offset"]
+    raise AssertionError(f"{tool} pagination never terminated")
+
+
+def _event_fixture(
+    total: int, *, task: str = "t1", long_payload: bool = False
+) -> list[tuple[Any, ...]]:
+    """``total`` events, ids in insertion order, created_at strictly increasing."""
+    events: list[tuple[Any, ...]] = []
+    for index in range(total):
+        payload = {"status": "running", "actor": f"worker-{index % 7}", "attempt": index}
+        if long_payload:
+            payload["worker_output"] = "o" * 4000
+        events.append(
+            (
+                task,
+                "commented" if index % 3 else "heartbeat",
+                1_700_000_000 + index,
+                json.dumps(payload),
+                index % 5,
+            )
+        )
+    return events
+
+
+def test_events_full_walk_reaches_all_1201_rows_exactly_once(home: Home, tmp_path: Path) -> None:
+    """The review's probe: 1,201 events at limit=500 must be fully reachable, not 253/948."""
+    _kanban(home, "alpha", [_task(1)])
+    _child_rows(home, "alpha", events=_event_fixture(1201))
+    cfg = _kanban_cfg(home, ["alpha"])
+
+    _, first, _ = _call(
+        cfg,
+        "fleet_task_events",
+        {"board": "alpha", "task_id": "t1", "limit": _WALK_STEP_LIMIT},
+        tmp_path,
+    )
+    assert first["value"]["total"] == 1201
+    assert first["value"]["has_more"] is True
+    assert first["value"]["next_offset"] == first["value"]["count"]
+    # The byte guard, not the limit, decides the page: it must say so instead of losing rows.
+    if first["value"]["count"] < _WALK_STEP_LIMIT:
+        assert first["code"] == "E_KANBAN_LIMIT_TRUNCATED"
+        assert "next_offset" in first["reason"]
+
+    pages = _walk(
+        "fleet_task_events",
+        cfg,
+        {"board": "alpha", "task_id": "t1", "limit": _WALK_STEP_LIMIT},
+        tmp_path,
+    )
+    assert len(pages) > 1
+    seen: list[tuple[int, int]] = []
+    for page in pages:
+        assert page["value"]["total"] == 1201
+        assert page["value"]["truncated"] is (page["value"]["dropped"] > 0)
+        seen.extend((row["created_at"], row["id"]) for row in page["value"]["events"])
+    assert [row_id for _created, row_id in seen].__len__() == 1201
+    assert len({row_id for _created, row_id in seen}) == 1201  # every id once
+    assert {row_id for _created, row_id in seen} == set(range(1, 1202))
+    assert seen == sorted(seen, reverse=True)  # created_at DESC, id DESC, across pages
+    assert pages[-1]["value"]["next_offset"] is None
+    assert pages[-1]["value"]["has_more"] is False
+    assert pages[-1]["code"] is None
+
+
+def test_events_issue_7_shape_walk_completes(home: Home, tmp_path: Path) -> None:
+    """The 517-event board shape that used to deliver 305 rows and drop 212."""
+    _kanban(home, "alpha", [_task(7)])
+    _child_rows(home, "alpha", events=_event_fixture(517, task="t7"))
+    cfg = _kanban_cfg(home, ["alpha"])
+    pages = _walk(
+        "fleet_task_events",
+        cfg,
+        {"board": "alpha", "task_id": "t7", "limit": _WALK_STEP_LIMIT},
+        tmp_path,
+    )
+    ids = [row["id"] for page in pages for row in page["value"]["events"]]
+    assert len(ids) == 517
+    assert sorted(ids) == list(range(1, 518))
+
+
+def test_comments_600_row_walk_completes_without_bodies(home: Home, tmp_path: Path) -> None:
+    _kanban(home, "alpha", [_task(1)])
+    comments = [
+        ("t1", f"author{index % 4}", f"comment {index} " + "c" * 200, 1_700_000_000 + index)
+        for index in range(600)
+    ]
+    _child_rows(home, "alpha", comments=comments)
+    cfg = _kanban_cfg(home, ["alpha"])
+    pages = _walk(
+        "fleet_task_comments",
+        cfg,
+        {"board": "alpha", "task_id": "t1", "limit": _WALK_STEP_LIMIT, "include_body": False},
+        tmp_path,
+    )
+    rows = [row for page in pages for row in page["value"]["comments"]]
+    assert len(rows) == 600
+    assert len({row["id"] for row in rows}) == 600
+    assert all("body" not in row for row in rows)  # bodies stay off on every page
+    assert all(page["value"]["bodies_withheld"] is False for page in pages)
+    assert [(row["created_at"]) for row in rows] == sorted(
+        (row["created_at"] for row in rows), reverse=True
+    )
+    assert pages[-1]["value"]["has_more"] is False
+
+
+def test_comments_include_body_walk_withholds_bodies_but_keeps_paging(
+    home: Home, tmp_path: Path
+) -> None:
+    """Per-page body budget: a page that cannot fit its bodies drops them, never the paging."""
+    _kanban(home, "alpha", [_task(1)])
+    comments = [
+        ("t1", f"author{index % 4}", f"row {index} " + "z" * 4000, 1_700_000_000 + index)
+        for index in range(600)
+    ]
+    _child_rows(home, "alpha", comments=comments)
+    cfg = _kanban_cfg(home, ["alpha"])
+
+    pages = _walk(
+        "fleet_task_comments",
+        cfg,
+        {"board": "alpha", "task_id": "t1", "limit": 100, "include_body": True},
+        tmp_path,
+    )
+    assert len(pages) > 1
+    for page in pages:
+        # 100 x 4,000-char bodies would blow the 65,536-byte guard: bodies are withheld,
+        # the metadata still pages, and the withheld bodies are announced with a code on
+        # every page — including the terminal one, where the paging flags still close out.
+        assert page["value"]["bodies_withheld"] is True
+        assert page["code"] == "E_KANBAN_LIMIT_TRUNCATED"
+        assert "body excerpts were withheld" in page["reason"]
+        assert all(
+            row["body"] is None and row["body_omitted"] is True for row in page["value"]["comments"]
+        )
+        assert all(row["has_body"] is True for row in page["value"]["comments"])
+        assert all(row["chars"] > 0 for row in page["value"]["comments"])
+    rows = [row for page in pages for row in page["value"]["comments"]]
+    assert len({row["id"] for row in rows}) == 600
+
+    # The budget is per page, not per history: a small enough page does carry bodies.
+    _, small, _ = _call(
+        cfg,
+        "fleet_task_comments",
+        {"board": "alpha", "task_id": "t1", "limit": 10, "include_body": True},
+        tmp_path,
+    )
+    assert small["value"]["bodies_withheld"] is False
+    assert all(row["body"] for row in small["value"]["comments"])
+    assert small["value"]["has_more"] is True
+
+
+def test_comments_walk_terminates_past_a_single_oversized_row(home: Home, tmp_path: Path) -> None:
+    """A row that alone busts the guard is skipped-and-counted, never a count:0 page that
+    repeats its own offset — a naive ``while has_more`` walk must still reach every id once.
+
+    Bodies are capped to 2,000 chars before delivery, so the oversized row here is one whose
+    *author* is 70 KB: any single row whose delivered JSON exceeds 65,536 bytes takes this
+    path (comments or events), and the guard must advance past it instead of stalling.
+    """
+    _kanban(home, "alpha", [_task(1)])
+    fat = "f" * 70_000
+    comments = [
+        ("t1", fat if index == 5 else f"author{index}", f"comment {index}", 1_700_000_000 + index)
+        for index in range(12)
+    ]
+    _child_rows(home, "alpha", comments=comments)
+    cfg = _kanban_cfg(home, ["alpha"])
+
+    pages = _walk(
+        "fleet_task_comments",
+        cfg,
+        {"board": "alpha", "task_id": "t1", "limit": 5, "include_body": False},
+        tmp_path,
+    )
+
+    delivered = [row["id"] for page in pages for row in page["value"]["comments"]]
+    skipped = [item for page in pages for item in page["value"]["skipped"]]
+    # Union of delivered and skipped ids is the whole history: nothing silently lost.
+    assert len(delivered) + len(skipped) == 12
+    assert set(delivered) | {item["id"] for item in skipped} == set(range(1, 13))
+    assert [item["id"] for item in skipped] == [6]  # the 70 KB row, index 5 -> id 6
+    assert skipped[0]["created_at"] == 1_700_000_005
+    # Order survives the skip: created_at DESC, id DESC across the delivered rows.
+    assert delivered == [row for row in range(12, 0, -1) if row != 6]
+
+    skip_pages = [page for page in pages if page["value"]["oversized_skipped"]]
+    assert len(skip_pages) == 1
+    skipped_page = skip_pages[0]
+    assert skipped_page["value"]["offset"] == 6
+    assert skipped_page["value"]["count"] == 0
+    assert skipped_page["value"]["oversized_skipped"] == 1
+    assert skipped_page["value"]["dropped"] == 4  # withheld, and reachable at next_offset
+    assert skipped_page["value"]["next_offset"] == 7  # advanced exactly one past the skip
+    assert skipped_page["value"]["has_more"] is True
+    assert skipped_page["value"]["truncated"] is True
+    assert skipped_page["code"] == "E_KANBAN_LIMIT_TRUNCATED"
+    assert "skipped at this offset" in skipped_page["reason"]
+    assert "id 6" in skipped_page["reason"]
+    assert all(
+        page["value"]["oversized_skipped"] == 0 for page in pages if page is not skip_pages[0]
+    )
+
+
+def test_events_walk_terminates_past_a_single_oversized_row(home: Home, tmp_path: Path) -> None:
+    """The event guard takes the same skip path: an over-guard row never stalls the walk."""
+    _kanban(home, "alpha", [_task(1)])
+    fat_kind = "k" * 70_000
+    events = [
+        (
+            "t1",
+            fat_kind if index == 4 else f"event-{index}",
+            1_700_000_000 + index,
+            json.dumps({"status": "running"}),
+            None,
+        )
+        for index in range(9)
+    ]
+    _child_rows(home, "alpha", events=events)
+    cfg = _kanban_cfg(home, ["alpha"])
+
+    pages = _walk(
+        "fleet_task_events",
+        cfg,
+        {"board": "alpha", "task_id": "t1", "limit": 4},
+        tmp_path,
+    )
+    delivered = [row["id"] for page in pages for row in page["value"]["events"]]
+    skipped = [item for page in pages for item in page["value"]["skipped"]]
+    assert len(delivered) + len(skipped) == 9
+    assert set(delivered) | {item["id"] for item in skipped} == set(range(1, 10))
+    assert [item["id"] for item in skipped] == [5]  # index 4 -> id 5
+    assert skipped[0]["type"] == fat_kind[:64] + "…"
+    skip_page = next(page for page in pages if page["value"]["oversized_skipped"])
+    assert skip_page["value"]["count"] == 0
+    assert skip_page["value"]["next_offset"] == skip_page["value"]["offset"] + 1
+    assert skip_page["code"] == "E_KANBAN_LIMIT_TRUNCATED"
+    assert "skipped at this offset" in skip_page["reason"]
+    assert "id 5" in skip_page["reason"]
+
+
+def test_child_order_is_created_at_desc_then_id_desc_for_backfilled_rows(
+    home: Home, tmp_path: Path
+) -> None:
+    """docs/kanban.md promises created_at DESC, id DESC — rows written out of order prove it."""
+    _kanban(home, "alpha", [_task(1)])
+    stamps = [1_700_000_500, 1_700_000_100, 1_700_000_900, 1_700_000_100, 1_700_000_700]
+    comments = [
+        ("t1", f"author{index}", f"backfill {index}", stamp) for index, stamp in enumerate(stamps)
+    ]
+    _child_rows(home, "alpha", comments=comments)
+    cfg = _kanban_cfg(home, ["alpha"])
+
+    _, payload, _ = _call(cfg, "fleet_task_comments", {"board": "alpha", "task_id": "t1"}, tmp_path)
+    rows = payload["value"]["comments"]
+    # created_at DESC with id DESC breaking the 1_700_000_100 tie (ids 2 and 4).
+    assert [(row["created_at"], row["id"]) for row in rows] == [
+        (1_700_000_900, 3),
+        (1_700_000_700, 5),
+        (1_700_000_500, 1),
+        (1_700_000_100, 4),
+        (1_700_000_100, 2),
+    ]
+
+    # Same rows, walked two at a time: the concatenation must equal the single-page order.
+    walked: list[int] = []
+    offset = 0
+    for _step in range(10):
+        _, page, _ = _call(
+            cfg,
+            "fleet_task_comments",
+            {"board": "alpha", "task_id": "t1", "limit": 2, "offset": offset},
+            tmp_path,
+        )
+        walked.extend(row["id"] for row in page["value"]["comments"])
+        if not page["value"]["has_more"]:
+            break
+        offset = page["value"]["next_offset"]
+    assert walked == [3, 5, 1, 4, 2]
+
+    # Events follow the same documented order.
+    _child_rows(
+        home,
+        "alpha",
+        events=[
+            ("t1", "created", 1_700_000_050, json.dumps({"status": "queued"}), None),
+            ("t1", "claimed", 1_700_000_010, json.dumps({"by": "alice"}), None),
+            ("t1", "heartbeat", 1_700_000_080, None, None),
+        ],
+    )
+    _, events, _ = _call(cfg, "fleet_task_events", {"board": "alpha", "task_id": "t1"}, tmp_path)
+    assert [row["created_at"] for row in events["value"]["events"]] == [
+        1_700_000_080,
+        1_700_000_050,
+        1_700_000_010,
+    ]
+
+
+def test_events_payload_actor_is_an_allowlisted_hint(home: Home, tmp_path: Path) -> None:
+    """payload.actor is documented as the first actor hint, so the allowlist must carry it."""
+    _kanban(home, "alpha", [_task(1)])
+    _child_rows(
+        home,
+        "alpha",
+        events=[
+            (
+                "t1",
+                "claimed",
+                1_700_001_000,
+                json.dumps({"actor": "dana", "status": "running", "note": "x" * 5000}),
+                None,
+            )
+        ],
+    )
+    cfg = _kanban_cfg(home, ["alpha"])
+    _, payload, _ = _call(cfg, "fleet_task_events", {"board": "alpha", "task_id": "t1"}, tmp_path)
+    row = payload["value"]["events"][0]
+    assert row["actor"] == "dana"
+    assert row["payload"]["actor"] == "dana"
+    assert row["payload"]["status"] == "running"
+    assert "note" not in row["payload"]
+    assert row["payload_omitted"] == 1  # ``note`` withheld, ``actor`` no longer counts

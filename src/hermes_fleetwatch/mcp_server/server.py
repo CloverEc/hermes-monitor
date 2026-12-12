@@ -463,6 +463,52 @@ def build_server(
         return tool_impl.kanban_task_detail_document(cfg, board, task_id, tmp_root=tmp_root)
 
     @server.tool(
+        name="fleet_task_comments",
+        description=documents["fleet_task_comments"]["description"],
+        annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False),
+    )
+    def fleet_task_comments(
+        board: str,
+        task_id: str,
+        since: int | None = None,
+        limit: int | None = None,
+        include_body: bool = False,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        return tool_impl.kanban_task_comments_document(
+            cfg,
+            board,
+            task_id,
+            since=since,
+            limit=limit,
+            include_body=include_body,
+            offset=offset,
+            tmp_root=tmp_root,
+        )
+
+    @server.tool(
+        name="fleet_task_events",
+        description=documents["fleet_task_events"]["description"],
+        annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False),
+    )
+    def fleet_task_events(
+        board: str,
+        task_id: str | None = None,
+        since: int | None = None,
+        limit: int | None = None,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        return tool_impl.kanban_task_events_document(
+            cfg,
+            board,
+            task_id,
+            since=since,
+            limit=limit,
+            offset=offset,
+            tmp_root=tmp_root,
+        )
+
+    @server.tool(
         name="fleet_workers",
         description=documents["fleet_workers"]["description"],
         annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False),
