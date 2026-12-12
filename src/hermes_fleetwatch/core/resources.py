@@ -97,7 +97,6 @@ def collect_resources(
     pids = _gateway_live_pids(gateway)
     stats, proc_error = _ps_stats(pids, run)
     gate = ProfileGate.from_config(cfg) if gate is None else gate
-    denied = gate.denied(_discovered_profiles(home))
 
     return {
         "resources.cpu": _collect_cpu(stats, proc_error, pids, read_at),
@@ -105,19 +104,27 @@ def collect_resources(
             stats, proc_error, pids, run, plat, meminfo_path, read_at
         ),
         "resources.disk": _collect_disk(home, cfg, statvfs_fn, read_at),
-        "resources.usage": _collect_usage(home, cfg, sampled_at, read_at, denied=denied, gate=gate),
+        "resources.usage": _collect_usage(home, cfg, sampled_at, read_at, gate=gate),
     }
 
 
-def _discovered_profiles(home: Path) -> list[str]:
-    """Profile directory names present under ``home`` (evidence for the gate)."""
+def _profile_usage_skip(home: Path, gate: ProfileGate) -> frozenset[str]:
+    """Profile directories the usage walk must not measure.
+
+    Every top-level directory under ``profiles/`` the gate does not allow — a denied
+    profile *or* a ``.deleted`` tombstone.  The gate's discovery deliberately omits
+    tombstones from its *denied* evidence, so they have to be added back here: otherwise
+    the du walk would still bill a retired profile's bytes.  Excluded here, a hidden
+    subtree's bytes are absent from the buckets and totals exactly as if it never existed.
+    """
+    profiles = Path(home) / "profiles"
     try:
-        entries = sorted((Path(home) / "profiles").iterdir(), key=lambda item: item.name)
+        entries = profiles.iterdir()
     except OSError:
-        return []
-    return [
-        entry.name for entry in entries if entry.is_dir() and not entry.name.endswith(".deleted")
-    ]
+        return frozenset()
+    return frozenset(
+        entry.name for entry in entries if entry.is_dir() and not gate.allows(entry.name)
+    )
 
 
 # --- CPU ---------------------------------------------------------------------------
@@ -398,15 +405,17 @@ def _collect_usage(
     sampled_at: float,
     read_at: int,
     *,
-    denied: frozenset[str] = frozenset(),
     gate: ProfileGate | None = None,
 ) -> dict[str, Any]:
     home_path = Path(home)
     gate = ProfileGate.from_config(cfg) if gate is None else gate
     # QA-001: ``<home>/state.db`` is the default profile's database, so its size is
     # profile-attributed data — reported only when ``sessions.allow_profiles`` lists
-    # ``"default"``.  The disk buckets/``total_bytes`` stay host-scoped (a whole-home
-    # figure is not per-profile), but no per-file size of a hidden profile is published.
+    # ``"default"``.  The ``profiles/`` bucket is measured only over allowlisted
+    # profiles: a denied or ``.deleted`` profile subtree is pruned at the walk, so its
+    # bytes are absent from that bucket and from ``total_bytes`` exactly as if it never
+    # existed.  ``logs/``, ``cache/`` and the rest of the home stay host-level because
+    # they carry no per-profile breakdown.
     root_state_in_scope = gate.allows(DEFAULT_PROFILE)
     if not home_path.exists():
         return envelope(
@@ -424,7 +433,7 @@ def _collect_usage(
         cfg.resources.du_cache_ttl_s,
         cfg.resources.du_max_entries,
         sampled_at,
-        denied=denied,
+        denied=_profile_usage_skip(home_path, gate),
     )
     value: dict[str, Any] = {
         "buckets": du["buckets"],

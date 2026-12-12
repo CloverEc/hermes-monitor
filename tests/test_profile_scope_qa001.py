@@ -33,6 +33,7 @@ from mcp.client import streamable_http as streamable_http_mod
 from mcp.client.stdio import StdioServerParameters, stdio_client
 
 from hermes_fleetwatch.core.config import Config
+from hermes_fleetwatch.core.profile_scope import ProfileGate
 from hermes_fleetwatch.mcp_server import server as server_mod
 from tests.qa_scope_fixtures import (
     ALPHA,
@@ -571,6 +572,16 @@ def test_snapshot_board_run_trigger_is_collapsed(qa_cfg: Config, tmp_path: Path)
     assert runs["qaT1"]["profile"] is None
     assert runs["qaT2"]["profile"] == LIVE
     _assert_quiet(text, where="snapshot:runs")
+
+
+def test_names_profile_collapses_hidden_names_case_insensitively() -> None:
+    """Hidden ``ops`` is caught in any case; allowed ``ops-backup`` survives (N1/F4)."""
+    gate = ProfileGate(frozenset({"ops-backup"}))
+    denied = ("ops",)
+    for value in ("ops", "OPS", "Profile=OPS", "profiles/ops/state.db"):
+        assert gate.names_profile(value, denied) is True, value
+    for value in ("ops-backup", "OPS-BACKUP", "Profile=OPS-BACKUP", "xops", "ops-backup2"):
+        assert gate.names_profile(value, denied) is False, value
 
 
 # --- (g) the allowlist is auditable from the response itself -------------------------

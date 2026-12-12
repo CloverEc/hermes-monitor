@@ -618,6 +618,70 @@ def test_root_state_db_size_is_hidden_unless_default_is_allowlisted(tmp_path: Pa
     assert absent["state_db_wal_bytes"] == usage["value"]["state_db_wal_bytes"]
 
 
+def test_denied_and_tombstoned_profile_subtrees_are_absent_from_bucket_totals(
+    tmp_path: Path,
+) -> None:
+    """QA-001 N2: a hidden profile's bytes are absent, not merely unnamed.
+
+    ``allow=()`` must not bill any on-disk profile — not a live one, not a ``.deleted``
+    tombstone — and the buckets/totals must equal a home where those directories simply
+    do not exist.  Allowing ``live`` must yield exactly the live subtree, so deleting the
+    hidden siblings from a second fixture changes nothing observable.
+    """
+
+    def measure(home: Path, allow: tuple[str, ...]) -> dict:
+        out = collect_resources(
+            home,
+            _cfg(home, allow, disk_free_min_bytes=0, min_free_percent=0),
+            gateway=None,
+            run=_Run(),
+            now=1000,
+            platform="linux",
+            statvfs=lambda _path: _vfs(),
+            meminfo_path=_meminfo(tmp_path),
+        )
+        usage = out["resources.usage"]["value"]
+        return {
+            key: usage[key]
+            for key in (
+                "buckets",
+                "other_bytes",
+                "total_bytes",
+                "entries",
+                "profile_logs",
+                "state_db_bytes",
+                "state_db_wal_bytes",
+            )
+        }
+
+    home = tmp_path / "hermes"
+    _write(home / "profiles" / "live" / "state.db", 400)
+    _write(home / "profiles" / "live" / "logs" / "gateway.log", 100)
+    _write(home / "profiles" / "secret" / "state.db", 9_000)
+    _write(home / "profiles" / "secret" / "logs" / "gateway.log", 800)
+    _write(home / "profiles" / "gone.deleted" / "state.db", 7_000)
+    _write(home / "logs" / "fleet.log", 30)
+    _write(home / "other.txt", 3)
+
+    hidden = measure(home, ())
+    assert hidden["buckets"]["profiles"] == 0
+    assert hidden["profile_logs"] == {}
+    bare = tmp_path / "bare"
+    _write(bare / "logs" / "fleet.log", 30)
+    _write(bare / "other.txt", 3)
+    assert hidden == measure(bare, ())
+
+    scoped = measure(home, ("live",))
+    assert scoped["buckets"]["profiles"] == 500
+    assert scoped["profile_logs"] == {"live": 100}
+    live_only = tmp_path / "live-only"
+    _write(live_only / "profiles" / "live" / "state.db", 400)
+    _write(live_only / "profiles" / "live" / "logs" / "gateway.log", 100)
+    _write(live_only / "logs" / "fleet.log", 30)
+    _write(live_only / "other.txt", 3)
+    assert scoped == measure(live_only, ("live",))
+
+
 def test_usage_json_summary_is_parsed_and_secret_free(tmp_path: Path) -> None:
     home = tmp_path / "hermes"
     _write(home / "skills" / ".usage.json", 0)

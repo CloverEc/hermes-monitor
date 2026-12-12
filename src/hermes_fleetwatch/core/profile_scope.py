@@ -195,13 +195,20 @@ class ProfileGate:
         if self.allows(stripped):
             return False
         blocked = {name for name in denied if isinstance(name, str) and name}
-        if stripped in blocked:
+        # Names are compared case-insensitively, matching :meth:`hides` and the board's
+        # own ``lower(trim(...))`` profile filter: a hidden ``ops`` must collapse whether
+        # it is spelled ``ops``, ``OPS`` or ``Profile=OPS``.  An *allowed* name, by
+        # contrast, survives in any case — hidden ``ops`` must not blank allowed
+        # ``ops-backup`` / ``OPS-BACKUP``.
+        allowed_folded = {name.casefold() for name in self.allowed}
+        blocked_folded = {name.casefold() for name in blocked}
+        if stripped.casefold() in blocked_folded:
             return True
         for match in _ATTRIBUTION_RE.finditer(stripped):
-            if not self.allows(match.group(1)):
+            if match.group(1).casefold() not in allowed_folded:
                 return True
         for match in _PATH_RE.finditer(stripped):
-            if not self.allows(match.group(1)):
+            if match.group(1).casefold() not in allowed_folded:
                 return True
         return False
 

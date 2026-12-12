@@ -254,7 +254,11 @@ counts, hidden-counts, aggregate deltas, error codes, evidence paths or related 
   id-attribution joins against hidden stores, which the read-time gate deliberately does
   not perform; do not treat name-based log filtering as id-level containment.
 - **Aggregates are scoped.** Usage, status counts and resource tallies are computed only over
-  allowlisted profiles.
+  allowlisted profiles. In `resources.usage` the `profiles/` disk bucket is measured over
+  allowlisted profiles only — a denied profile's directory *and* a `.deleted` tombstone are
+  pruned from the walk, so their bytes are absent from that bucket and from `total_bytes`
+  exactly as if the directory never existed. Host-level sections that carry no per-profile
+  breakdown (`logs/`, `cache/`, the rest of the home) still describe the whole host.
 - **Board identity fields collapse.** `assignee`, comment `author`, event `actor`, run
   `profile` and the `created_by`/`updated_by`/`task_assignee` columns become `null` when they
   name an unlisted profile — the exact shape of `unassigned`, with `profile_known: false` and
@@ -266,7 +270,12 @@ counts, hidden-counts, aggregate deltas, error codes, evidence paths or related 
 - **Host-level liveness stays its own scope.** Host CPU/memory/disk totals, uptime and gateway
   process liveness (`gateway.pid`) remain visible even when `default` is not listed, because
   they describe the machine, not a profile. They never carry hidden-profile detail, counts or
-  a per-profile breakdown.
+  a per-profile breakdown. `gateway.state.active_agents` is likewise an **ungated host-level
+  count**: it is not per-profile and does not identify any profile.
+- **A home is a trust root (residual).** A `homes:` entry that points directly at a profile
+  directory is read as that profile, so configuring such a home is equivalent to allowlisting
+  it. The allowlist scopes the profiles *within* a trusted home; it does not defend a home you
+  chose to point at a specific profile directory.
 - **Free text is not scanned (pending owner ruling).** If an allowlisted board's task or
   comment text literally spells a hidden profile name, that prose is board content and is
   returned unchanged. This is the one known residual channel; scanning it is a separate

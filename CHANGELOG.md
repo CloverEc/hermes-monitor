@@ -81,6 +81,35 @@ belongs to the entry that changed it; earlier, still-correct counts stay as reco
     `test_hidden_collapsed_identity_matches_a_genuinely_unowned_row` and the
     absent-state-db-equals-hidden-profile case in `tests/test_resources.py`.
 
+  *Review round 2 (independent review, APPROVE with closing items):*
+
+  - **Hidden names collapse in any case (N1).** `names_profile` compared case-sensitively
+    while `hides` is case-insensitive, so a hidden `ops` still leaked as the assignee `OPS`
+    on an allowlisted board. The exact and anchored (`profile=` / `profiles/…/`) comparisons
+    are now casefolded; the `allows()` short-circuit runs first, so an *allowed*
+    `ops-backup` / `OPS-BACKUP` still survives. The conservative substring rule in the
+    ingestion log filter is unchanged. Unit test:
+    `test_names_profile_collapses_hidden_names_case_insensitively`.
+  - **Denied profile subtrees are absent from disk buckets, not merely unnamed (N2).**
+    The `resources.usage` walk now prunes every `profiles/` directory the gate does not
+    allow — including `.deleted` tombstones that discovery omits — so their bytes are absent
+    from `buckets.profiles` and `total_bytes` exactly as in a home where they never existed.
+    Host sections with no per-profile breakdown (`logs/`, `cache/`, the rest of the home)
+    still cover the whole host. Test:
+    `test_denied_and_tombstoned_profile_subtrees_are_absent_from_bucket_totals`.
+  - **Schema drift removed (N3).** `fleet_status.json` dropped the stale
+    `profile_activity_hidden` / `profile_activity_note` `x-payload-keys` entries and rewrites
+    the description to the invisibility contract (no hidden-count field exists).
+    `test_removed_hidden_count_fields_appear_nowhere_under_schema` scans every
+    `schema/*.json` so the field names cannot creep back. Broader idea, not implemented
+    here: a generic check that each `x-payload-keys` entry appears in the tool's reference
+    payload, or is legitimately conditional.
+  - **Docs (N4 / residual 3).** `docs/config.md` now records that host metrics are
+    allowlist-scoped where attributable, that `gateway.state.active_agents` is an ungated
+    host-level count, and that a `homes:` entry pointing directly at a profile directory is
+    equivalent to allowlisting it (a home is a trust root). Tests: 1155 passed (matrix
+    without the MCP transport modules: 985).
+
 - **M3.2 — kanban comment bodies are opt-in, budgeted and redacted (FM-32a.3).**
   `core.kanban_ro.list_comments` now returns `body_chars`/`has_body` only by default;
   `include_body=True` (or `kanban.include_comment_body`) adds a redacted body capped at
