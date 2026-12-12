@@ -19,6 +19,7 @@ import json
 import os
 import sqlite3
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -470,26 +471,43 @@ def test_every_tool_hides_q1b_channels_over_stdio(home: Path, tmp_path: Path) ->
 # --- denied-vs-absent and empty-allowlist parity --------------------------------------
 
 
-def test_denied_and_absent_worker_targets_share_one_envelope(cfg: Config, tmp_path: Path) -> None:
-    """The only changed tool that takes a subject argument answers identically."""
+def test_denied_and_absent_worker_targets_share_one_envelope(
+    cfg: Config, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The only changed tool that takes a subject argument answers identically.
+
+    CI on head ``1d4f3e2`` was red here: the wall clock ticked a whole second between
+    the two calls, so ``last_claim_age_s`` moved 140 -> 141 while every other field
+    stayed equal.  The age is derived solely from ``tools._now()`` — the same injectable
+    clock seam ``_now(read_at=...)`` exposes to tests — so the fix pins that reference
+    clock to one instant for both calls.  The comparison then runs with NO excluded
+    fields at all: the two envelopes must be byte-identical structures, not
+    "identical after dropping whatever moved".  The deliberate ``sleep`` re-creates the
+    second-boundary crossing that broke CI; with the clock pinned the pair stays
+    deterministic anyway, and the positive-control assertions below prove the field is
+    a real clock-derived value rather than something blanked out.
+    """
+    from hermes_fleetwatch.mcp_server import tools as tools_mod
+
+    pinned = int(time.time()) + 100_000  # every planted claim stays positively aged
+    monkeypatch.setattr(tools_mod, "_now", lambda read_at=None: pinned)
+
     denied = _call(cfg, "fleet_workers", {"board": ALPHA, "profile": NX}, tmp_path)
+    time.sleep(1.05)  # the exact condition that produced the 140 vs 141 CI flake
     absent = _call(cfg, "fleet_workers", {"board": ALPHA, "profile": MISSING}, tmp_path)
     assert denied[0] is absent[0]
-
-    def timeless(value: Any) -> Any:
-        """Drop clock fields anywhere in the envelope; the answer must not move."""
-        if isinstance(value, dict):
-            return {
-                key: timeless(item)
-                for key, item in value.items()
-                if key not in {"read_at", "staleness_s", "sampled_at", "age_s", "now"}
-            }
-        if isinstance(value, list):
-            return [timeless(item) for item in value]
-        return value
-
-    assert timeless(denied[1]) == timeless(absent[1])
+    assert denied[1] == absent[1]  # strict under the pinned clock: nothing excluded
     assert NX not in denied[2]
+
+    # Positive control: the equality is a shared answer, not erased fields.  Under the
+    # pinned clock the age must still be a computed integer, equal to the pinned stamp
+    # minus the board's own last claim, and the envelope must carry the pinned stamp.
+    value = denied[1]["value"]
+    entry = value["boards"][0]
+    assert entry["last_claim_at"] is not None, "the fixture must plant a claim"
+    assert entry["last_claim_age_s"] == pinned - entry["last_claim_at"]
+    assert value["last_claim_age_s"] == pinned - value["last_claim_at"]
+    assert denied[1]["read_at"] == pinned
 
 
 def test_empty_allowlist_denies_every_changed_surface(home: Path, tmp_path: Path) -> None:

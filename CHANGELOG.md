@@ -439,6 +439,11 @@ belongs to the entry that changed it; earlier, still-correct counts stay as reco
     casefold variants, denied-vs-absent equivalence, an empty allowlist, cursor stability and the
     65,536-byte comment budget, and a sentinel/canary sweep runs across all 17 tools over
     in-process, HTTP and stdio transports. Reverting any one fix turns at least one test red.
+    The denied-vs-absent worker parity test now pins `tools._now()` to one instant for both
+    calls (and sleeps through a deliberate second boundary) so the envelopes compare strictly,
+    with no excluded fields; positive-control assertions keep `last_claim_age_s` a real
+    computed value rather than a blanked one — a regression that let the CI clock tick 140 →
+    141 between the two calls is now a red test, not a flake.
 
 - **FM-33c — issue forms that ask for sanitized evidence.** `.github/ISSUE_TEMPLATE/` gains a
   bug report and a feature request, both as GitHub issue forms (`name`/`description`/`labels`
