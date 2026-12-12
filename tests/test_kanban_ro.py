@@ -37,6 +37,8 @@ from hermes_fleetwatch.core.kanban_ro import (
     list_events,
     list_tasks,
     read_board_snapshot,
+    read_task_detail,
+    read_workers,
 )
 from hermes_fleetwatch.core.redact import redact_text
 
@@ -1135,3 +1137,95 @@ def test_comment_body_masks_pem_key_before_the_char_cap(tmp_path: Path) -> None:
     assert len(row["body"]) == 20
     assert row["body_truncated"] is True
     assert row["body_chars"] == len("intro [REDACTED:PEM] outro")
+
+
+# --- FM-32a.4.2: task detail and worker claims ---------------------------------------
+
+
+def test_read_task_detail_reports_counts_and_absent_links(tmp_path: Path) -> None:
+    """Counts are numbers only; a missing ``task_links`` table is ``links_available=False``."""
+    home = _home(tmp_path)
+    detail = read_task_detail(
+        _board(home), "t_0001", cfg=_cfg(home), tmp_root=tmp_path / "scratch", prefer="copy"
+    )
+    assert detail is not None
+    assert detail.row["id"] == "t_0001"
+    assert detail.row["title"] == "First"
+    assert detail.row["body"] == "body one"
+    assert detail.row["body_truncated"] is False
+    assert detail.comment_count == 2
+    assert detail.event_count == 3
+    assert detail.links_available is False
+    assert detail.parents == [] and detail.children == []
+    assert detail.tier == "copy"
+
+
+def test_read_task_detail_absent_is_none_not_an_error(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    assert (
+        read_task_detail(
+            _board(home), "t_nope", cfg=_cfg(home), tmp_root=tmp_path / "scratch", prefer="copy"
+        )
+        is None
+    )
+
+
+def test_read_workers_uses_status_when_ended_at_is_absent(tmp_path: Path) -> None:
+    """The fixture's ``task_runs`` has no ``ended_at``: open means a non-terminal status."""
+    home = _home(tmp_path)
+    conn = sqlite3.connect(home / "kanban" / "boards" / "alpha" / "kanban.db")
+    try:
+        _ins(
+            conn,
+            "task_runs",
+            [
+                {"task_id": "t_0001", "profile": "maint-lead", "status": "running"},
+                {"task_id": "t_0002", "profile": "review", "status": "completed"},
+                {"task_id": "t_0003", "profile": "review", "status": "crashed"},
+            ],
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    read = read_workers(
+        _board(home),
+        cfg=_cfg(home),
+        tmp_root=tmp_path / "scratch",
+        read_at=BASE_TS + 100,
+        prefer="copy",
+    )
+    assert "status" in read.basis
+    assert read.runs_total == 3
+    assert [row["task_id"] for row in read.rows] == ["t_0001"]
+    # No timestamps in this schema: ages are None, and nothing claims liveness.
+    assert read.rows[0]["claim_age_s"] is None
+    assert read.rows[0]["liveness"] == "claim_open"
+    assert read.rows[0]["liveness_proven"] is False
+    assert read.last_claim_at is None
+
+
+def test_read_workers_board_without_task_runs_says_so_instead_of_zero_claims(
+    tmp_path: Path,
+) -> None:
+    home = _home(tmp_path)
+    boards = home / "kanban" / "boards"
+    (boards / "gamma").mkdir(parents=True, exist_ok=True)
+    (boards / "gamma" / "board.json").write_text(json.dumps({"slug": "gamma"}), encoding="utf-8")
+    conn = sqlite3.connect(boards / "gamma" / "kanban.db")
+    try:
+        conn.execute(
+            "CREATE TABLE tasks ("
+            "id TEXT PRIMARY KEY, status TEXT NOT NULL, created_at INTEGER NOT NULL)"
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    read = read_workers(
+        _board(home, "gamma"),
+        cfg=_cfg(home, ("gamma",)),
+        tmp_root=tmp_path / "scratch",
+        prefer="copy",
+    )
+    assert read.rows == []
+    assert "no task_runs table" in read.basis
+    assert read.runs_total == 0

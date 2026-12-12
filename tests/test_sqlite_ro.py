@@ -105,6 +105,42 @@ def test_shm_absent_small_uses_copy_tier_and_captures_wal(tmp_path: Path) -> Non
     assert temp_dir is not None and not temp_dir.exists()
 
 
+def test_prefer_copy_never_opens_the_live_file_even_with_shm(tmp_path: Path) -> None:
+    """``prefer="copy"`` must not take the backup/ro rungs: both touch the live file.
+
+    A WAL-active board has a ``-shm`` while the writer holds it, which is exactly the
+    case the ``auto`` ladder serves with a backup or a direct ``mode=ro`` handle. The
+    copy tier must copy the trio instead and leave the board directory byte-identical.
+    """
+    db = tmp_path / "live" / "kanban.db"
+    db.parent.mkdir()
+    scratch = tmp_path / "scratch"
+    with pending_wal_db(db) as _writer:
+        assert Path(str(db) + "-shm").exists()
+        before = sorted(entry.name for entry in db.parent.iterdir())
+        with read_db(db, tmp_root=scratch, prefer="copy") as read:
+            assert read.tier == "copy"
+            assert read.code is None
+            assert read.temp_dir is not None and read.temp_dir.is_dir()
+            assert _values(read.conn) == ["base", "base2", "pending"]
+        assert sorted(entry.name for entry in db.parent.iterdir()) == before
+
+
+def test_prefer_copy_refuses_a_large_file_rather_than_copying(tmp_path: Path) -> None:
+    big = tmp_path / "state.db"
+    conn = sqlite3.connect(big)
+    conn.execute("CREATE TABLE t (x)")
+    conn.close()
+    with open(big, "r+b") as handle:
+        handle.truncate(4096)
+    read = read_db(big, tmp_root=tmp_path / "scratch", copy_small_max_bytes=1024, prefer="copy")
+    assert read.tier == "unreachable"
+    assert read.code == "E_LOCK_ABSENT_RO_FAIL"
+    assert read.conn is None
+    assert "prefer=copy" in read.reason
+    assert not (tmp_path / "scratch").exists()
+
+
 def test_copy_tier_is_unpackable_tuple(tmp_path: Path) -> None:
     db = tmp_path / "small.db"
     conn = sqlite3.connect(db)

@@ -12,10 +12,7 @@ SCHEMA_DIR = Path(__file__).resolve().parents[1] / "src" / "hermes_fleetwatch" /
 TOOLS = (
     "fleet_status",
     "fleet_nodes",
-    "fleet_boards",
     "fleet_board_snapshot",
-    "fleet_task_detail",
-    "fleet_worker_liveness",
     "fleet_stalls",
     "fleet_resources",
     "fleet_dispatch_guard",
@@ -52,6 +49,19 @@ PROVIDER_TOOLS = (
     "fleet_provider_limits",
 )
 
+#: FM-32a.4 kanban tools. ``fleet_boards`` is the allowlist inventory (no arguments at
+#: all); ``fleet_tasks`` is board-scoped with offset paging and the 500-row cap. Neither
+#: takes the node/board/since/limit quartet: the allowlist replaces the "every board"
+#: default, and offset paging replaces opaque cursors. ``fleet_task_detail`` names one task
+#: (board + task_id, no paging) and ``fleet_workers`` scopes open claims by board/profile
+#: with the same 500-row cap.
+KANBAN_TOOLS = (
+    "fleet_boards",
+    "fleet_tasks",
+    "fleet_task_detail",
+    "fleet_workers",
+)
+
 
 def _load(name: str) -> dict:
     return json.loads((SCHEMA_DIR / f"{name}.json").read_text(encoding="utf-8"))
@@ -67,6 +77,7 @@ def test_exactly_the_tool_list_exists() -> None:
         | set(SESSION_TOOLS)
         | set(USAGE_TOOLS)
         | set(PROVIDER_TOOLS)
+        | set(KANBAN_TOOLS)
         | set(MCP_DOC_TOOLS)
         | {CONFIG_SCHEMA}
     )
@@ -77,7 +88,7 @@ def test_envelope_schema_exists() -> None:
 
 
 @pytest.mark.parametrize(
-    "name", TOOLS + SESSION_TOOLS + USAGE_TOOLS + PROVIDER_TOOLS + MCP_DOC_TOOLS
+    "name", TOOLS + SESSION_TOOLS + USAGE_TOOLS + PROVIDER_TOOLS + KANBAN_TOOLS + MCP_DOC_TOOLS
 )
 def test_tool_schema_parses(name: str) -> None:
     doc = _load(name)
@@ -105,14 +116,14 @@ def test_status_schema_declares_only_what_it_honours() -> None:
 
 
 @pytest.mark.parametrize(
-    "name", TOOLS + SESSION_TOOLS + USAGE_TOOLS + PROVIDER_TOOLS + MCP_DOC_TOOLS
+    "name", TOOLS + SESSION_TOOLS + USAGE_TOOLS + PROVIDER_TOOLS + KANBAN_TOOLS + MCP_DOC_TOOLS
 )
 def test_tool_output_schema_refs_envelope(name: str) -> None:
     assert _load(name)["outputSchema"] == {"$ref": "core/envelope.schema.json"}
 
 
 @pytest.mark.parametrize(
-    "name", TOOLS + SESSION_TOOLS + USAGE_TOOLS + PROVIDER_TOOLS + MCP_DOC_TOOLS
+    "name", TOOLS + SESSION_TOOLS + USAGE_TOOLS + PROVIDER_TOOLS + KANBAN_TOOLS + MCP_DOC_TOOLS
 )
 def test_tool_payload_keys_documented(name: str) -> None:
     doc = _load(name)
@@ -340,3 +351,116 @@ def test_provider_limits_params_are_the_closed_design_set() -> None:
     }
     assert schema["additionalProperties"] is False
     assert schema["properties"]["limit"]["maximum"] == 500
+
+
+def test_boards_takes_no_arguments() -> None:
+    """``fleet_boards`` publishes the allowlist, so there is nothing for a caller to scope."""
+    schema = _load("fleet_boards")["inputSchema"]
+    assert schema["properties"] == {}
+    assert "required" not in schema
+    assert schema["additionalProperties"] is False
+
+
+def test_tasks_requires_board_and_caps_limit_at_500() -> None:
+    """The 500-row hard cap matches ``read_board``; >500 is clamped, never an error."""
+    schema = _load("fleet_tasks")["inputSchema"]
+    assert schema["required"] == ["board"]
+    assert schema["properties"]["limit"]["maximum"] == 500
+    assert schema["properties"]["limit"]["minimum"] == 1
+    assert schema["properties"]["offset"]["minimum"] == 0
+    assert schema["additionalProperties"] is False
+
+
+def test_tasks_declares_the_offset_paging_contract() -> None:
+    keys = set(_load("fleet_tasks")["x-payload-keys"])
+    for key in ("has_more", "next_offset", "truncated", "dropped", "limit_clamped", "tasks"):
+        assert key in keys
+
+
+def test_task_detail_params_are_board_and_task_id_only() -> None:
+    """Detail reads one named task: no node/since/limit quartet and no paging."""
+    schema = _load("fleet_task_detail")["inputSchema"]
+    assert set(schema["properties"]) == {"board", "task_id"}
+    assert schema["required"] == ["board", "task_id"]
+    assert schema["additionalProperties"] is False
+
+
+def test_task_detail_declares_the_excerpt_and_count_contract() -> None:
+    keys = set(_load("fleet_task_detail")["x-payload-keys"])
+    for key in (
+        "task",
+        "parents",
+        "children",
+        "links_limit",
+        "parents_total",
+        "children_total",
+        "parents_truncated",
+        "children_truncated",
+        "parents_dropped",
+        "children_dropped",
+        "links_truncated",
+        "comment_count",
+        "event_count",
+        "body_budget_chars",
+        "tier",
+    ):
+        assert key in keys
+    # Part 3 owns comment bodies and event payloads; this tool must not advertise them.
+    assert "comments" not in keys
+    assert "events" not in keys
+
+
+def test_workers_params_are_the_kanban_scope_set() -> None:
+    """Claims are scoped by board/profile; the 500-row cap matches ``read_workers``."""
+    schema = _load("fleet_workers")["inputSchema"]
+    assert set(schema["properties"]) == {"board", "profile", "limit"}
+    assert schema["properties"]["limit"]["maximum"] == 500
+    assert schema["properties"]["limit"]["minimum"] == 1
+    assert schema["additionalProperties"] is False
+
+
+def test_workers_declares_the_liveness_caveat() -> None:
+    keys = set(_load("fleet_workers")["x-payload-keys"])
+    for key in ("boards", "claims", "runs_total", "staleness", "liveness_caveat", "tier"):
+        assert key in keys
+
+
+def test_envelope_code_enum_is_the_closed_error_vocabulary() -> None:
+    """The published enum must list every emitted code — a stale enum rejects real envelopes."""
+    from hermes_fleetwatch.core import ERROR_CODES
+
+    doc = json.loads((SCHEMA_DIR / "core" / "envelope.schema.json").read_text(encoding="utf-8"))
+    enum = doc["properties"]["code"]["enum"]
+    assert None in enum
+    assert sorted(code for code in enum if code is not None) == sorted(ERROR_CODES)
+    # Additive vocabulary growth is not a breaking change: the version stays put.
+    assert doc["properties"]["schema_version"]["const"] == 1
+
+
+def test_boards_row_schema_keeps_unread_counts_nullable() -> None:
+    """missing != empty: counts are ``integer|null`` / ``object|null``, never implicitly 0."""
+    row = _load("fleet_boards")["x-row-schema"]
+    for field, kind in (
+        ("task_count", "integer"),
+        ("counts_by_status", "object"),
+        ("last_activity_at", "integer"),
+        ("tier", "string"),
+    ):
+        assert row["properties"][field]["type"] == [kind, "null"]
+    assert row["properties"]["duplicate_homes"]["type"] == "boolean"
+    assert set(row["required"]) == {
+        "host",
+        "home",
+        "profile",
+        "board",
+        "workspace",
+        "db_present",
+        "state",
+        "code",
+        "reason",
+        "counts_by_status",
+        "task_count",
+        "last_activity_at",
+        "duplicate_homes",
+        "tier",
+    }

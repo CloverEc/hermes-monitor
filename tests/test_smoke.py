@@ -45,6 +45,10 @@ EXPECTED_ERROR_CODES = (
     "E_LOCK_ABSENT_RO_FAIL",
     "E_PARSE",
     "E_NOT_FOUND",
+    # FM-32a.4.1: an allowlisted board whose database exists but cannot be read. Registered
+    # next to ``E_NOT_FOUND`` because the two are the "absent" and "unreadable" halves of the
+    # same question and must stay visible side by side.
+    "E_UNAVAILABLE",
     "E_PLATFORM_UNSUPPORTED",
     "E_PID_REUSED",
     "E_STALE_BUDGET",

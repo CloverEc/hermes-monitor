@@ -18,13 +18,18 @@ import os
 import re
 import shlex
 import shutil
+import sqlite3
 import subprocess
 import sys
+import time
 import types
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
+from mcp import ClientSession
+from mcp.client import streamable_http as streamable_http_mod
 from mcp.shared.memory import create_connected_server_and_client_session
 
 from hermes_fleetwatch import core as core_mod
@@ -111,7 +116,8 @@ def _list_tools(cfg: Config) -> list[Any]:
 # --- tool list and schema sync ------------------------------------------------------
 
 
-def test_advertises_exactly_the_seven_tools(cfg: Config) -> None:
+def test_advertises_exactly_the_published_tools(cfg: Config) -> None:
+    assert len(TOOL_NAMES) == 15
     assert [tool.name for tool in _list_tools(cfg)] == list(TOOL_NAMES)
 
 
@@ -120,7 +126,7 @@ def test_every_tool_advertises_read_only_hints(cfg: Config) -> None:
 
     ChatGPT treats a tool *without* the hint as a write action and asks for confirmation
     ("Tools without this hint are treated as write actions"), which is why docs/chatgpt-connect.md
-    tells readers the seven tools are not treated as writes. The annotations were set at
+    tells readers the fifteen tools are not treated as writes. The annotations were set at
     construction and never asserted to survive the handshake — this closes that gap for every
     tool, and pins ``openWorldHint: false`` so no tool claims to reach the open world.
     """
@@ -1153,3 +1159,983 @@ def test_importing_the_mcp_package_does_not_import_the_sdk() -> None:
         [sys.executable, "-c", code], capture_output=True, text=True, check=False, timeout=120
     )
     assert run.returncode == 0, run.stderr
+
+
+# --- kanban: fleet_boards / fleet_tasks (FM-32a.4.1) --------------------------------
+#
+# The fixtures are synthetic kanban databases copied into the same throwaway home the other
+# MCP tests use. Nothing here reads a real Hermes home, an auth file or an env file.
+
+KANBAN_SCHEMA = """
+CREATE TABLE IF NOT EXISTS tasks (
+    id TEXT PRIMARY KEY,
+    title TEXT,
+    body TEXT,
+    status TEXT,
+    assignee TEXT,
+    priority TEXT,
+    created_by TEXT,
+    created_at INTEGER,
+    started_at INTEGER,
+    completed_at INTEGER,
+    last_heartbeat_at INTEGER,
+    result TEXT
+);
+CREATE TABLE IF NOT EXISTS task_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id TEXT,
+    kind TEXT,
+    created_at INTEGER,
+    payload TEXT,
+    run_id TEXT
+);
+CREATE TABLE IF NOT EXISTS task_comments (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id TEXT,
+    author TEXT,
+    body TEXT,
+    created_at INTEGER
+);
+"""
+
+
+def _kanban(home: Home, slug: str, rows: list[tuple[Any, ...]] = ()) -> Path:
+    path = home.root / "kanban" / "boards" / slug / "kanban.db"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    con = sqlite3.connect(path)
+    try:
+        con.execute("PRAGMA journal_mode=WAL")
+        con.executescript(KANBAN_SCHEMA)
+        con.executemany(
+            "INSERT INTO tasks (id, title, status, assignee, priority, created_by,"
+            " created_at, last_heartbeat_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            rows,
+        )
+        con.commit()
+    finally:
+        con.close()
+    return path
+
+
+def _wal_kanban(home: Home, slug: str, rows: list[tuple[Any, ...]] = ()) -> Path:
+    """A board with an uncheckpointed ``-wal`` and no ``-shm``, as a crashed writer leaves it.
+
+    The db + ``-wal`` are staged while a writer holds them; closing the writer removes
+    both sidecars, so they are put back afterwards. That leaves the directory in the one
+    state where a live ``mode=ro`` open creates a ``-shm`` — the sidecar the copy tier
+    must never create.
+    """
+    path = home.root / "kanban" / "boards" / slug / "kanban.db"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    stage = home.root / ".kanban-stage"
+    stage.mkdir()
+    con = sqlite3.connect(path)
+    try:
+        con.execute("PRAGMA journal_mode=WAL")
+        con.execute("PRAGMA wal_autocheckpoint=0")
+        con.executescript(KANBAN_SCHEMA)
+        con.executemany(
+            "INSERT INTO tasks (id, title, status, assignee, priority, created_by,"
+            " created_at, last_heartbeat_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            rows,
+        )
+        con.commit()
+        shutil.copy2(path, stage / "kanban.db")
+        shutil.copy2(path.with_name("kanban.db-wal"), stage / "kanban.db-wal")
+    finally:
+        con.close()
+    for name in ("kanban.db", "kanban.db-wal"):
+        shutil.copy2(stage / name, path.parent / name)
+    shutil.rmtree(stage)
+    assert (path.parent / "kanban.db-wal").exists()
+    assert not (path.parent / "kanban.db-shm").exists()
+    return path
+
+
+def _task(row: int, title: str | None = None, *, status: str = "running") -> tuple[Any, ...]:
+    return (
+        f"t{row}",
+        title if title is not None else f"task {row}",
+        status,
+        "alice",
+        "P1",
+        "bob",
+        BASE + row,
+        BASE + row + 5,
+    )
+
+
+def _kanban_cfg(home: Home, include: list[str], **kanban: Any) -> Config:
+    return Config.from_mapping(
+        {"homes": [str(home.root)], "boards": {"include": include}, "kanban": kanban}
+    )
+
+
+def test_kanban_tools_are_advertised_over_stdio_and_http(cfg: Config) -> None:
+    """One registry, two transports: the HTTP handshake must advertise the same 15 tools."""
+    server = server_mod.build_server(cfg, host="127.0.0.1", port=8765)
+    app = server.streamable_http_app()
+
+    # ``streamablehttp_client`` is the deprecated-but-supported entry point that still takes an
+    # ``httpx_client_factory``; the newer spelling wants an httpx2 client, so the ASGI transport
+    # is supplied through the factory instead.
+    entry_point = "streamablehttp_client"
+    open_stream = getattr(streamable_http_mod, entry_point)
+
+    def factory(*_args: Any, **_kwargs: Any) -> Any:
+        return httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:8765"
+        )
+
+    async def go() -> dict[str, Any]:
+        async with server.session_manager.run():
+            async with open_stream("http://127.0.0.1:8765/mcp", httpx_client_factory=factory) as (
+                read,
+                write,
+                _,
+            ):
+                async with ClientSession(read, write) as session:
+                    await session.initialize()
+                    listed = await session.list_tools()
+                    return {
+                        tool.name: tool.model_dump(by_alias=True)["inputSchema"]
+                        for tool in listed.tools
+                    }
+
+    over_http = asyncio.run(go())
+    assert list(over_http) == list(TOOL_NAMES)
+    assert {"fleet_boards", "fleet_tasks"} <= set(over_http)
+    over_stdio = {
+        tool.name: tool.model_dump(by_alias=True)["inputSchema"] for tool in _list_tools(cfg)
+    }
+    assert over_http == over_stdio
+
+
+def test_boards_lists_only_the_allowlist(home: Home, tmp_path: Path) -> None:
+    _kanban(home, "alpha", [_task(1), _task(2, status="done")])
+    _kanban(home, "beta", [_task(3)])  # on disk, not allowlisted
+    cfg = _kanban_cfg(home, ["alpha"])
+    is_error, payload, _ = _call(cfg, "fleet_boards", {}, tmp_path)
+    assert is_error is False
+    assert payload["signal"] == "kanban.boards"
+    assert payload["state"] == "ok"
+    value = payload["value"]
+    assert value["allowlist"] == ["alpha"]
+    assert [board["board"] for board in value["boards"]] == ["alpha"]
+    board = value["boards"][0]
+    assert board["state"] == "ok"
+    assert board["counts_by_status"] == {"done": 1, "running": 1}
+    assert board["task_count"] == 2
+    assert board["last_activity_at"] == BASE + 2
+    assert board["host"]["node_id"]
+    assert board["profile"] == "home"
+
+
+def test_boards_missing_db_is_a_coded_row_not_an_empty_list(home: Home, tmp_path: Path) -> None:
+    """missing != empty: an allowlisted board with no database is a row with a code."""
+    cfg = _kanban_cfg(home, ["ghost"])
+    is_error, payload, _ = _call(cfg, "fleet_boards", {}, tmp_path)
+    assert is_error is False
+    assert payload["state"] == "unreachable"
+    assert payload["code"] in {"E_NOT_FOUND", "E_UNAVAILABLE"}
+    boards = payload["value"]["boards"]
+    assert len(boards) == 1
+    assert boards[0]["board"] == "ghost"
+    assert boards[0]["state"] == "unreachable"
+    assert boards[0]["code"] == payload["code"]
+
+
+def test_boards_empty_allowlist_is_empty_not_a_failure(home: Home, tmp_path: Path) -> None:
+    cfg = _kanban_cfg(home, [])
+    is_error, payload, _ = _call(cfg, "fleet_boards", {}, tmp_path)
+    assert is_error is False
+    assert payload["state"] == "empty"
+    assert payload["value"]["boards"] == []
+    assert payload["value"]["count"] == 0
+
+
+def test_tasks_pages_with_offset(home: Home, tmp_path: Path) -> None:
+    _kanban(home, "alpha", [_task(1), _task(2), _task(3)])
+    cfg = _kanban_cfg(home, ["alpha"])
+    _, first, _ = _call(cfg, "fleet_tasks", {"board": "alpha", "limit": 2}, tmp_path)
+    value = first["value"]
+    assert first["state"] == "ok"
+    assert [row["id"] for row in value["tasks"]] == ["t3", "t2"]
+    assert value["has_more"] is True
+    assert value["next_offset"] == 2
+    assert value["limit"] == 2 and value["limit_requested"] == 2
+
+    _, second, _ = _call(cfg, "fleet_tasks", {"board": "alpha", "limit": 2, "offset": 2}, tmp_path)
+    value = second["value"]
+    assert [row["id"] for row in value["tasks"]] == ["t1"]
+    assert value["has_more"] is False
+    assert value["next_offset"] is None
+
+
+def test_tasks_clamps_limit_over_the_hard_cap(home: Home, tmp_path: Path) -> None:
+    _kanban(home, "alpha", [_task(1)])
+    cfg = _kanban_cfg(home, ["alpha"])
+    is_error, payload, _ = _call(cfg, "fleet_tasks", {"board": "alpha", "limit": 1000}, tmp_path)
+    assert is_error is False
+    value = payload["value"]
+    assert value["limit"] == 500
+    assert value["limit_requested"] == 1000
+    assert value["limit_clamped"] is True
+    assert value["truncated"] is True
+
+
+def test_tasks_redacts_titles(home: Home, tmp_path: Path) -> None:
+    _kanban(home, "alpha", [_task(1, f"rotate {ALPHA_SECRET} now")])
+    cfg = _kanban_cfg(home, ["alpha"])
+    _, payload, _ = _call(cfg, "fleet_tasks", {"board": "alpha"}, tmp_path)
+    title = payload["value"]["tasks"][0]["title"]
+    assert ALPHA_SECRET not in title
+    assert "REDACTED" in title
+
+
+def test_tasks_refuses_a_board_outside_the_allowlist_without_disclosing_it(
+    home: Home, tmp_path: Path
+) -> None:
+    """A board that exists and a board that does not must be indistinguishable (E_FORBIDDEN)."""
+    _kanban(home, "outside", [_task(1)])
+    cfg = _kanban_cfg(home, ["alpha"])
+    _, existing, _ = _call(cfg, "fleet_tasks", {"board": "outside"}, tmp_path)
+    _, missing, _ = _call(cfg, "fleet_tasks", {"board": "no-such-board"}, tmp_path)
+    for payload in (existing, missing):
+        assert payload["state"] == "unreachable"
+        assert payload["code"] == "E_FORBIDDEN"
+        assert payload["value"]["tasks"] == []
+        assert "not allowed" in payload["reason"]
+    assert existing["reason"].replace("'outside'", "'X'") == missing["reason"].replace(
+        "'no-such-board'", "'X'"
+    )
+
+
+def test_tasks_allowlisted_board_without_a_database_is_not_found(
+    home: Home, tmp_path: Path
+) -> None:
+    cfg = _kanban_cfg(home, ["alpha"])
+    _, payload, _ = _call(cfg, "fleet_tasks", {"board": "alpha"}, tmp_path)
+    assert payload["state"] == "unreachable"
+    assert payload["code"] == "E_NOT_FOUND"
+
+
+def test_tasks_byte_budget_drops_the_tail(home: Home, tmp_path: Path) -> None:
+    long_title = "x" * 300
+    _kanban(home, "alpha", [_task(row, long_title) for row in range(1, 321)])
+    cfg = _kanban_cfg(home, ["alpha"])
+    _, payload, _ = _call(cfg, "fleet_tasks", {"board": "alpha", "limit": 500}, tmp_path)
+    value = payload["value"]
+    assert payload["state"] == "ok"
+    assert payload["code"] == "E_KANBAN_LIMIT_TRUNCATED"
+    assert value["truncated"] is True
+    assert value["dropped"] > 0
+    assert value["count"] < 320
+    assert value["has_more"] is True
+    assert value["next_offset"] == value["count"]
+
+
+def test_tasks_byte_budget_pages_to_completion_without_dupes_or_skips(
+    home: Home, tmp_path: Path
+) -> None:
+    """Drive the 65,536-byte budget to completion: every task delivered exactly once."""
+    total = 600
+    long_title = "x" * 300
+    _kanban(home, "alpha", [_task(row, long_title) for row in range(1, total + 1)])
+    cfg = _kanban_cfg(home, ["alpha"])
+    seen: list[str] = []
+    offset = 0
+    pages = 0
+    while True:
+        is_error, payload, _ = _call(
+            cfg, "fleet_tasks", {"board": "alpha", "limit": 500, "offset": offset}, tmp_path
+        )
+        assert is_error is False
+        value = payload["value"]
+        assert payload["state"] == "ok"
+        assert value["offset"] == offset
+        ids = [row["id"] for row in value["tasks"]]
+        # The first row of a page is always kept, so every page must make progress.
+        assert ids, "a budgeted page must still deliver at least one row"
+        pages += 1
+        assert pages < 20, "pagination must terminate long before this"
+        if pages == 1:
+            assert payload["code"] == "E_KANBAN_LIMIT_TRUNCATED"
+            assert value["dropped"] > 0
+        seen.extend(ids)
+        if not value["has_more"]:
+            assert value["next_offset"] is None
+            assert value["truncated"] is False
+            assert value["dropped"] == 0
+            assert payload["code"] is None
+            break
+        assert value["next_offset"] == offset + len(ids)
+        offset = value["next_offset"]
+    assert pages > 1, "the fixture must exceed one 64 KiB page"
+    assert len(seen) == total
+    assert len(set(seen)) == total
+    assert seen == [f"t{row}" for row in range(total, 0, -1)]
+
+
+def test_kanban_tools_report_disabled_rather_than_empty(home: Home, tmp_path: Path) -> None:
+    cfg = _kanban_cfg(home, ["alpha"], enabled=False)
+    _, boards, _ = _call(cfg, "fleet_boards", {}, tmp_path)
+    _, tasks, _ = _call(cfg, "fleet_tasks", {"board": "alpha"}, tmp_path)
+    for payload in (boards, tasks):
+        assert payload["state"] == "unknown"
+        assert payload["code"] == "E_KANBAN_DISABLED"
+
+
+def test_boards_reports_an_unreadable_database_as_unavailable(home: Home, tmp_path: Path) -> None:
+    """A present database that cannot be read is ``E_UNAVAILABLE``, never ``E_NOT_FOUND``."""
+    broken = home.root / "kanban" / "boards" / "alpha" / "kanban.db"
+    broken.parent.mkdir(parents=True)
+    broken.write_bytes(b"this is not a sqlite database")
+    cfg = _kanban_cfg(home, ["alpha"])
+    _, payload, _ = _call(cfg, "fleet_boards", {}, tmp_path)
+    board = payload["value"]["boards"][0]
+    assert board["db_present"] is True
+    assert board["state"] == "unreachable"
+    assert board["code"] == "E_UNAVAILABLE"
+    assert payload["state"] == "unreachable"
+    assert payload["code"] == "E_UNAVAILABLE"
+
+
+def test_boards_unreadable_rows_report_null_counts_never_zero(home: Home, tmp_path: Path) -> None:
+    """missing != empty in the numbers too: an unread row's counts are null, not 0/{}."""
+    _kanban(home, "alpha", [_task(1), _task(2, status="done")])
+    broken = home.root / "kanban" / "boards" / "broken" / "kanban.db"
+    broken.parent.mkdir(parents=True)
+    broken.write_bytes(b"not a sqlite database either")
+    cfg = _kanban_cfg(home, ["alpha", "ghost", "broken"])
+    is_error, payload, _ = _call(cfg, "fleet_boards", {}, tmp_path)
+    assert is_error is False
+    rows = {row["board"]: row for row in payload["value"]["boards"]}
+    assert set(rows) == {"alpha", "ghost", "broken"}
+
+    healthy = rows["alpha"]
+    assert healthy["state"] == "ok"
+    assert healthy["counts_by_status"] == {"done": 1, "running": 1}
+    assert healthy["task_count"] == 2
+    assert healthy["last_activity_at"] == BASE + 2
+    assert healthy["duplicate_homes"] is False
+
+    for slug, code in (("ghost", "E_NOT_FOUND"), ("broken", "E_UNAVAILABLE")):
+        row = rows[slug]
+        assert row["state"] == "unreachable"
+        assert row["code"] == code
+        assert row["task_count"] is None, f"{slug}: an unread board has no task count"
+        assert row["task_count"] != 0
+        assert row["counts_by_status"] is None, f"{slug}: an unread board has no status counts"
+        assert row["counts_by_status"] != {}
+        assert row["last_activity_at"] is None
+        assert row["tier"] is None
+    # The envelope still reports the worst row, and its code is the row's code.
+    assert payload["state"] == "unreachable"
+    assert payload["code"] in {"E_NOT_FOUND", "E_UNAVAILABLE"}
+
+
+def test_tasks_reports_an_unreadable_database_as_unavailable(home: Home, tmp_path: Path) -> None:
+    broken = home.root / "kanban" / "boards" / "alpha" / "kanban.db"
+    broken.parent.mkdir(parents=True)
+    broken.write_bytes(b"still not sqlite")
+    cfg = _kanban_cfg(home, ["alpha"])
+    _, payload, _ = _call(cfg, "fleet_tasks", {"board": "alpha"}, tmp_path)
+    assert payload["state"] == "unreachable"
+    assert payload["code"] == "E_UNAVAILABLE"
+    assert payload["value"]["tasks"] == []
+
+
+def test_tasks_rejects_a_limit_below_one_as_a_domain_outcome(home: Home, tmp_path: Path) -> None:
+    _kanban(home, "alpha", [_task(1)])
+    cfg = _kanban_cfg(home, ["alpha"])
+    is_error, payload, _ = _call(cfg, "fleet_tasks", {"board": "alpha", "limit": 0}, tmp_path)
+    assert is_error is False
+    assert payload["state"] == "unknown"
+    assert payload["code"] == "E_PARSE"
+
+
+def test_boards_honours_exclude_over_include(home: Home, tmp_path: Path) -> None:
+    _kanban(home, "alpha", [_task(1)])
+    _kanban(home, "beta", [_task(2)])
+    cfg = Config.from_mapping(
+        {
+            "homes": [str(home.root)],
+            "boards": {"include": ["alpha", "beta"], "exclude": ["beta"]},
+        }
+    )
+    _, payload, _ = _call(cfg, "fleet_boards", {}, tmp_path)
+    assert payload["value"]["allowlist"] == ["alpha"]
+    assert [board["board"] for board in payload["value"]["boards"]] == ["alpha"]
+    _, tasks, _ = _call(cfg, "fleet_tasks", {"board": "beta"}, tmp_path)
+    assert tasks["code"] == "E_FORBIDDEN"
+
+
+def test_boards_all_allowlisted_boards_empty_is_ok_not_empty(home: Home, tmp_path: Path) -> None:
+    """An allowlisted board that exists and holds no tasks is a row, not "no board read"."""
+    _kanban(home, "quiet")
+    cfg = _kanban_cfg(home, ["quiet"])
+    is_error, payload, _ = _call(cfg, "fleet_boards", {}, tmp_path)
+    assert is_error is False
+    assert payload["state"] == "ok"
+    assert payload["code"] is None
+    assert payload["reason"] == ""
+    value = payload["value"]
+    assert value["count"] == 1
+    assert value["allowlist"] == ["quiet"]
+    assert value["boards"][0]["board"] == "quiet"
+    assert value["boards"][0]["state"] == "empty"
+    assert "no board was read" not in payload["reason"]
+
+
+def test_boards_reads_a_wal_active_board_through_the_copy_tier(home: Home, tmp_path: Path) -> None:
+    """A live-WAL board is read from the private copy: tier=copy, no ``-shm`` created."""
+    path = _wal_kanban(home, "alpha", [_task(1)])
+    cfg = _kanban_cfg(home, ["alpha"])
+    is_error, payload, _ = _call(cfg, "fleet_boards", {}, tmp_path)
+    assert is_error is False
+    board = payload["value"]["boards"][0]
+    assert board["state"] == "ok"
+    assert board["tier"] == "copy"
+    assert board["task_count"] == 1
+    assert not (path.parent / "kanban.db-shm").exists()
+    assert (path.parent / "kanban.db-wal").exists()
+
+
+def test_tasks_reads_a_wal_active_board_through_the_copy_tier(home: Home, tmp_path: Path) -> None:
+    path = _wal_kanban(home, "alpha", [_task(1), _task(2)])
+    cfg = _kanban_cfg(home, ["alpha"])
+    is_error, payload, _ = _call(cfg, "fleet_tasks", {"board": "alpha"}, tmp_path)
+    assert is_error is False
+    assert payload["state"] == "ok"
+    assert payload["value"]["tier"] == "copy"
+    assert [row["id"] for row in payload["value"]["tasks"]] == ["t2", "t1"]
+    assert not (path.parent / "kanban.db-shm").exists()
+    assert (path.parent / "kanban.db-wal").exists()
+
+
+def test_boards_lists_a_duplicate_slug_once_under_the_first_home(
+    home: Home, tmp_path: Path
+) -> None:
+    """Same slug under two homes: fleet_boards lists it once and flags it; tasks refuses."""
+    first = home
+    second = Home(tmp_path / "second")
+    _kanban(first, "alpha", [_task(1)])
+    _kanban(second, "alpha", [_task(2)])
+    include = ["alpha"]
+
+    def run(homes: list[Home]) -> dict[str, Any]:
+        cfg = Config.from_mapping(
+            {"homes": [str(item.root) for item in homes], "boards": {"include": include}}
+        )
+        _, payload, _ = _call(cfg, "fleet_boards", {}, tmp_path)
+        return payload
+
+    payload = run([first, second])
+    assert payload["state"] == "ok"
+    value = payload["value"]
+    assert value["allowlist"] == ["alpha"]
+    assert value["count"] == 1
+    assert [row["board"] for row in value["boards"]] == ["alpha"]
+    row = value["boards"][0]
+    assert row["home"] == str(first.root)
+    assert row["duplicate_homes"] is True
+    assert row["state"] == "ok"
+    assert row["task_count"] == 1
+
+    # Resolution follows cfg.homes order, not the order boards were created in.
+    swapped = run([second, first])["value"]["boards"][0]
+    assert swapped["home"] == str(second.root)
+    assert swapped["duplicate_homes"] is True
+    assert swapped["task_count"] == 1
+
+    # The complementary policy: the task read refuses to choose between the two homes.
+    cfg = Config.from_mapping(
+        {"homes": [str(first.root), str(second.root)], "boards": {"include": include}}
+    )
+    _, tasks, _ = _call(cfg, "fleet_tasks", {"board": "alpha"}, tmp_path)
+    assert tasks["state"] == "unknown"
+    assert tasks["code"] == "E_KANBAN_SCOPE_AMBIGUOUS"
+    assert tasks["value"]["tasks"] == []
+
+    # A board that exists under exactly one home is not flagged.
+    _kanban(second, "beta", [_task(3)])
+    cfg = Config.from_mapping(
+        {
+            "homes": [str(first.root), str(second.root)],
+            "boards": {"include": ["alpha", "beta"]},
+        }
+    )
+    _, mixed, _ = _call(cfg, "fleet_boards", {}, tmp_path)
+    by_board = {row["board"]: row for row in mixed["value"]["boards"]}
+    assert by_board["alpha"]["duplicate_homes"] is True
+    assert by_board["beta"]["duplicate_homes"] is False
+    assert by_board["beta"]["home"] == str(second.root)
+
+
+def test_excluded_and_unknown_boards_share_one_forbidden_wording(
+    home: Home, tmp_path: Path
+) -> None:
+    """``boards.exclude`` did the subtraction; the reason must not blame ``include``."""
+    _kanban(home, "beta", [_task(1)])
+    cfg = Config.from_mapping(
+        {
+            "homes": [str(home.root)],
+            "boards": {"include": ["alpha", "beta"], "exclude": ["beta"]},
+        }
+    )
+    _, excluded, _ = _call(cfg, "fleet_tasks", {"board": "beta"}, tmp_path)
+    _, unknown, _ = _call(cfg, "fleet_tasks", {"board": "never-known"}, tmp_path)
+    for payload in (excluded, unknown):
+        assert payload["state"] == "unreachable"
+        assert payload["code"] == "E_FORBIDDEN"
+        assert "board policy" in payload["reason"]
+        assert "boards.include" not in payload["reason"]
+    assert excluded["reason"].replace("'beta'", "'X'") == unknown["reason"].replace(
+        "'never-known'", "'X'"
+    )
+
+
+# --- kanban: fleet_task_detail / fleet_workers (FM-32a.4.2) -------------------------
+#
+# Same synthetic-home discipline as the tools above: a throwaway board per test, no real
+# Hermes home, no auth file, no env file. ``task_runs`` is created with the live board's
+# claim columns (ended_at, started_at, last_heartbeat_at, claim_expires, worker_pid) so the
+# reader is exercised against the shape it meets in production — and ``task_links`` is the
+# real many-to-many parent/child table, not a ``parent_id`` column the live schema lacks.
+
+KANBAN_CLAIM_SCHEMA = """
+CREATE TABLE IF NOT EXISTS task_runs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id TEXT NOT NULL,
+    profile TEXT,
+    step_key TEXT,
+    status TEXT NOT NULL,
+    claim_lock TEXT,
+    claim_expires INTEGER,
+    worker_pid INTEGER,
+    worker_started_at INTEGER,
+    max_runtime_seconds INTEGER,
+    last_heartbeat_at INTEGER,
+    started_at INTEGER,
+    ended_at INTEGER,
+    outcome TEXT,
+    summary TEXT,
+    metadata TEXT,
+    error TEXT
+);
+CREATE TABLE IF NOT EXISTS task_links (
+    parent_id TEXT NOT NULL,
+    child_id TEXT NOT NULL
+);
+"""
+
+
+def _board_db(home: Home, slug: str) -> Path:
+    return home.root / "kanban" / "boards" / slug / "kanban.db"
+
+
+def _extend_board(
+    home: Home,
+    slug: str,
+    *,
+    body: tuple[str, str] | None = None,
+    links: list[tuple[str, str]] = (),
+    runs: list[tuple[Any, ...]] = (),
+) -> None:
+    con = sqlite3.connect(_board_db(home, slug))
+    try:
+        con.executescript(KANBAN_CLAIM_SCHEMA)
+        if body is not None:
+            con.execute("UPDATE tasks SET body = ? WHERE id = ?", (body[1], body[0]))
+        con.executemany("INSERT INTO task_links (parent_id, child_id) VALUES (?, ?)", links)
+        con.executemany(
+            "INSERT INTO task_runs (task_id, profile, status, claim_lock, claim_expires,"
+            " worker_pid, last_heartbeat_at, started_at, ended_at, outcome)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            runs,
+        )
+        con.commit()
+    finally:
+        con.close()
+
+
+def test_task_detail_returns_the_row_excerpt_and_counts_only(home: Home, tmp_path: Path) -> None:
+    _kanban(home, "alpha", [_task(1, "fix the thing")])
+    now = int(time.time())
+    _extend_board(
+        home,
+        "alpha",
+        body=("t1", "a body that stays out of fleet_tasks"),
+        links=[("t1", "t9"), ("t8", "t1")],
+        runs=[("t1", "maint-lead", "completed", None, None, None, now, now - 60, now - 30, "ok")],
+    )
+    cfg = _kanban_cfg(home, ["alpha"])
+    is_error, payload, _ = _call(
+        cfg, "fleet_task_detail", {"board": "alpha", "task_id": "t1"}, tmp_path
+    )
+    assert is_error is False
+    assert payload["signal"] == "kanban.task_detail"
+    assert payload["state"] == "ok"
+    task = payload["value"]["task"]
+    assert task["id"] == "t1"
+    assert task["title"] == "fix the thing"
+    assert task["body"] == "a body that stays out of fleet_tasks"
+    assert task["body_chars"] == len("a body that stays out of fleet_tasks")
+    assert task["body_truncated"] is False
+    assert task["status"] == "running"
+    assert task["assignee"] == "alice"
+    assert task["created_by"] == "bob"
+    assert task["created_at"] == BASE + 1
+    assert task["updated_at"] == BASE + 6  # created + 5 heartbeat, the newest stamp
+    assert payload["value"]["parents"] == ["t8"]
+    assert payload["value"]["children"] == ["t9"]
+    assert payload["value"]["links_available"] is True
+    # Part 3 owns bodies; this tool answers numbers only.
+    assert payload["value"]["comment_count"] == 0
+    assert payload["value"]["event_count"] == 0
+    assert "comments" not in payload["value"]
+    assert "events" not in payload["value"]
+    assert payload["value"]["tier"] == "copy"
+    assert payload["value"]["body_budget_chars"] == 2000
+
+
+def test_task_detail_unknown_id_is_not_found_never_an_empty_success(
+    home: Home, tmp_path: Path
+) -> None:
+    _kanban(home, "alpha", [_task(1)])
+    cfg = _kanban_cfg(home, ["alpha"])
+    _, payload, _ = _call(cfg, "fleet_task_detail", {"board": "alpha", "task_id": "nope"}, tmp_path)
+    assert payload["state"] == "unreachable"
+    assert payload["code"] == "E_NOT_FOUND"
+    assert "does not exist" in payload["reason"]
+    assert payload["value"]["task"] is None
+
+
+def test_task_detail_gate_is_the_fleet_tasks_gate(home: Home, tmp_path: Path) -> None:
+    _kanban(home, "outside", [_task(1)])
+    cfg = _kanban_cfg(home, ["alpha"])
+    _, detail, _ = _call(cfg, "fleet_task_detail", {"board": "outside", "task_id": "t1"}, tmp_path)
+    _, tasks, _ = _call(cfg, "fleet_tasks", {"board": "outside"}, tmp_path)
+    assert detail["code"] == tasks["code"] == "E_FORBIDDEN"
+    assert detail["reason"].replace("'outside'", "'X'") == tasks["reason"].replace(
+        "'outside'", "'X'"
+    )
+
+    # Allowlisted but no database: E_NOT_FOUND, exactly as fleet_tasks answers.
+    _, missing, _ = _call(cfg, "fleet_task_detail", {"board": "alpha", "task_id": "t1"}, tmp_path)
+    _, missing_tasks, _ = _call(cfg, "fleet_tasks", {"board": "alpha"}, tmp_path)
+    assert missing["code"] == missing_tasks["code"] == "E_NOT_FOUND"
+
+
+def test_task_detail_requires_a_non_empty_task_id(home: Home, tmp_path: Path) -> None:
+    _kanban(home, "alpha", [_task(1)])
+    cfg = _kanban_cfg(home, ["alpha"])
+    _, payload, _ = _call(cfg, "fleet_task_detail", {"board": "alpha", "task_id": "   "}, tmp_path)
+    assert payload["state"] == "unknown"
+    assert payload["code"] == "E_PARSE"
+    assert "task_id" in payload["reason"]
+
+
+def test_task_detail_body_is_redacted_and_clipped_at_the_documented_budget(
+    home: Home, tmp_path: Path
+) -> None:
+    pem = "-----BEGIN RSA PRIVATE KEY-----\nMIIEow\n-----END RSA PRIVATE KEY-----"
+    _kanban(home, "alpha", [_task(1)])
+    _extend_board(home, "alpha", body=("t1", f"{pem}\n" + "x" * 3000))
+    cfg = _kanban_cfg(home, ["alpha"])
+    _, payload, _ = _call(cfg, "fleet_task_detail", {"board": "alpha", "task_id": "t1"}, tmp_path)
+    task = payload["value"]["task"]
+    assert "BEGIN RSA PRIVATE KEY" not in task["body"]
+    assert "REDACTED" in task["body"]
+    assert task["body_truncated"] is True
+    assert len(task["body"]) == 2000
+    assert task["body_chars"] >= 3000
+    assert payload["value"]["body_budget_chars"] == 2000
+
+
+def test_task_detail_unreadable_database_is_unavailable(home: Home, tmp_path: Path) -> None:
+    broken = _board_db(home, "alpha")
+    broken.parent.mkdir(parents=True)
+    broken.write_bytes(b"definitely not sqlite")
+    cfg = _kanban_cfg(home, ["alpha"])
+    _, payload, _ = _call(cfg, "fleet_task_detail", {"board": "alpha", "task_id": "t1"}, tmp_path)
+    assert payload["state"] == "unreachable"
+    assert payload["code"] == "E_UNAVAILABLE"
+
+
+def test_task_detail_caps_each_link_list_and_reports_what_it_withheld(
+    home: Home, tmp_path: Path
+) -> None:
+    """6,000 edges per direction: the lists are capped, counted, and the document stays small.
+
+    The reviewer's fixture produced an 85,665-byte document while the byte guard only dropped
+    the body, so the cap has to be a count on the list itself: ``task_links`` is many-to-many
+    and a synthetic board can hold arbitrarily many edges on either side of one task.
+    """
+    _kanban(home, "alpha", [_task(1)])
+    links = [("t1", f"c{index:05d}") for index in range(6000)]
+    links += [(f"p{index:05d}", "t1") for index in range(6000)]
+    _extend_board(home, "alpha", links=links)
+    cfg = _kanban_cfg(home, ["alpha"])
+    _, payload, _ = _call(cfg, "fleet_task_detail", {"board": "alpha", "task_id": "t1"}, tmp_path)
+    value = payload["value"]
+    assert payload["state"] == "ok"
+    assert payload["code"] == "E_KANBAN_LIMIT_TRUNCATED"
+    assert value["links_limit"] == 500
+    assert len(value["parents"]) == len(value["children"]) == 500
+    assert value["parents"][0] == "p00000"
+    assert value["parents_total"] == value["children_total"] == 6000
+    assert value["parents_truncated"] is True
+    assert value["children_truncated"] is True
+    assert value["parents_dropped"] == value["children_dropped"] == 5500
+    assert value["links_truncated"] is True
+    assert "withheld" in payload["reason"]
+    assert str(value["parents_total"]) not in payload["reason"]
+    # The document, not just the body, is within the guard the docs promise.
+    size = len(json.dumps(payload, separators=(",", ":"), default=str).encode("utf-8"))
+    assert size < 65536
+
+
+def test_task_detail_withholds_the_body_and_then_trims_links_past_the_guard(
+    home: Home, tmp_path: Path
+) -> None:
+    """A capped document can still be too large: the excerpt goes first, then link ids.
+
+    The cap is a count, not a byte bound. Long ids under the cap still overshoot 65,536, so
+    the body is withheld (``body_omitted``) and the tail ids are trimmed; the delivered
+    document must land at or under the guard without silently re-clipping the excerpt.
+    """
+    body = "a body that must be withheld, not re-clipped"
+    _kanban(home, "alpha", [_task(1)])
+    long_id = "x" * 130
+    _extend_board(
+        home,
+        "alpha",
+        body=("t1", body),
+        links=[("t1", f"{index:04d}{long_id}") for index in range(500)],
+    )
+    cfg = _kanban_cfg(home, ["alpha"])
+    _, payload, _ = _call(cfg, "fleet_task_detail", {"board": "alpha", "task_id": "t1"}, tmp_path)
+    value = payload["value"]
+    assert payload["state"] == "ok"
+    assert payload["code"] == "E_KANBAN_LIMIT_TRUNCATED"
+    assert value["body_omitted"] is True
+    assert value["task"]["body"] is None
+    assert value["task"]["body_omitted"] is True
+    assert value["task"]["body_truncated"] is True
+    # The length of what was withheld is still reported; the excerpt itself is gone.
+    assert value["task"]["body_chars"] == len(body)
+    assert value["children_total"] == 500
+    assert len(value["children"]) < 500
+    assert value["children_dropped"] > 0
+    assert "body excerpt was withheld" in payload["reason"]
+    size = len(json.dumps(payload, separators=(",", ":"), default=str).encode("utf-8"))
+    assert size <= 65536
+
+
+def test_workers_board_with_no_claim_ledger_is_empty_with_a_reason(
+    home: Home, tmp_path: Path
+) -> None:
+    """Readable and quiet is ``empty`` with a reason, not ``unreachable`` and not silence."""
+    _kanban(home, "alpha", [_task(1)])
+    cfg = _kanban_cfg(home, ["alpha"])
+    is_error, payload, _ = _call(cfg, "fleet_workers", {}, tmp_path)
+    assert is_error is False
+    assert payload["signal"] == "kanban.workers"
+    assert payload["state"] == "empty"
+    assert payload["code"] is None
+    assert payload["value"]["claims"] == []
+    assert payload["value"]["count"] == 0
+    assert "task_runs" in payload["reason"]
+    assert payload["value"]["boards"][0]["state"] == "empty"
+    assert "alive" not in payload["reason"].lower()
+
+
+def test_workers_lists_open_claims_with_identity_and_no_liveness_verdict(
+    home: Home, tmp_path: Path
+) -> None:
+    _kanban(home, "alpha", [_task(1), _task(2)])
+    now = int(time.time())
+    _extend_board(
+        home,
+        "alpha",
+        runs=[
+            ("t1", "maint-lead", "running", "lock-1", None, None, now - 30, now - 120, None, None),
+            (
+                "t2",
+                "default",
+                "completed",
+                "lock-2",
+                None,
+                None,
+                now - 60,
+                now - 90,
+                now - 60,
+                "ok",
+            ),
+        ],
+    )
+    cfg = _kanban_cfg(home, ["alpha"])
+    _, payload, _ = _call(cfg, "fleet_workers", {"board": "alpha"}, tmp_path)
+    value = payload["value"]
+    assert payload["state"] == "ok"
+    assert value["count"] == 1
+    row = value["claims"][0]
+    assert row["task_id"] == "t1"
+    assert row["board"] == "alpha"
+    assert row["home"] == str(home.root)
+    assert row["profile"] == "maint-lead"
+    assert row["host"]["node_id"]
+    assert row["claimed_at"] == now - 120
+    assert row["claim_age_s"] >= 100
+    assert row["heartbeat_age_s"] >= 20
+    assert row["liveness"] == "claim_open"
+    assert row["liveness_proven"] is False
+    assert row["claim_expired"] is None
+    assert value["runs_total"] == 2
+    assert value["runs_by_status"] == {"completed": 1, "running": 1}
+    assert value["last_claim_age_s"] >= 20
+    assert "alive" in value["liveness_caveat"]
+    assert value["boards"][0]["claim_basis"] == "task_runs.ended_at IS NULL"
+    assert value["tier"] == "copy"
+
+
+def test_workers_profile_filter_is_exact_and_can_empty_the_list(home: Home, tmp_path: Path) -> None:
+    _kanban(home, "alpha", [_task(1), _task(2)])
+    now = int(time.time())
+    _extend_board(
+        home,
+        "alpha",
+        runs=[
+            ("t1", "maint-lead", "running", None, None, None, now, now - 10, None, None),
+            ("t2", "default", "running", None, None, None, now, now - 10, None, None),
+        ],
+    )
+    cfg = _kanban_cfg(home, ["alpha"])
+    _, one, _ = _call(cfg, "fleet_workers", {"profile": "maint-lead"}, tmp_path)
+    assert [row["profile"] for row in one["value"]["claims"]] == ["maint-lead"]
+
+    _, none, _ = _call(cfg, "fleet_workers", {"profile": "never-used"}, tmp_path)
+    assert none["state"] == "empty"
+    assert none["value"]["claims"] == []
+    assert "0 open claims" in none["reason"]
+    # The empty reason names the filter it matched, so "no claims" is never ambiguous about
+    # whose claims: a profile-filtered emptiness must say which profile came up empty.
+    assert "0 open claims matching profile='never-used'" in none["reason"]
+    assert none["value"]["boards"][0]["profile_filter"] == "never-used"
+
+    _, unfiltered, _ = _call(cfg, "fleet_workers", {}, tmp_path)
+    assert "matching profile" not in unfiltered["reason"]
+
+
+def test_workers_empty_reason_never_names_a_filter_the_board_could_not_apply(
+    home: Home, tmp_path: Path
+) -> None:
+    """A ``task_runs`` without a ``profile`` column cannot filter; the reason must not pretend.
+
+    The filter is silently unapplicable on an old board, so ``profile_filter`` stays ``None``
+    and the empty reason omits the clause — claiming a match that never happened would be a
+    worse answer than admitting the column is missing.
+    """
+    path = _kanban(home, "alpha", [_task(1)])
+    con = sqlite3.connect(path)
+    try:
+        con.execute(
+            "CREATE TABLE task_runs (id INTEGER PRIMARY KEY, task_id TEXT, status TEXT,"
+            " started_at INTEGER, ended_at INTEGER)"
+        )
+        con.execute(
+            "INSERT INTO task_runs (task_id, status, started_at, ended_at) VALUES"
+            " ('t1', 'completed', 1700000000, 1700000060)"
+        )
+        con.commit()
+    finally:
+        con.close()
+    cfg = _kanban_cfg(home, ["alpha"])
+    _, payload, _ = _call(cfg, "fleet_workers", {"profile": "never-used"}, tmp_path)
+    assert payload["state"] == "empty", payload["reason"]
+    assert "matching profile" not in payload["reason"]
+    assert "0 open claims" in payload["reason"]
+
+
+def test_workers_unreadable_board_is_unreachable_not_an_empty_list(
+    home: Home, tmp_path: Path
+) -> None:
+    broken = _board_db(home, "alpha")
+    broken.parent.mkdir(parents=True)
+    broken.write_bytes(b"not sqlite, again")
+    cfg = _kanban_cfg(home, ["alpha"])
+    _, payload, _ = _call(cfg, "fleet_workers", {}, tmp_path)
+    assert payload["state"] == "unreachable"
+    assert payload["code"] == "E_UNAVAILABLE"
+    entry = payload["value"]["boards"][0]
+    assert entry["state"] == "unreachable"
+    assert entry["code"] == "E_UNAVAILABLE"
+    assert entry["claims"] == 0
+    assert entry["runs_total"] is None
+    assert "no open claims" not in payload["reason"]
+
+
+def test_workers_refuses_outside_boards_with_the_same_wording(home: Home, tmp_path: Path) -> None:
+    _kanban(home, "outside", [_task(1)])
+    cfg = _kanban_cfg(home, ["alpha"])
+    _, workers, _ = _call(cfg, "fleet_workers", {"board": "outside"}, tmp_path)
+    _, tasks, _ = _call(cfg, "fleet_tasks", {"board": "outside"}, tmp_path)
+    assert workers["code"] == tasks["code"] == "E_FORBIDDEN"
+    assert workers["reason"].replace("'outside'", "'X'") == tasks["reason"].replace(
+        "'outside'", "'X'"
+    )
+
+
+def test_boards_duplicate_homes_first_home_without_db_is_not_found_and_hides_counts(
+    home: Home, tmp_path: Path
+) -> None:
+    """Documented behaviour: resolution takes the first home, so a later copy is invisible.
+
+    The row says E_NOT_FOUND with null counts and ``duplicate_homes: true`` — it must not
+    borrow the second home's database, and it must not look like a quiet board.
+    """
+    first = home
+    second = Home(tmp_path / "second")
+    bare = first.root / "kanban" / "boards" / "alpha"
+    bare.mkdir(parents=True)
+    (bare / "board.json").write_text(json.dumps({"slug": "alpha"}), encoding="utf-8")
+    _kanban(second, "alpha", [_task(1), _task(2, status="done")])
+    cfg = Config.from_mapping(
+        {"homes": [str(first.root), str(second.root)], "boards": {"include": ["alpha"]}}
+    )
+    _, payload, _ = _call(cfg, "fleet_boards", {}, tmp_path)
+    rows = payload["value"]["boards"]
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["home"] == str(first.root)
+    assert row["db_present"] is False
+    assert row["state"] == "unreachable"
+    assert row["code"] == "E_NOT_FOUND"
+    assert row["duplicate_homes"] is True
+    assert row["task_count"] is None
+    assert row["counts_by_status"] is None
+    assert row["last_activity_at"] is None
+    assert payload["state"] == "unreachable"
+    assert payload["code"] == "E_NOT_FOUND"
+
+    # The single-task tools refuse to pick a home at all, exactly as fleet_tasks does.
+    for name, args in (
+        ("fleet_tasks", {"board": "alpha"}),
+        ("fleet_task_detail", {"board": "alpha", "task_id": "t1"}),
+    ):
+        _, ambiguous, _ = _call(cfg, name, args, tmp_path)
+        assert ambiguous["code"] == "E_KANBAN_SCOPE_AMBIGUOUS", name
+
+    # fleet_workers is the deliberate exception: a claim belongs to the board copy that
+    # recorded it, so both homes are reported (each with its own state) instead of one
+    # being hidden behind an ambiguity error. The unreadable copy stays unreadable.
+    _, workers, _ = _call(cfg, "fleet_workers", {"board": "alpha"}, tmp_path)
+    entries = workers["value"]["boards"]
+    assert [entry["home"] for entry in entries] == [str(first.root), str(second.root)]
+    assert entries[0]["code"] == "E_NOT_FOUND"
+    assert entries[1]["state"] == "empty"
+    assert all(entry["duplicate_homes"] is True for entry in entries)
+    assert workers["state"] == "unreachable"
+    assert workers["code"] == "E_NOT_FOUND"

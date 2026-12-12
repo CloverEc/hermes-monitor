@@ -68,6 +68,10 @@ TOOLS = [
     "fleet_agents",
     "fleet_providers",
     "fleet_provider_limits",
+    "fleet_boards",
+    "fleet_tasks",
+    "fleet_task_detail",
+    "fleet_workers",
 ]
 
 argv = sys.argv[1:]

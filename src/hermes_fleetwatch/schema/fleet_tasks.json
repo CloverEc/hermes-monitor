@@ -1,0 +1,57 @@
+{
+  "name": "fleet_tasks",
+  "description": "Read-only task page for one board named in boards.include: redacted titles, offset paging, a 100-row default with a hard 500-row cap and a bounded response budget. A board outside the allowlist is refused without confirming whether it exists.",
+  "inputSchema": {
+    "type": "object",
+    "properties": {
+      "board": {
+        "type": "string",
+        "description": "Board slug; must be listed in boards.include (literal slug, no globs)."
+      },
+      "status": {
+        "type": "string",
+        "description": "Exact task status filter, compared case-insensitively after trimming."
+      },
+      "assignee": {
+        "type": "string",
+        "description": "Exact assignee filter (no substring or pattern matching)."
+      },
+      "limit": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 500,
+        "description": "Rows per page (default 100, clamped at the 500-row hard cap; the clamp is reported as limit_clamped, not an error)."
+      },
+      "offset": {
+        "type": "integer",
+        "minimum": 0,
+        "description": "Rows to skip, newest first; continue with next_offset from the previous page."
+      }
+    },
+    "required": [
+      "board"
+    ],
+    "additionalProperties": false
+  },
+  "outputSchema": {
+    "$ref": "core/envelope.schema.json"
+  },
+  "x-payload-keys": [
+    "board",
+    "home",
+    "path",
+    "filters",
+    "limit",
+    "limit_requested",
+    "limit_clamped",
+    "offset",
+    "count",
+    "has_more",
+    "next_offset",
+    "truncated",
+    "dropped",
+    "revision",
+    "tier",
+    "tasks"
+  ]
+}

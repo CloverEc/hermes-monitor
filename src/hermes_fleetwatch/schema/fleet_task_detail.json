@@ -1,30 +1,16 @@
 {
   "name": "fleet_task_detail",
-  "description": "Task detail: row, runs, event timeline and workspace registrations.",
+  "description": "Read one task from an allowlisted board: the task row, parent/child ids from task_links, comment and event counts, and a redacted body excerpt capped at a documented budget (with a truncated flag). Comment bodies and event payloads are never returned. A task id that is not on a readable board is E_NOT_FOUND, never an empty success; the board gate is identical to fleet_tasks.",
   "inputSchema": {
     "type": "object",
     "properties": {
-      "node": {
-        "type": "string",
-        "description": "Node name from config; omitted means every enabled node."
-      },
       "board": {
         "type": "string",
-        "description": "Kanban board slug; omitted means all boards."
-      },
-      "since": {
-        "type": "string",
-        "description": "ISO-8601 timestamp or duration (e.g. 2h); collection window start."
-      },
-      "limit": {
-        "type": "integer",
-        "minimum": 1,
-        "maximum": 1000,
-        "description": "Maximum rows returned."
+        "description": "Board slug; must be listed in boards.include (literal slug, no globs)."
       },
       "task_id": {
         "type": "string",
-        "description": "Kanban task id (required)."
+        "description": "Exact kanban task id to read from that board."
       }
     },
     "required": [
@@ -37,10 +23,27 @@
     "$ref": "core/envelope.schema.json"
   },
   "x-payload-keys": [
+    "board",
+    "home",
+    "path",
+    "task_id",
     "task",
-    "runs",
-    "events",
-    "comments",
-    "workspaces"
+    "parents",
+    "children",
+    "links_available",
+    "links_limit",
+    "parents_total",
+    "children_total",
+    "parents_truncated",
+    "children_truncated",
+    "parents_dropped",
+    "children_dropped",
+    "links_truncated",
+    "comment_count",
+    "event_count",
+    "body_budget_chars",
+    "body_omitted",
+    "revision",
+    "tier"
   ]
 }
