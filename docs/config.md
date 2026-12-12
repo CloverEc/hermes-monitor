@@ -193,7 +193,7 @@ key material.
 
 | key | type | default | meaning |
 | --- | --- | --- | --- |
-| `sessions.allow_profiles` | array of names | `[]` | **Allowlist.** A profile not named here is never resolved to a path and never opened. Empty means no profile is readable. **Upgrade note (FM-31f):** since M3.1b `fleet_status` detail rows (`profile_activity`, `agents`) also honor this list — an existing un-allowlisted deployment sees those rows count-only (`profile_activity_hidden`) and `agents_state: unknown` after upgrading; add the profiles you operate to the list to restore them. |
+| `sessions.allow_profiles` | array of names | `[]` | **Allowlist for the whole tool surface.** A profile not named here is never resolved to a path, never opened, never enumerated and never aggregated. Empty means no profile is readable and every profile-scoped call denies. Literal names only — no wildcards, no prefix matching. See [Profile scope](#profile-scope-fm-34a) below. |
 | `sessions.default_limit` | integer | `30` | Page size when the caller omits `limit`. Must be ≥ 1 and ≤ `max_limit`. |
 | `sessions.max_limit` | integer | `100` | Hard ceiling on page size (1–100; a config cannot raise it above the §5.9 ceiling). A larger `limit` is clamped and the effective value echoed. |
 | `sessions.max_message_chars` | integer | `4000` | Per-message body cap; longer bodies are cut and flagged. |
@@ -211,9 +211,40 @@ a path-traversal hole.
 }
 ```
 
-With that config `fleet_sessions` can read `maint-lead` and `ops` and nothing else; any
-other profile returns `E_FORBIDDEN` with the same envelope shape as an unknown profile,
-so the response cannot be used to probe which profiles exist.
+With that config every tool can read `maint-lead` and `ops` and nothing else.
+
+### Profile scope (FM-34a)
+
+`sessions.allow_profiles` is a **read-time gate, not an output filter**. The collectors build
+one `ProfileGate` from the list and apply it *before* target selection, file open and
+aggregation, so a profile outside the list is **completely undetectable**: it cannot be
+observed through names, ids, log lines, goals, cron jobs, gateway locks, usage totals,
+counts, hidden-counts, aggregate deltas, error codes, evidence paths or related links.
+
+- **Unified deny.** A profile outside the list and a profile that does not exist produce a
+  byte-identical rejection envelope (`E_NOT_FOUND`, state `unreachable`, empty `source`).
+  `E_FORBIDDEN` is no longer used for profiles; it is reserved for board policy
+  (`boards.include`) and unreadable configuration.
+- **Empty list denies everything**, including host-level profile rows.
+- **Ingestion-time log filtering.** Root/shared log lines that name an unlisted profile, or
+  that carry profile-specific data that cannot be attributed to an allowlisted one, are
+  dropped while reading — they never reach a total, an `occurrence_count` or a match count.
+- **Aggregates are scoped.** Usage, status counts and resource tallies are computed only over
+  allowlisted profiles.
+- **Board identity fields collapse.** `assignee`, comment `author`, event `actor`, run
+  `profile` and the `created_by`/`updated_by`/`task_assignee` columns become `null` when they
+  name an unlisted profile — the exact shape of `unassigned`, with `profile_known: false` and
+  no placeholder, flag or count.
+- **Removed fields.** The legacy `profile_activity_hidden` and `profile_activity_note`
+  hidden-count fields are gone: a count of withheld profiles is itself an oracle.
+- **Auditable.** `config_echo.sessions.allow_profiles` publishes the effective list, so the
+  gate in force can be read from the response.
+- **Host-level liveness stays its own scope.** Host CPU/memory/disk and gateway consensus
+  remain visible, but they never carry hidden-profile detail or counts.
+- **Free text is not scanned (pending owner ruling).** If an allowlisted board's task or
+  comment text literally spells a hidden profile name, that prose is board content and is
+  returned unchanged. This is the one known residual channel; scanning it is a separate
+  decision.
 
 ## `kanban` (dedicated kanban read API, DESIGN §6.7)
 

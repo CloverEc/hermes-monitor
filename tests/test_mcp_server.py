@@ -319,7 +319,15 @@ def test_status_rows_expose_the_real_collector_profile_names(tmp_path: Path) -> 
     """
     holder = Home(tmp_path / "home")
     holder.build(other_profiles=("beta",)).close()
-    cfg = Config.from_mapping({"homes": [str(holder.root)]})
+    cfg = Config.from_mapping(
+        {
+            "homes": [str(holder.root)],
+            # Positive control: both fixture profiles are explicitly in scope, so the
+            # published list must still contain both after FM-34a gating (the regression
+            # this guards is an over-eager gate, not the leak).
+            "sessions": {"allow_profiles": ["alpha", "beta"]},
+        }
+    )
 
     is_error, payload, _ = _call(cfg, "fleet_status", {}, tmp_path)
     assert is_error is False
@@ -438,10 +446,12 @@ def test_session_messages_include_inactive_requires_the_flag(
     assert widened["value"]["count"] == default["value"]["count"] + 1
 
 
-def test_denied_profile_is_an_e_fobidden_result(cfg: Config, tmp_path: Path) -> None:
+def test_denied_profile_is_not_found_not_forbidden(cfg: Config, tmp_path: Path) -> None:
     is_error, payload, _ = _call(cfg, "fleet_sessions", {"profile": "ghost"}, tmp_path)
     assert is_error is False, "a policy denial must not become a protocol error"
-    assert payload["code"] == "E_FORBIDDEN"
+    # QA-001 (FM-34a): unified deny code — ``ghost`` is outside the allowlist and would
+    # also be an absent directory, so it must read as "not found", never "forbidden".
+    assert payload["code"] == "E_NOT_FOUND"
     assert payload["state"] == "unreachable"
     assert payload["value"] is None
     assert payload["source"] == ""

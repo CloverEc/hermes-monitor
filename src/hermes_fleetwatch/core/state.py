@@ -26,6 +26,7 @@ from . import envelope
 from .config import Config
 from .gateway import parse_timestamp
 from .proc import pid_alive as default_pid_alive
+from .profile_scope import ProfileGate
 from .redact import redact_text
 from .sqlite_ro import read_db, table_has
 
@@ -122,16 +123,23 @@ def collect_state(
     now: int | None = None,
     tmp_root: str | Path | None = None,
     copy_small_max_bytes: int | None = None,
+    gate: ProfileGate | None = None,
 ) -> dict[str, dict[str, Any]]:
-    """Return ``goals``, ``loops`` and ``cron`` envelopes for one home."""
+    """Return ``goals``, ``loops`` and ``cron`` envelopes for one home.
+
+    ``gate`` (``sessions.allow_profiles``) is applied before any profile ``state.db`` or
+    ``cron/`` directory is enumerated: a hidden profile contributes no goal, loop, cron
+    row, no ``profiles_scanned``/``absent`` entry and no file source line.
+    """
     read_at = int(time.time()) if now is None else int(now)
+    gate = ProfileGate.from_config(cfg) if gate is None else gate
     root = Path(home)
 
     goals: list[dict[str, Any]] = []
     loops: list[dict[str, Any]] = []
     files: list[dict[str, Any]] = []
     db_paths = [(None, root / "state.db")] + [
-        (profile.name, profile / "state.db") for profile in _profile_dirs(root)
+        (profile.name, profile / "state.db") for profile in _profile_dirs(root, gate)
     ]
 
     for profile, path in db_paths:
@@ -164,7 +172,12 @@ def collect_state(
             read_at=read_at,
         ),
         "cron": collect_cron(
-            root, cfg, now=read_at, tmp_root=tmp_root, copy_small_max_bytes=copy_small_max_bytes
+            root,
+            cfg,
+            now=read_at,
+            tmp_root=tmp_root,
+            copy_small_max_bytes=copy_small_max_bytes,
+            gate=gate,
         ),
     }
 
@@ -303,12 +316,14 @@ def collect_cron(
     tmp_root: str | Path | None = None,
     copy_small_max_bytes: int | None = None,
     pid_alive: Any = default_pid_alive,
+    gate: ProfileGate | None = None,
 ) -> dict[str, Any]:
-    """Return the ``cron`` envelope for the root home and every profile."""
+    """Return the ``cron`` envelope for the root home and every allowlisted profile."""
     read_at = int(time.time()) if now is None else int(now)
     root = Path(home)
+    gate = ProfileGate.from_config(cfg) if gate is None else gate
     targets: list[tuple[str | None, Path]] = [(None, root / "cron")]
-    targets.extend((profile.name, profile / "cron") for profile in _profile_dirs(root))
+    targets.extend((profile.name, profile / "cron") for profile in _profile_dirs(root, gate))
 
     rows = [
         _cron_row(
@@ -717,13 +732,19 @@ def _aggregate(
     )
 
 
-def _profile_dirs(root: Path) -> list[Path]:
+def _profile_dirs(root: Path, gate: ProfileGate | None = None) -> list[Path]:
     profiles = root / "profiles"
     try:
         entries = sorted(profiles.iterdir(), key=lambda item: item.name)
     except OSError:
         return []
-    return [entry for entry in entries if entry.is_dir() and not entry.name.endswith(".deleted")]
+    return [
+        entry
+        for entry in entries
+        if entry.is_dir()
+        and not entry.name.endswith(".deleted")
+        and (gate is None or gate.allows(entry.name))
+    ]
 
 
 def _decode_state_json(raw: Any) -> tuple[dict[str, Any] | None, str | None]:

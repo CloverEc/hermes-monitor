@@ -14,6 +14,32 @@ belongs to the entry that changed it; earlier, still-correct counts stay as reco
 
 ### Added
 
+- **FM-34a — profile scope is enforced at ingestion across every tool (QA-001, P0).**
+  `sessions.allow_profiles` moves from an output filter on a few tools to a read-time gate
+  over all seventeen MCP tools, identical over stdio and StreamableHTTP. The collectors build
+  one `core.profile_scope.ProfileGate` and apply it before target selection, file open and
+  aggregation, so a profile outside the list is **indistinguishable from one that never
+  existed** — no name, id, log line, goal, cron job, gateway lock, usage total, count,
+  hidden-count, aggregate delta, error code or evidence path. `E_FORBIDDEN` is retired for
+  profiles in favour of `E_NOT_FOUND` (denied and missing return a byte-identical envelope;
+  board policy, `boards.include`, keeps `E_FORBIDDEN`). Root-level shared logs are filtered
+  per record while reading, so totals and occurrence counts describe allowlisted profiles only
+  and a line naming an unlisted profile is dropped rather than masked. Board identity columns
+  (`assignee`, comment `author`, event `actor`, run `profile`, plus `created_by`,
+  `updated_by`, `task_assignee`) collapse to `null` exactly like an unassigned row, with
+  `profile_known: false` — no restricted flag, placeholder or count. The legacy
+  `profile_activity_hidden` / `profile_activity_note` fields are **removed**: a count of
+  withheld profiles is itself an oracle. `config_echo.sessions.allow_profiles` publishes the
+  effective allowlist so the gate in force is auditable from the response. An empty allowlist
+  denies everything. Host-level liveness and resource readings stay visible but carry no
+  hidden-profile detail or counts. Free text is deliberately **not** scanned (owner decision
+  pending) — see `docs/config.md`. Tests: 1148 passed (at this commit; 1134 before), adding
+  `tests/test_profile_scope_qa001.py`: a 17-tool sentinel scan on the in-process, stdio and
+  HTTP transports, denied-versus-missing envelope equality, empty-allowlist deny-all,
+  multi-home per-home isolation, aggregate-only-over-allowed, board identity null-collapse
+  with positive controls, `config_echo` audit, evidence-path audit, and budget/redaction
+  invariants.
+
 - **M3.2 — kanban comment bodies are opt-in, budgeted and redacted (FM-32a.3).**
   `core.kanban_ro.list_comments` now returns `body_chars`/`has_body` only by default;
   `include_body=True` (or `kanban.include_comment_body`) adds a redacted body capped at

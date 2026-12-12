@@ -23,10 +23,13 @@ GIB = 1024**3
 # --- helpers -----------------------------------------------------------------------
 
 
-def _cfg(home: Path, **resources: object) -> Config:
+def _cfg(
+    home: Path, profiles: tuple[str, ...] = ("maint", "chief", "p"), **resources: object
+) -> Config:
     mapping: dict[str, object] = {
         "homes": [str(home)],
         "boards": {"include": ["*"]},
+        "sessions": {"allow_profiles": list(profiles)},
     }
     if resources:
         mapping["resources"] = resources
@@ -542,7 +545,7 @@ def test_usage_buckets_and_state_db_sizes(tmp_path: Path) -> None:
     home = _tree(tmp_path)
     out = collect_resources(
         home,
-        _cfg(home, disk_free_min_bytes=0, min_free_percent=0),
+        _cfg(home, ("a", "b"), disk_free_min_bytes=0, min_free_percent=0),
         gateway=None,
         run=_Run(),
         now=1000,

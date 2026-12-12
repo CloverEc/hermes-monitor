@@ -57,6 +57,7 @@ from hermes_fleetwatch.core.kanban_ro import (
 )
 from hermes_fleetwatch.core.nodes import node_id
 from hermes_fleetwatch.core.ops_view import build_ops_view
+from hermes_fleetwatch.core.profile_scope import ProfileGate
 from hermes_fleetwatch.core.providers import ProvidersApi
 from hermes_fleetwatch.core.redact import REDACTED, redact_obj, redact_text
 from hermes_fleetwatch.core.sessions import SessionsApi
@@ -175,6 +176,26 @@ def _apply(obj: Any, patterns: Sequence[re.Pattern[str]]) -> Any:
 
 def _redactor(cfg: Config) -> _BoundaryRedactor:
     return _BoundaryRedactor(cfg.redaction.extra_patterns)
+
+
+def _denied_profiles(cfg: Config) -> frozenset[str]:
+    """Profile names present under a configured home that ``sessions.allow_profiles`` denies."""
+    gate = ProfileGate.from_config(cfg)
+    denied: set[str] = set()
+    for home in cfg.homes:
+        denied |= gate.denied_in(home)
+    return frozenset(denied)
+
+
+def _board_value(cfg: Config, value: Any) -> Any:
+    """Redact a board payload and null-collapse identity columns naming hidden profiles.
+
+    QA-001: ``assignee``/``actor``/``author``/``trigger`` columns can name a profile the
+    allowlist hides. Such a cell becomes ``None`` — the same shape an unassigned task or an
+    anonymous event already uses — so the column cannot be read as an existence oracle.
+    """
+    gate = ProfileGate.from_config(cfg)
+    return _redactor(cfg)(gate.collapse_board_fields(value, _denied_profiles(cfg)))
 
 
 def guard_internal_errors(fn: Callable[..., Any], cfg: Config) -> Callable[..., Any]:
@@ -423,8 +444,6 @@ def status_document(
         row["host_reason"] = ops["host"]["health"]
         row["gateway_verdict"] = ops["gateway"]
         row["profile_activity"] = ops["profile_activity"]
-        row["profile_activity_hidden"] = ops["profile_activity_hidden"]
-        row["profile_activity_note"] = ops["profile_activity_note"]
         row["agents"] = ops["agents"]
         row["agents_total"] = ops["agents_total"]
         row["agents_shown"] = ops["agents_shown"]
@@ -997,7 +1016,7 @@ def kanban_boards_document(
     }
     return envelope(
         KANBAN_SIGNAL_BOARDS,
-        value=_redactor(cfg)(value),
+        value=_board_value(cfg, value),
         state=state,
         code=code,
         reason=reason,
@@ -1066,6 +1085,32 @@ def kanban_tasks_document(
     requested = TASK_PAGE_LIMIT if limit is None else limit
     clamped = requested > MAX_LIMIT
     effective = min(requested, MAX_LIMIT)
+    if assignee and assignee.strip() in _denied_profiles(cfg):
+        # QA-001: filtering by a hidden profile must be indistinguishable from filtering by
+        # a name that matches nothing, so no SQL runs and the ordinary no-match page
+        # comes back.
+        return envelope(
+            KANBAN_SIGNAL_TASKS,
+            value={
+                "board": slug,
+                "home": ref.home,
+                "path": str(ref.db_path),
+                "filters": {"status": status, "assignee": assignee},
+                "limit": effective,
+                "limit_requested": requested,
+                "limit_clamped": clamped,
+                "offset": offset,
+                "count": 0,
+                "has_more": False,
+                "next_offset": None,
+                "truncated": clamped,
+                "dropped": 0,
+                "tasks": [],
+            },
+            state="empty",
+            reason="the board was read successfully and no task matched this page or filter",
+            source=str(ref.db_path),
+        )
     try:
         page = list_task_page(
             ref,
@@ -1130,7 +1175,7 @@ def kanban_tasks_document(
         final_reason = "the board was read successfully and no task matched this page or filter"
     return envelope(
         KANBAN_SIGNAL_TASKS,
-        value=_redactor(cfg)(value),
+        value=_board_value(cfg, value),
         state=final_state,
         code=final_code,
         reason=final_reason,
@@ -1300,7 +1345,7 @@ def kanban_task_detail_document(
     def _document(reason: str, code: str | None) -> dict[str, Any]:
         return envelope(
             KANBAN_SIGNAL_TASK_DETAIL,
-            value=_redactor(cfg)(value),
+            value=_board_value(cfg, value),
             state="ok",
             code=code,
             reason=reason,
@@ -1715,7 +1760,7 @@ def kanban_task_comments_document(
         reason = _reason()
         return envelope(
             KANBAN_SIGNAL_TASK_COMMENTS,
-            value=_redactor(cfg)(value),
+            value=_board_value(cfg, value),
             state="ok",
             code="E_KANBAN_LIMIT_TRUNCATED" if reason else None,
             reason=reason,
@@ -1971,7 +2016,7 @@ def kanban_task_events_document(
         reason = _reason()
         return envelope(
             KANBAN_SIGNAL_TASK_EVENTS,
-            value=_redactor(cfg)(value),
+            value=_board_value(cfg, value),
             state="ok",
             code="E_KANBAN_LIMIT_TRUNCATED" if reason else None,
             reason=reason,
@@ -2145,17 +2190,21 @@ def kanban_workers_document(
         entry["truncated"] = read.truncated
         entry["dropped"] = read.dropped
         for row in read.rows:
-            claims.append(
-                {
-                    "host": host,
-                    "home": ref.home,
-                    "home_profile": Path(ref.home).name,
-                    "board": ref.slug,
-                    "duplicate_homes": entry["duplicate_homes"],
-                    "tier": read.tier,
-                    **row,
-                }
-            )
+            claim_row: dict[str, Any] = {
+                "host": host,
+                "home": ref.home,
+                "home_profile": Path(ref.home).name,
+                "board": ref.slug,
+                "duplicate_homes": entry["duplicate_homes"],
+                "tier": read.tier,
+                **row,
+            }
+            # QA-001: a claim whose assignee/run profile is outside the allowlist reads
+            # exactly like an unowned run — identity columns null, ``profile_known`` false.
+            claim_row = _board_value(cfg, claim_row)
+            if claim_row.get("profile") is None:
+                claim_row["profile_known"] = False
+            claims.append(claim_row)
         entries.append(entry)
 
     states = [str(entry.get("state")) for entry in entries]
@@ -2223,7 +2272,7 @@ def kanban_workers_document(
     }
     return envelope(
         KANBAN_SIGNAL_WORKERS,
-        value=_redactor(cfg)(value),
+        value=_board_value(cfg, value),
         state=state,
         code=code,
         reason=reason,

@@ -18,7 +18,15 @@ def home(tmp_path: Path) -> Path:
 
 @pytest.fixture()
 def cfg(home: Path) -> Config:
-    return Config.from_mapping({"homes": [str(home)], "boards": {"include": ["*"]}})
+    return Config.from_mapping(
+        {
+            "homes": [str(home)],
+            "boards": {"include": ["*"]},
+            # QA-001: the fixture home ships ``profiles/maint`` and ``profiles/chief``;
+            # an empty allowlist is deny-all, so profile-scoped tests must name them.
+            "sessions": {"allow_profiles": ["maint", "chief"]},
+        }
+    )
 
 
 @pytest.fixture()

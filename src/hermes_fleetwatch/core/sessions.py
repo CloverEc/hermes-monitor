@@ -9,7 +9,8 @@ executed or followed as an instruction. The MCP surface that wraps these functio
 Constraints enforced here:
 
 * **allowlist first** — a profile outside ``sessions.allow_profiles`` is refused with
-  ``E_FORBIDDEN`` before any path is resolved or any file is opened;
+  ``E_NOT_FOUND`` (indistinguishable from a profile that is not there) before any path is
+  resolved or any file is opened;
 * **bounded SQL only** — the session list is an indexed keyset scan on
   ``idx_sessions_effective_activity``, message pages are ``(session_id, id)``-indexed
   keyset scans, search rides the FTS5 index; there is no ``SELECT *`` and no
@@ -1696,14 +1697,19 @@ def _error(
 
 
 def _forbidden(signal: str, read_at: int | None) -> dict[str, Any]:
-    """Identical shape for known-but-denied and unknown profiles: no existence leak."""
+    """Identical shape for known-but-denied and unknown profiles: no existence leak.
+
+    QA-001 (FM-34a): the code is ``E_NOT_FOUND``, not ``E_FORBIDDEN``. A name outside
+    ``sessions.allow_profiles`` is refused exactly as a profile that is not there, so the
+    rejection cannot be used to decide whether the profile exists on disk.
+    """
     return envelope(
         signal,
         None,
         state="unreachable",
         source="",
         reason="profile is not in sessions.allow_profiles",
-        code="E_FORBIDDEN",
+        code="E_NOT_FOUND",
         read_at=read_at,
     )
 

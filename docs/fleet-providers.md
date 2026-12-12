@@ -23,7 +23,8 @@ observable; provider *allotment* is a billing fact that no local file records, s
   the ledger records spend, not allowance, and spend is not quota.
 - The scope is an **allowlist**, never a directory scan: with neither `profile` nor `profiles`
   the tools cover `sessions.allow_profiles`; a profile outside that list is refused with
-  `E_FORBIDDEN` / state `unreachable`, and the refusal never echoes the name it denied. An
+  `E_NOT_FOUND` / state `unreachable` — the same envelope a non-existent profile gets — and the
+  refusal never echoes the name it denied. An
   empty allowlist refuses everything.
 - Every database is opened `mode=ro`. `config.yaml` is read as text and projected onto a
   fixed field set — it is never executed, never resolved through the environment, and never

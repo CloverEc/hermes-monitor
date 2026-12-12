@@ -416,7 +416,9 @@ def test_allowlist_denies_unknown_and_disallowed_identically(tmp_path: Path, hom
     # a caller cannot infer whether a profile directory exists.
     assert denied_known == denied_unknown
     assert denied_known["state"] == "unreachable"
-    assert denied_known["code"] == "E_FORBIDDEN"
+    # QA-001: the unified deny code. A denial and a target that is not there are the
+    # same answer, so the code cannot be used as an existence oracle.
+    assert denied_known["code"] == "E_NOT_FOUND"
     assert denied_known["source"] == ""
     assert denied_known["value"] is None
 
@@ -425,7 +427,7 @@ def test_traversal_and_empty_profile_names_are_forbidden(tmp_path: Path, home: H
     cfg = SessionsCfg(allow_profiles=("alpha",))
     for name in ("", "../alpha", "alpha/../beta", ".hidden", "a" * 65):
         env = sessions_list(home.root, name, **_kw(tmp_path, cfg))
-        assert env["code"] == "E_FORBIDDEN", name
+        assert env["code"] == "E_NOT_FOUND", name
 
 
 def test_missing_database_is_unreachable_not_empty(tmp_path: Path, home: Home) -> None:
@@ -1232,14 +1234,14 @@ def test_cli_sessions_list_and_messages(
     assert found["value"]["count"] == 1
 
 
-def test_cli_sessions_forbidden_profile_exits_partial(
+def test_cli_sessions_out_of_scope_profile_exits_partial(
     tmp_path: Path, home: Home, capsys: pytest.CaptureFixture[str]
 ) -> None:
     config = _write_config(tmp_path, home.root, [])
     rc = main(["sessions", "list", "--config", str(config), "--profile", "alpha", "--json"])
     assert rc == EXIT_PARTIAL
     env = json.loads(capsys.readouterr().out)
-    assert env["code"] == "E_FORBIDDEN"
+    assert env["code"] == "E_NOT_FOUND"
 
 
 def test_cli_sessions_requires_one_home(

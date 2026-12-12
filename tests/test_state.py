@@ -10,7 +10,9 @@ from hermes_fleetwatch.core.state import collect_state
 
 
 def _cfg(home: Path) -> Config:
-    return Config.from_mapping({"homes": [str(home)]})
+    return Config.from_mapping(
+        {"homes": [str(home)], "sessions": {"allow_profiles": ["maint", "chief"]}}
+    )
 
 
 def _collect(home: Path, tmp_path: Path, **kwargs):

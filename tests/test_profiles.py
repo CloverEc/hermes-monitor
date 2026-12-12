@@ -12,7 +12,13 @@ from hermes_fleetwatch.core.profiles import CRON_MARKERS, collect_profiles
 def _rows(home: Path, tmp_path: Path) -> dict[str, dict]:
     env = collect_profiles(
         home,
-        Config.from_mapping({"homes": [str(home)], "boards": {"include": ["*"]}}),
+        Config.from_mapping(
+            {
+                "homes": [str(home)],
+                "boards": {"include": ["*"]},
+                "sessions": {"allow_profiles": ["maint", "chief"]},
+            }
+        ),
         now=int(time.time()),
         tmp_root=tmp_path / "s",
     )
@@ -51,7 +57,13 @@ def test_state_db_tier_is_probed(home: Path, tmp_path: Path) -> None:
     # §3.2 optional artifact: absent is listed, never an error envelope.
     env = collect_profiles(
         home,
-        Config.from_mapping({"homes": [str(home)], "boards": {"include": ["*"]}}),
+        Config.from_mapping(
+            {
+                "homes": [str(home)],
+                "boards": {"include": ["*"]},
+                "sessions": {"allow_profiles": ["maint", "chief"]},
+            }
+        ),
         now=int(time.time()),
         tmp_root=tmp_path / "s",
     )["profiles"]

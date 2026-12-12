@@ -407,21 +407,23 @@ def test_measured_zero_calls_is_zero_without_a_why(home: Path) -> None:
 def test_default_deny_when_the_allowlist_is_empty(home: Path) -> None:
     env = fleet_providers(home, cfg=SessionsCfg(allow_profiles=()), read_at=NOW)
     assert env["state"] == "unreachable"
-    assert env["code"] == "E_FORBIDDEN"
+    assert env["code"] == "E_NOT_FOUND"
     assert env["value"] is None
 
 
-def test_out_of_scope_profile_is_forbidden_without_echoing_it(home: Path) -> None:
+def test_out_of_scope_profile_is_indistinguishable_and_not_echoed(home: Path) -> None:
     env = _api(home).providers(profile="beta", read_at=NOW)
+    ghost = _api(home).providers(profile="ghost", read_at=NOW)
+    assert env == ghost  # denied and absent share one envelope (QA-001)
     assert env["state"] == "unreachable"
-    assert env["code"] == "E_FORBIDDEN"
+    assert env["code"] == "E_NOT_FOUND"
     assert "secret-provider" not in json.dumps(env)
     assert str(home) not in json.dumps(env)
 
 
 def test_unknown_profile_name_is_rejected(home: Path) -> None:
     env = _api(home).providers(profile="../etc", read_at=NOW)
-    assert env["code"] in {"E_FORBIDDEN", "E_BAD_ARGUMENT"}
+    assert env["code"] in {"E_NOT_FOUND", "E_BAD_ARGUMENT"}
     assert env["value"] is None
 
 
@@ -570,7 +572,7 @@ def test_limits_with_no_configured_provider_is_still_unknown(tmp_path: Path) -> 
 def test_limits_default_deny(home: Path) -> None:
     env = fleet_provider_limits(home, cfg=SessionsCfg(allow_profiles=()), read_at=NOW)
     assert env["state"] == "unreachable"
-    assert env["code"] == "E_FORBIDDEN"
+    assert env["code"] == "E_NOT_FOUND"
     assert env["value"] is None
 
 

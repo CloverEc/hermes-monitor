@@ -26,6 +26,7 @@ from typing import Any, Final
 
 from . import envelope
 from .config import Config
+from .profile_scope import ProfileGate
 from .redact import redact_text
 
 __all__ = [
@@ -121,15 +122,28 @@ def collect_logs(
     since_s: int = 86_400,
     max_bytes: int = DEFAULT_MAX_BYTES,
     logger_allowlist: Sequence[str] | None = None,
+    gate: ProfileGate | None = None,
 ) -> dict[str, dict[str, Any]]:
-    """Tail-read every per-profile log and return ``files`` + ``anomalies`` envelopes."""
+    """Tail-read every allowlisted profile log and return ``files`` + ``anomalies``.
+
+    ``gate`` (``sessions.allow_profiles``) is applied at ingestion, in two places:
+
+    * a non-allowlisted profile's ``logs/`` directory is never enumerated or opened —
+      it contributes no file row, no byte count and no group;
+    * a *shared* root log (``<home>/logs/{errors,gateway}.log``) is filtered line by
+      line: any record naming a non-allowlisted profile, or carrying a
+      ``profile=<name>`` / ``profiles/<name>/`` attribution outside the allowlist, is
+      dropped before classification, counting and sampling.  A dropped line cannot
+      move ``occurrence_count`` or a category tally, so aggregates stay within scope.
+    """
     import time as _time
 
     read_at = int(_time.time()) if now is None else int(now)
     root = Path(home)
+    gate = ProfileGate.from_config(cfg) if gate is None else gate
     allowlist = DEFAULT_LOGGER_ALLOWLIST if logger_allowlist is None else tuple(logger_allowlist)
 
-    candidates = _log_paths(root)
+    candidates, denied = _log_paths(root, gate)
     file_rows: list[dict[str, Any]] = []
     groups: dict[tuple[str, str], dict[str, Any]] = {}
     since = read_at - max(0, int(since_s))
@@ -159,6 +173,10 @@ def collect_logs(
         row["truncated"] = truncated
 
         records = parse_log_records(text, path=path, profile=profile)
+        if profile is None and denied:
+            # Shared root log: drop every record attributable to a hidden profile BEFORE
+            # it can be counted, classified or sampled (QA-001).
+            records = [record for record in records if not gate.drop_line(record.message, denied)]
         row["records"] = len(records)
         for record in records:
             if record.timestamp is not None and record.timestamp < since:
@@ -333,7 +351,10 @@ def fingerprint(record: LogRecord) -> str:
     return hashlib.sha256(basis.encode("utf-8", errors="replace")).hexdigest()[:8]
 
 
-def _log_paths(root: Path) -> list[tuple[str | None, Path]]:
+def _log_paths(
+    root: Path, gate: ProfileGate
+) -> tuple[list[tuple[str | None, Path]], frozenset[str]]:
+    """Candidate log files plus the names on disk this gate must not touch."""
     candidates: list[tuple[str | None, Path]] = [
         (None, root / "logs" / "errors.log"),
         (None, root / "logs" / "gateway.log"),
@@ -343,12 +364,19 @@ def _log_paths(root: Path) -> list[tuple[str | None, Path]]:
         entries = sorted(profiles_dir.iterdir(), key=lambda item: item.name)
     except OSError:
         entries = []
+    discovered = [
+        entry.name for entry in entries if entry.is_dir() and not entry.name.endswith(".deleted")
+    ]
+    denied = gate.denied(discovered)
     for entry in entries:
         if not entry.is_dir() or entry.name.endswith(".deleted"):
             continue
+        if entry.name in denied:
+            # Never open a hidden profile's log directory.
+            continue
         candidates.append((entry.name, entry / "logs" / "errors.log"))
         candidates.append((entry.name, entry / "logs" / "gateway.log"))
-    return candidates
+    return candidates, denied
 
 
 def _logger_allowed(logger: str, allowlist: Iterable[str]) -> bool:

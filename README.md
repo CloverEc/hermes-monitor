@@ -159,8 +159,9 @@ hermes-fleetwatch sessions relations --homes ~/.hermes --profile maint-lead --se
 
 Each command prints one §3.2 envelope (`state ok|empty|unreachable|unknown`) and exits `0`
 when the read succeeded (`ok`/`empty`), `3` otherwise, `4` on configuration errors. A profile
-that is not in `sessions.allow_profiles` is answered with `E_FORBIDDEN` and an empty
-`source`, whether or not its directory exists — the allowlist is checked before any file is
+that is not in `sessions.allow_profiles` is answered with `E_NOT_FOUND` and an empty
+`source`, byte-identically to a profile that never existed, whether or not its directory
+exists — the allowlist is checked before any file is
 opened. `sessions.cursor`/`next_cursor` are opaque base64url tokens over a keyset anchor
 (`(COALESCE(last_activity_at, started_at), id)` for sessions, `id` for messages and search),
 so a page cannot duplicate or drop rows when new messages land between pages; a cursor that
@@ -265,8 +266,9 @@ Limits and guarantees:
   the token plus the explicit `--i-know-this-is-public` acknowledgement.
 - Same read-only tier as the CLI: `mode=ro` + `PRAGMA query_only`, a snapshot/copy when a
   writer is live, never a write. `auth.json` is never read.
-- The session tools are subject to `sessions.allow_profiles` exactly like the CLI: a profile
-  outside the list returns `E_FORBIDDEN` with an empty `source`.
+- **Every tool** is subject to `sessions.allow_profiles` exactly like the CLI: a profile
+  outside the list returns `E_NOT_FOUND` with an empty `source`, identical to a profile that
+  does not exist. See the profile-scope contract in [docs/config.md](docs/config.md).
 - Tool output is re-redacted at the boundary (snapshot and findings text never passes through
   the session façade), message bodies are capped, and transcript text is quoted as untrusted
   data — it is never interpreted as instructions.

@@ -37,6 +37,7 @@ from . import envelope
 from .config import Config
 from .proc import RunFn, run_argv
 from .proc import pid_alive as default_pid_alive
+from .profile_scope import ProfileGate
 from .sqlite_ro import read_db, table_has
 
 __all__ = [
@@ -99,6 +100,7 @@ def collect_gateway(
     now: int | None = None,
     tmp_root: str | Path | None = None,
     copy_small_max_bytes: int | None = None,
+    gate: ProfileGate | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Collect every §5.1 gateway signal for one home.
 
@@ -107,24 +109,31 @@ def collect_gateway(
     a recorded start time is checked against the live process. The default ``pid_alive``
     is the probe-only ``os.kill(pid, 0)`` helper; tests inject a fake so no real process
     table is touched.
+
+    ``gate`` (``sessions.allow_profiles``) drops hidden profiles from every gateway
+    surface at the source: no ``profiles/<name>/gateway.lock`` is opened, no
+    ``served_profiles``/``parked_profiles`` entry survives, no ``platforms`` row and no
+    ``gateway_heartbeats`` row is emitted, so ``gateway.topology`` cannot count them.
     """
     read_at = int(time.time()) if now is None else int(now)
     root = Path(home)
+    gate = ProfileGate.from_config(cfg) if gate is None else gate
     stall_s = int(cfg.thresholds.heartbeat_stall_s)
 
     pid_record = _read_pid_file(root / "gateway.pid", profile=None, read_at=read_at)
-    locks = _read_profile_locks(root, read_at=read_at)
+    locks = _read_profile_locks(root, read_at=read_at, gate=gate)
     heartbeat = _read_heartbeat(root / "state" / "gateway.heartbeat", read_at, stall_s)
     lifecycle = _read_lifecycle(
         root / "state" / "gateway.lifecycle.json", read_at, pid_alive=pid_alive, run=run
     )
-    state = _read_gateway_state(root / "gateway_state.json", read_at, stall_s)
+    state = _read_gateway_state(root / "gateway_state.json", read_at, stall_s, gate=gate)
     heartbeats = _read_heartbeats_table(
         root / "state.db",
         read_at=read_at,
         stall_s=stall_s,
         tmp_root=tmp_root,
         copy_small_max_bytes=copy_small_max_bytes,
+        gate=gate,
     )
 
     records = [pid_record, *locks]
@@ -176,7 +185,9 @@ def _read_pid_file(path: Path, *, profile: str | None, read_at: int) -> _PidReco
     )
 
 
-def _read_profile_locks(home: Path, *, read_at: int) -> list[_PidRecord]:
+def _read_profile_locks(
+    home: Path, *, read_at: int, gate: ProfileGate | None = None
+) -> list[_PidRecord]:
     profiles_dir = home / "profiles"
     try:
         entries = sorted(profiles_dir.iterdir(), key=lambda item: item.name)
@@ -185,6 +196,9 @@ def _read_profile_locks(home: Path, *, read_at: int) -> list[_PidRecord]:
     locks: list[_PidRecord] = []
     for entry in entries:
         if not entry.is_dir() or entry.name.endswith(".deleted"):
+            continue
+        if gate is not None and not gate.allows(entry.name):
+            # A hidden profile's lock file is never stat-ed or read.
             continue
         lock = entry / "gateway.lock"
         if not lock.is_file():
@@ -552,7 +566,9 @@ def _read_lifecycle(
     )
 
 
-def _read_gateway_state(path: Path, read_at: int, stall_s: int) -> dict[str, Any]:
+def _read_gateway_state(
+    path: Path, read_at: int, stall_s: int, gate: ProfileGate | None = None
+) -> dict[str, Any]:
     source = str(path)
     data, err = _load_json(path)
     if data is None:
@@ -574,6 +590,12 @@ def _read_gateway_state(path: Path, read_at: int, stall_s: int) -> dict[str, Any
     state_fresh = state_age <= stall_s
 
     platforms = _platform_entries(data.get("platforms"), read_at, stall_s)
+    if gate is not None:
+        # Keep host-level rows (no profile attribution); drop every row owned by a
+        # hidden profile so neither the row nor its auth anomaly is countable.
+        platforms = [
+            row for row in platforms if row.get("profile") is None or gate.allows(row["profile"])
+        ]
     anomalies = [row for row in platforms if row["auth_anomaly"]]
     session_store = data.get("session_store")
     session_status = session_store.get("status") if isinstance(session_store, dict) else None
@@ -591,8 +613,8 @@ def _read_gateway_state(path: Path, read_at: int, stall_s: int) -> dict[str, Any
         "exit_reason": data.get("exit_reason"),
         "restart_requested": data.get("restart_requested"),
         "active_agents": data.get("active_agents"),
-        "served_profiles": _str_list(data.get("served_profiles")),
-        "parked_profiles": _str_list(data.get("parked_profiles")),
+        "served_profiles": _scoped_names(data.get("served_profiles"), gate),
+        "parked_profiles": _scoped_names(data.get("parked_profiles"), gate),
         "session_store_status": session_status,
         "code_sha": data.get("code_sha"),
         "code_version": data.get("code_version"),
@@ -693,6 +715,7 @@ def _read_heartbeats_table(
     stall_s: int,
     tmp_root: str | Path | None,
     copy_small_max_bytes: int | None,
+    gate: ProfileGate | None = None,
 ) -> dict[str, Any]:
     source = f"{state_db}#gateway_heartbeats"
     if not state_db.is_file():
@@ -765,6 +788,14 @@ def _read_heartbeats_table(
     out: list[dict[str, Any]] = []
     for row in rows:
         record = dict(zip(selected, row, strict=False))
+        if (
+            gate is not None
+            and record.get("profile") is not None
+            and not gate.allows(record.get("profile"))
+        ):
+            # Hidden-profile heartbeat rows are dropped before scoring, so they can
+            # neither be listed nor move the ok/empty state.
+            continue
         stamp = _first_timestamp(record.get("last_heartbeat"))
         age = _age(stamp, read_at)
         out.append(
@@ -1055,3 +1086,11 @@ def _str_list(value: Any) -> list[str]:
     if not isinstance(value, list):
         return []
     return sorted(str(item) for item in value if isinstance(item, str))
+
+
+def _scoped_names(value: Any, gate: ProfileGate | None) -> list[str]:
+    """``_str_list`` narrowed to the allowlist (no-op when no gate is supplied)."""
+    names = _str_list(value)
+    if gate is None:
+        return names
+    return [name for name in names if gate.allows(name)]

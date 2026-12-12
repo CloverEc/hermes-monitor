@@ -816,17 +816,14 @@ def build_ops_view(
         if name not in names:
             names.append(name)
 
-    #: Every profile name this view could have derived rows from, gated or not. The
-    #: hidden count must not depend on a gated source having been enumerated: a
-    #: co-tenant that only appears in ``node.profiles`` (no goals/loops) still counts.
+    #: Every profile name this view derived rows from. Since FM-34a every source is
+    #: already allow-scoped at ingestion, so this set IS the allowed inventory: it is
+    #: used to tell "nothing was examined" (unknown) from "examined, nothing running"
+    #: (empty), never to count what was withheld (QA-001: a hidden count is an oracle).
     all_profile_names: set[str] = set(names)
     all_profile_names.update(
         _profile_of(row.get("name")) for row in _rows_of(node.profiles, "profiles")
     )
-    #: ``default`` is the host-level profile: it is not enumerated in ``node.profiles``
-    #: yet its state.db and activity chain exist, so it must count when hidden.
-    all_profile_names.add(_DEFAULT_PROFILE)
-    hidden_profiles = sum(1 for n in all_profile_names if n and n not in allowed)
 
     since = read_at - int(cfg.thresholds.agent_activity_window_s)
     agents: list[dict[str, Any]] = []
@@ -1050,12 +1047,6 @@ def build_ops_view(
         "host": host,
         "gateway": gateway,
         "profile_activity": profile_rows,
-        "profile_activity_hidden": hidden_profiles,
-        "profile_activity_note": (
-            f"{hidden_profiles} profile(s) hidden by sessions.allow_profiles"
-            if hidden_profiles
-            else ""
-        ),
         "agents": agents,
         "agents_total": agents_total,
         "agents_shown": len(agents),
