@@ -546,6 +546,17 @@ belongs to the entry that changed it; earlier, still-correct counts stay as reco
 
 ### Changed
 
+- **FM-34 — kanban paging contract wording (U-14/U-15, docs only).** `docs/kanban.md`
+  now states that the integer `offset` scheme (`has_more`/`next_offset`, `dropped`,
+  `oversized_skipped`, terminating walks) is the shipped operational contract for the
+  kanban tools that page, and that DESIGN §6.7.4's revision-bound keyset cursor is the
+  future target: an additive M4 migration (a `cursor` field beside `offset`, an
+  old-offset compatibility window, dual-read) with no breaking change for existing
+  clients. `core/kanban_ro.py` marks the keyset helpers (`Page`, the cursor grammar,
+  `list_tasks`/`list_events`/`list_comments`) as unwired/M4 target — they have no
+  production caller and are kept as the migration candidate. Comments and docs only;
+  no behavior change. Tests: 1134 passed (at this commit).
+
 - **FM-31f — `fleet_status` detail rows are scoped to `sessions.allow_profiles`.**
   `profile_activity` and `agents` now answer only for allowlisted profiles: a denied
   profile is counted (`profile_activity_hidden`, implicit `default` included), never

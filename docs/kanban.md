@@ -136,6 +136,26 @@ page. `has_more` and `next_offset` are the continuation contract — `next_offse
 when there is nothing left. There are no opaque cursors and no fingerprint in the payload, so
 a client may page with plain integers.
 
+### Paging contract status
+
+This integer-`offset` scheme is the **shipped operational contract** (owner ruling, 2026-12-12)
+for the kanban tools that page — `fleet_tasks`, `fleet_task_comments` and `fleet_task_events`.
+Its guarantees are the ones stated in this file: the same arguments return the same page;
+`has_more`/`next_offset` are the only continuation tokens; rows the 65,536-byte guard withholds
+are counted (`dropped`) and stay reachable at `next_offset`; a row too large to deliver at any
+offset is skipped, named and counted (`oversized_skipped`) so every `has_more` walk terminates;
+and `offset` is validated at the tool boundary (below `0` is rejected), never silently repositioned.
+`fleet_boards`, `fleet_task_detail` and `fleet_workers` return one bounded document with no
+continuation token.
+
+The opaque, revision-bound keyset cursor described in DESIGN §6.7.4 is the **future target
+design, not this contract**: no shipped tool accepts or returns a cursor today. A migration to
+keyset is planned for M4 and must be additive — a new `cursor` field beside the existing
+`offset`, an old-offset compatibility window, and a dual-read phase — with no breaking change
+for existing clients. Until that ships, this document is the authority for paging behaviour,
+and `E_CURSOR_INVALID` on cursor tamper is a property of the future keyset path rather than of
+today's offset tools.
+
 ### Limit, cap and budget
 
 `limit` above `500` is **clamped**, not an error: `limit` reports what was applied,

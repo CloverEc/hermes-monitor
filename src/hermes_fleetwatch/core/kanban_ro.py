@@ -156,9 +156,23 @@ WORKER_LIVENESS_CAVEAT: Final = (
     "heartbeat_age_s/claim_expired, never from an invented status field"
 )
 
+# ---------------------------------------------------------------------------
+# Keyset paging machinery — UNWIRED (M4 target, see DESIGN §6.7.4).
+#
+# The cursor constants below, _encode_cursor/_decode_cursor, class Page and the
+# functions they serve (list_tasks, list_events, list_comments) have no production
+# caller: the shipped MCP kanban tools page with integer ``offset`` and
+# ``has_more``/``next_offset`` (list_task_page, read_task_comments, read_task_events),
+# and only tests exercise this path. Do not mistake it for live paging. It is kept
+# deliberately as the M4 migration candidate; any cutover must be additive (a new
+# ``cursor`` field beside ``offset``, old-offset compatibility, dual-read) so existing
+# client walks keep working. docs/kanban.md is the authority for current behaviour.
+# ---------------------------------------------------------------------------
+
 #: Cursor payload grammar. ``h``/``b`` bind the board, ``s`` the task scope, ``f`` the
 #: filter fingerprint and ``a`` the keyset anchor. ``k`` and ``d`` make a cursor from
 #: one list unusable on another even before the fingerprint check.
+#: UNWIRED — M4 target (see DESIGN §6.7.4); no shipped tool accepts this cursor.
 CURSOR_VERSION: Final = 1
 _CURSOR_KEYS: Final = frozenset({"v", "k", "h", "b", "s", "a", "d", "f"})
 _CURSOR_MAX_CHARS: Final = 4096
@@ -279,6 +293,9 @@ class BoardRef:
         return self.path / "kanban.db"
 
 
+#: UNWIRED — M4 target (see DESIGN §6.7.4). Only tests construct or consume this type;
+#: the shipped MCP tools return offset pages (TaskPage, comment/event documents) and
+#: never emit ``next_cursor`` or ``revision`` from here. Kept as the migration candidate.
 @dataclass(frozen=True)
 class Page:
     """One keyset page plus the watermark observed while reading it.
@@ -583,6 +600,8 @@ def read_board_snapshot(
 # ---------------------------------------------------------------------------
 
 
+#: UNWIRED — M4 target (see DESIGN §6.7.4). Keyset paging over the tasks table; no
+#: production caller. The shipped ``fleet_tasks`` tool pages by offset (list_task_page).
 def list_tasks(
     board: BoardRef,
     *,
@@ -901,6 +920,8 @@ def fetch_task(
 # ---------------------------------------------------------------------------
 
 
+#: UNWIRED — M4 target (see DESIGN §6.7.4). Keyset paging over task_events; no production
+#: caller. The shipped ``fleet_task_events`` tool pages by offset (read_task_events).
 def list_events(
     task: str,
     *,
@@ -934,6 +955,8 @@ def list_events(
     )
 
 
+#: UNWIRED — M4 target (see DESIGN §6.7.4). Keyset paging over task_comments; no production
+#: caller. The shipped ``fleet_task_comments`` tool pages by offset (read_task_comments).
 def list_comments(
     task: str,
     *,
