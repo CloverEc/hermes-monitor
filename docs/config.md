@@ -198,12 +198,19 @@ key material.
 The shared (root) log directory is host-level: its lines are sampled into anomaly groups
 that reach `fleet_snapshot` / `fleet_status` without a profile attribution. The token
 grammar is deliberately small — `t_<8hex>`, `deleg_<8hex>`, `kb_<8hex>` / `task_<8hex>`,
-and `YYYYMMDD_HHMMSS_<8hex>` session ids, matched only at identifier boundaries — so
-timestamps, fingerprints, counts and the 64 KiB sample budget do not move. Logs read
-*inside* an allowlisted profile keep their tokens (that prose belongs to the profile the
-client is allowed to read). Set the key to `false` to restore the previous, unscrubbed
-samples; the residual this closes was the accepted-then-closed shared-attribution channel
-from Q1b (FM-34b), not a new permission.
+and `YYYYMMDD_HHMMSS_<8hex>` session ids. The exact pattern is
+`deleg_[0-9a-fA-F]{8}`, `t_[0-9a-fA-F]{8}`, `[0-9]{8}_[0-9]{6}_[0-9a-fA-F]{8}` and
+`(?:kb|task)_[0-9a-fA-F]{8}`, each anchored by `(?<![A-Za-z0-9_])` / `(?![A-Za-z0-9_])`
+so it matches only whole identifier tokens — timestamps, fingerprints, counts and the
+64 KiB sample budget do not move. Logs read *inside* an allowlisted profile keep their
+tokens (that prose belongs to the profile the client is allowed to read). Set the key to
+`false` to restore the previous, unscrubbed samples; the residual this closes was the
+accepted-then-closed shared-attribution channel from Q1b (FM-34b), not a new permission.
+
+> **Design deviation, owner-approved.** Design Rev1 specified `logs.scrub_id_like`, default
+> OFF. Owner ruling 2026-12-13 approved the stricter default (ON) and the final key name
+> `logs.scrub_shared_ids`. The `false` override preserves the old behaviour for anyone who
+> needs it.
 
 ## `sessions` (session history, DESIGN §5.9)
 
@@ -281,11 +288,15 @@ counts, hidden-counts, aggregate deltas, error codes, evidence paths or related 
   no placeholder, flag or count.
 - **Derived values fail closed too (Q1b).** A comment row whose `author` collapsed to hidden
   keeps its identity fields but publishes `chars: null` and `has_body: false`, and is excluded
-  from the comment `total`: length and existence are content-derived and would otherwise be an
-  oracle. `fleet_task_detail` with `include_body` likewise omits a body whose text names or
-  attributes **only** hidden subjects (`body`, `body_chars` null, `has_body: false`,
-  `body_omitted: true`); a mixed body that also names an allowed profile keeps the ordinary
-  explicit `include_body` behaviour.
+  from the comment `total` and from the page `count`: length and existence are content-derived
+  and would otherwise be an oracle. The hidden row still occupies a placeholder slot so the
+  cursor does not skip it, but `count` counts only visible rows, so `count <= total` always
+  holds and no per-page hidden count leaks. `fleet_task_detail` with `include_body` likewise
+  collapses a body whose text names or attributes **only** hidden subjects to the *exact*
+  absent-body shape — `body` and `body_chars: 0`, `has_body: false`, no `body_omitted` /
+  withheld marker, no explanatory clause — so "a hidden body exists" is indistinguishable
+  from "no body". A mixed body that also names an allowed profile keeps the ordinary
+  explicit `include_body` behaviour (redacted, emitted).
 - **Evidence paths are placeholdered (Q1b).** Any emitted string carrying a
   `profiles/<name>/` segment whose name the gate denies is rewritten to
   `profiles/<redacted>/` at the tool boundary — findings evidence, error strings and every
@@ -325,8 +336,12 @@ counts, hidden-counts, aggregate deltas, error codes, evidence paths or related 
   non-allowlisted information, including names, ids and secrets that happen to live in it.
   Content-scanning board text (the rejected "Plan B") stays unimplemented: it cannot be done
   without guessing which words are identifiers, and it would silently rewrite customer data.
-  The one narrowing applied on top is fail-closed: a body that names *only* denied subjects is
-  unattributable and is omitted (see "Derived values fail closed").
+  The one narrowing applied on top is **not** a scanner: a body whose only named subjects are
+  hidden is unattributable and is collapsed to the absent-body shape (see "Derived values fail
+  closed"). This is a narrow, owner-approved fail-closed default over the *whole* body — it
+  does not detect, rewrite or redact names inside arbitrary prose, and a mixed body keeps its
+  text. General free-text content scanning therefore remains the unimplemented Plan A; the
+  task-detail gate is only the owner-approved collapse of non-permitted-subject-only bodies.
 - **Shared log samples scrub id shapes (Q1b).** Root/shared log samples are host-level and
   carry no profile attribution, so bare session/goal-shaped tokens are rewritten to
   `<id:scrubbed>` by default (`logs.scrub_shared_ids`). Logs read inside an allowlisted
@@ -343,9 +358,9 @@ still decides which boards exist for them, and an empty list means no board is r
 | `kanban.include_comment_body` | boolean | `false` | Whether comment listing returns body text when the call does not say otherwise. Off by default: comment rows carry `chars` and `has_body` but no `body`. An explicit `include_body` argument overrides this per call. |
 | `kanban.comment_page_limit` | integer (`>= 1`) | `20` | Default page size for comment listing (the generic page default is 50). An explicit `limit` argument is honoured (up to the hard 500 cap); the body budget still applies. Values above 500 are clamped for the default page size. |
 | `kanban.comment_body_budget_bytes` | integer (`>= 1`) | `32768` | Per-call ceiling on the total returned comment body characters (after redaction and `max_comment_chars` clipping) when bodies are requested. On exhaustion the rest of the page is omitted, `has_more` stays true, `next_cursor` anchors the last delivered row and `truncated_reason` contains `body_bytes`. It does **not** need to be at least `max_comment_chars`: one body larger than the whole budget is returned whole (never partially) so pagination always advances. Values above `1048576` (1 MiB) are clamped down at load time; the clamp is silent and only shrinks. |
-| `kanban.max_comment_chars` | integer (`>= 1`) | `4000` | Per-comment cap (and task title/body cap) after redaction. A clipped body keeps its post-redaction original length in `body_chars` and sets `body_truncated`. |
+| `kanban.max_comment_chars` | integer (`>= 1`) | `4000` | Per-comment cap (and task title/body cap) after redaction. A clipped comment keeps its post-redaction original length in `chars` and sets `body_truncated`; a clipped task body uses `body_chars`. |
 
-Default comment rows still expose `body_chars` (post-redaction length) and `has_body`
+Default comment rows still expose `chars` (post-redaction length) and `has_body`
 (existence flag). Those are content-derived metadata by design, not body text: no `body`
 key is present unless `include_body` (or `kanban.include_comment_body`) turns it on.
 

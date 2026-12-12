@@ -407,15 +407,23 @@ belongs to the entry that changed it; earlier, still-correct counts stay as reco
   - **C4 — evidence paths.** Any emitted string carrying a `profiles/<name>/` segment the gate
     denies is rewritten to `profiles/<redacted>/` at the single tool-boundary redactor (so
     findings evidence citing `task_workspaces.workspace_path`, internal error strings and any
-    other payload all inherit it), shape preserved and matched casefold. A heartbeat row whose
+    other payload all inherit it), shape preserved and matched casefold. The redactor now also
+    covers every session-shaped payload (`fleet_sessions`, `fleet_session_messages`,
+    `fleet_session_search`, `fleet_session_relations`), whose builders previously returned the
+    `SessionsApi` envelope unredacted, and it recognises a path that ends at a quote, comma,
+    sentence period or end-of-string as well as before `/sub` (prefix-safe: `qa-profile-nxyz`
+    is not rewritten for `qa-profile-nx`). A heartbeat row whose
     `profile` column is `NULL` but whose `backend_id` names a denied profile is **dropped**, as
     is a legacy flat `gateway_state.json` platform-map entry naming one — neither is emitted as
     `profile: unknown`.
   - **C3 — comment statistics.** A comment whose `author` collapsed to hidden now publishes
-    `chars: null`, `has_body: false` and is excluded from the comment `total`; the row keeps its
-    cursor slot. `fleet_task_detail` with `include_body` omits a body that names or attributes
-    **only** denied subjects (`body`/`body_chars` null, `has_body: false`, `body_omitted: true`)
-    and says why in `reason`; a mixed body that also names an allowed profile keeps the ordinary
+    `chars: null`, `has_body: false` and is excluded from both the comment `total` and the page
+    `count` (the placeholder row stays only so the cursor does not skip it, so `count <= total`
+    and no per-page hidden count leaks). `fleet_task_detail` with `include_body` collapses a
+    body that names or attributes **only** denied subjects to the exact absent-body shape
+    (`body`/`body_chars: 0`, `has_body: false`, no `body_omitted` marker, no reason clause), so
+    a hidden-but-existing body is indistinguishable from an absent one; a mixed body that also
+    names an allowed profile keeps the ordinary
     explicit `include_body` behaviour plus `redact_text`.
   - **C1 — shared-log id shapes.** New `logs.scrub_shared_ids` (boolean, **default `true`**)
     rewrites bare `t_<8hex>`, `deleg_<8hex>`, `kb_<8hex>`/`task_<8hex>` and
@@ -424,8 +432,9 @@ belongs to the entry that changed it; earlier, still-correct counts stay as reco
     Identifier-boundary matching keeps timestamps, fingerprints, counts and the 64 KiB sample
     budget byte-identical; logs read inside an allowlisted profile keep their tokens, and
     `false` restores the previous samples. This closes the accepted-then-closed shared-attribution
-    residual; the on-by-default choice is stricter than the Rev1 design sketch and is flagged to
-    the owner.
+    residual. The on-by-default choice and the final key name deviate from the Rev1 sketch
+    (`logs.scrub_id_like`, default OFF): owner ruling 2026-12-13 approved the stricter default
+    (ON) and the final key name.
   - **Docs honesty.** `docs/config.md` gains the `logs` section and states plainly that board
     free text is **not** content-scanned (Plan A: `include_body` is the explicit body
     permission; mixed bodies keep it; Plan B stays unimplemented), and that
