@@ -395,6 +395,9 @@ class WorkerRead:
     ``profile_filter`` echoes the profile the rows were actually filtered by — ``None``
     when no filter was asked for *and* when the board's ``task_runs`` has no ``profile``
     column, because a filter that could not be applied must never be reported as applied.
+    A filter naming a profile outside ``sessions.allow_profiles`` is also echoed as
+    ``None``: ``profile_denied`` suppresses both the clause and its echo so a hidden name
+    and a name that never existed return the same page.
     Ages are computed against ``read_at``; nothing here claims a process is alive
     (see :data:`WORKER_LIVENESS_CAVEAT`).
     """
@@ -726,6 +729,7 @@ def list_task_page(
     *,
     status: str | None = None,
     assignee: str | None = None,
+    assignee_denied: bool = False,
     limit: int = TASK_PAGE_LIMIT,
     offset: int = 0,
     cfg: Config | None = None,
@@ -775,7 +779,12 @@ def list_task_page(
         if normalized_status is not None:
             clauses.append("lower(trim(status)) = ?")
             params.append(normalized_status)
-        if assignee_filter is not None:
+        if assignee_filter is not None and assignee_denied:
+            # QA-001: a filter naming a profile outside ``sessions.allow_profiles`` is
+            # answered exactly like one that matches nothing — the name never reaches the
+            # SQL and the page keeps the caller's own literal in its filter echo.
+            clauses.append("1 = 0")
+        elif assignee_filter is not None:
             clauses.append("assignee = ?")
             params.append(assignee_filter)
         where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
@@ -2079,6 +2088,7 @@ def read_workers(
     board: BoardRef,
     *,
     profile: str | None = None,
+    profile_denied: bool = False,
     limit: int = TASK_PAGE_LIMIT,
     cfg: Config | None = None,
     tmp_root: str | Path | None = None,
@@ -2191,8 +2201,15 @@ def read_workers(
                 )
 
         clauses = [open_where]
-        if profile_filter is not None:
-            if "profile" in run_cols:
+        if profile_filter is not None and "profile" in run_cols:
+            if profile_denied:
+                # QA-001: the filter names a profile outside ``sessions.allow_profiles``.
+                # It must be answered exactly like a filter that matches nothing: no row
+                # can satisfy it and the name never reaches the SQL.  The echo is dropped
+                # with it — publishing the caller's string would let a hidden name be told
+                # apart from a name that never existed, which is the oracle itself.
+                clauses.append("1 = 0")
+            else:
                 clauses.append("lower(trim(r.profile)) = lower(?)")
                 params.append(profile_filter)
         where = " WHERE " + " AND ".join(clauses)
@@ -2236,7 +2253,9 @@ def read_workers(
             runs_by_status=runs_by_status,
             last_claim_at=_opt_int(last_claim_at),
             basis=basis,
-            profile_filter=profile_filter if "profile" in run_cols else None,
+            profile_filter=(
+                profile_filter if "profile" in run_cols and not profile_denied else None
+            ),
             heartbeat_stale_s=thresholds.heartbeat_stale_s,
             claim_stale_s=thresholds.claim_stale_s,
             tier=read.tier,

@@ -2074,18 +2074,28 @@ def test_workers_profile_filter_is_exact_and_can_empty_the_list(home: Home, tmp_
             ("t2", "default", "running", None, None, None, now, now - 10, None, None),
         ],
     )
-    cfg = _kanban_cfg(home, ["alpha"])
+    cfg = Config.from_mapping(
+        {
+            "homes": [str(home.root)],
+            "boards": {"include": ["alpha"]},
+            "sessions": {"allow_profiles": ["maint-lead"]},
+        }
+    )
     _, one, _ = _call(cfg, "fleet_workers", {"profile": "maint-lead"}, tmp_path)
     assert [row["profile"] for row in one["value"]["claims"]] == ["maint-lead"]
 
-    _, none, _ = _call(cfg, "fleet_workers", {"profile": "never-used"}, tmp_path)
-    assert none["state"] == "empty"
-    assert none["value"]["claims"] == []
-    assert "0 open claims" in none["reason"]
-    # The empty reason names the filter it matched, so "no claims" is never ambiguous about
-    # whose claims: a profile-filtered emptiness must say which profile came up empty.
-    assert "0 open claims matching profile='never-used'" in none["reason"]
-    assert none["value"]["boards"][0]["profile_filter"] == "never-used"
+    # QA-001 F1: a filter that names anything outside ``sessions.allow_profiles`` — a
+    # hidden profile or a name that never existed — gets the ordinary empty page with the
+    # filter echo nulled, so neither the rows nor the prose says whether it was real.
+    for unlisted in ("never-used", "default"):
+        _, none, _ = _call(cfg, "fleet_workers", {"profile": unlisted}, tmp_path)
+        assert none["state"] == "empty"
+        assert none["value"]["claims"] == []
+        assert none["value"]["filters"]["profile"] is None
+        assert unlisted not in json.dumps(none)
+        assert "0 open claims" in none["reason"]
+        assert "matching profile" not in none["reason"]
+        assert none["value"]["boards"][0]["profile_filter"] is None
 
     _, unfiltered, _ = _call(cfg, "fleet_workers", {}, tmp_path)
     assert "matching profile" not in unfiltered["reason"]

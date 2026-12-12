@@ -24,7 +24,9 @@ def cfg(home: Path) -> Config:
             "boards": {"include": ["*"]},
             # QA-001: the fixture home ships ``profiles/maint`` and ``profiles/chief``;
             # an empty allowlist is deny-all, so profile-scoped tests must name them.
-            "sessions": {"allow_profiles": ["maint", "chief"]},
+            # ``"default"`` is the literal name for the host-level ``state.db``/``cron``
+            # rows the fixtures seed at the root, so they stay in scope here.
+            "sessions": {"allow_profiles": ["default", "maint", "chief"]},
         }
     )
 

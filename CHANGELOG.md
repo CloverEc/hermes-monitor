@@ -33,12 +33,53 @@ belongs to the entry that changed it; earlier, still-correct counts stay as reco
   effective allowlist so the gate in force is auditable from the response. An empty allowlist
   denies everything. Host-level liveness and resource readings stay visible but carry no
   hidden-profile detail or counts. Free text is deliberately **not** scanned (owner decision
-  pending) — see `docs/config.md`. Tests: 1148 passed (at this commit; 1134 before), adding
+  pending) — see `docs/config.md`. Round 0 tests: 1148 passed (baseline 1134), adding
   `tests/test_profile_scope_qa001.py`: a 17-tool sentinel scan on the in-process, stdio and
   HTTP transports, denied-versus-missing envelope equality, empty-allowlist deny-all,
   multi-home per-home isolation, aggregate-only-over-allowed, board identity null-collapse
   with positive controls, `config_echo` audit, evidence-path audit, and budget/redaction
   invariants.
+
+  *Review round 1 (independent review, REQUEST CHANGES):*
+
+  - **`fleet_workers` filter is no longer an oracle.** The `profile=` argument was passed
+    straight into `read_workers` with no gate, and the board matches `lower(trim(profile))`
+    case-insensitively, so `profile='<hidden>'` returned `state=ok`, the hidden claims and
+    the echoed `profile_filter` — distinguishable from a name that never existed. The
+    filter now resolves only against an allowlisted name; anything else is answered with
+    the ordinary empty page (`state=empty`, no claims, `filters.profile` and
+    `profile_filter` null, no filter named in the reason), byte-identical to a profile
+    that never existed. Allowed names still select their rows.
+  - **Root rows are gated by the literal name `default`.** The host-level
+    `<home>/state.db` (sessions, goals) and `<home>/cron/` (job ids, `profiles_scanned`,
+    `absent`) were read through an ungated `(None, root)` entry, so an empty allowlist
+    still leaked the default profile's session ids, cron ids, `<root>` attribution and
+    `state_db_bytes`. Those reads — and the findings subjects derived from them
+    (`goal:…`, `profile:<root>`) and the resources sizes — now require `"default"` in
+    `sessions.allow_profiles`. Denied, they answer an empty page with no rows, no files
+    and no attribution, the same answer as a home without those stores; host CPU/memory/
+    disk totals, uptime and `gateway.pid` liveness stay visible as a separate scope.
+  - **`names_profile` no longer over-collapses.** The bare-substring fallback blanked an
+    *allowed* identity whenever a hidden name was a substring of it (hidden `ops` nulled
+    allowed `ops-backup`). Identity columns now match on exact name or the anchored
+    `profile:NAME` / `profiles/NAME/` shapes only, while the ingestion log filter keeps
+    the conservative substring rule on purpose (over-dropping a shared line fails closed).
+    The asymmetry is documented in the module docstring and `docs/config.md`. Residual,
+    documented rather than implemented: a shared line that names a hidden profile only by
+    session id or goal key survives the name-based filter.
+  - **Blind spots closed in the suite.** `fleet_workers` and `fleet_tasks` filters are
+    covered by a new ten-probe sweep that calls every profile-ish argument with a denied
+    and a never-existing name and requires equal answers (clock fields and the caller's own
+    literal neutralised); the QA-001 sentinel scan now calls `fleet_workers` with a denied
+    profile and forbids the root-level tokens (`qaRoot`, `qa-root-job`, `<root>`) in every
+    tool's answer; the empty-allowlist test asserts the snapshot's goal and cron row lists
+    are empty (not merely unnamed) and that listing `default` brings them back; and a
+    hidden-collapsed task row is required to equal a genuinely unowned row field for field.
+    Tests: 1152 passed (matrix without the MCP transport modules: 983), adding
+    `test_every_profile_filter_answers_denied_like_never_existing`,
+    `test_workers_profile_filter_denies_without_echoing_the_name`,
+    `test_hidden_collapsed_identity_matches_a_genuinely_unowned_row` and the
+    absent-state-db-equals-hidden-profile case in `tests/test_resources.py`.
 
 - **M3.2 — kanban comment bodies are opt-in, budgeted and redacted (FM-32a.3).**
   `core.kanban_ro.list_comments` now returns `body_chars`/`has_body` only by default;

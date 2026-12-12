@@ -193,7 +193,7 @@ key material.
 
 | key | type | default | meaning |
 | --- | --- | --- | --- |
-| `sessions.allow_profiles` | array of names | `[]` | **Allowlist for the whole tool surface.** A profile not named here is never resolved to a path, never opened, never enumerated and never aggregated. Empty means no profile is readable and every profile-scoped call denies. Literal names only — no wildcards, no prefix matching. See [Profile scope](#profile-scope-fm-34a) below. |
+| `sessions.allow_profiles` | array of names | `[]` | **Allowlist for the whole tool surface.** A profile not named here is never resolved to a path, never opened, never enumerated and never aggregated. Empty means no profile is readable and every profile-scoped call denies. Literal names only — no wildcards, no prefix matching. The host-level `state.db` and `cron/` rows the host attributes to no profile participate under the literal name `"default"`. See [Profile scope](#profile-scope-fm-34a) below. |
 | `sessions.default_limit` | integer | `30` | Page size when the caller omits `limit`. Must be ≥ 1 and ≤ `max_limit`. |
 | `sessions.max_limit` | integer | `100` | Hard ceiling on page size (1–100; a config cannot raise it above the §5.9 ceiling). A larger `limit` is clamped and the effective value echoed. |
 | `sessions.max_message_chars` | integer | `4000` | Per-message body cap; longer bodies are cut and flagged. |
@@ -225,10 +225,34 @@ counts, hidden-counts, aggregate deltas, error codes, evidence paths or related 
   byte-identical rejection envelope (`E_NOT_FOUND`, state `unreachable`, empty `source`).
   `E_FORBIDDEN` is no longer used for profiles; it is reserved for board policy
   (`boards.include`) and unreadable configuration.
-- **Empty list denies everything**, including host-level profile rows.
+- **Filters are not an oracle either.** A `profile` filter (`fleet_sessions`,
+  `fleet_workers`, `fleet_usage`, …) resolves only against an allowlisted name. Anything
+  else — a hidden profile, a typo, a profile that never existed — gets the ordinary empty
+  page: no row can match, the name never reaches the SQL, and neither `filters.profile` nor
+  the board's `profile_filter` echoes it, so the two cases are byte-identical. Filtering by
+  an allowlisted name still selects its rows. A `fleet_tasks` `assignee` that names a hidden
+  profile matches nothing; the echoed `filters.assignee` is the caller's own string, which
+  carries no information the caller did not already have.
+- **Empty list denies everything**, including host-level rows. The default profile
+  participates in the list under the literal name `default`: the host-level
+  `<home>/state.db` (sessions and goals), `<home>/cron/` (job ids, `profiles_scanned`,
+  `absent`) and the `state_db_bytes`/`state_db_wal_bytes` sizes in `resources.usage` are
+  read only when `default` is listed. Denied, they answer the ordinary empty page — state
+  `empty`, no rows, no files, no `profiles_scanned` entry and no `<root>` attribution — the
+  same answer as a home that has neither store. It is an empty read, never `E_NOT_FOUND`,
+  because nothing was probed.
 - **Ingestion-time log filtering.** Root/shared log lines that name an unlisted profile, or
   that carry profile-specific data that cannot be attributed to an allowlisted one, are
   dropped while reading — they never reach a total, an `occurrence_count` or a match count.
+  Two matching rules, deliberately different: a log line is dropped on a bare **substring**
+  match of a hidden name (over-dropping a shared line is the fail-closed direction), while
+  a row's identity column is collapsed only on an **exact** name or an anchored
+  `profile:NAME` / `profiles/NAME/` attribution. That way a hidden `ops` cannot blank an
+  allowlisted `ops-backup` column, and a line `INFO ops-backup: ok` is still dropped.
+  Residual: a shared line that references a hidden profile **only** by session id or goal
+  key, without ever spelling its name, survives this filter. Closing that would need
+  id-attribution joins against hidden stores, which the read-time gate deliberately does
+  not perform; do not treat name-based log filtering as id-level containment.
 - **Aggregates are scoped.** Usage, status counts and resource tallies are computed only over
   allowlisted profiles.
 - **Board identity fields collapse.** `assignee`, comment `author`, event `actor`, run
@@ -239,8 +263,10 @@ counts, hidden-counts, aggregate deltas, error codes, evidence paths or related 
   hidden-count fields are gone: a count of withheld profiles is itself an oracle.
 - **Auditable.** `config_echo.sessions.allow_profiles` publishes the effective list, so the
   gate in force can be read from the response.
-- **Host-level liveness stays its own scope.** Host CPU/memory/disk and gateway consensus
-  remain visible, but they never carry hidden-profile detail or counts.
+- **Host-level liveness stays its own scope.** Host CPU/memory/disk totals, uptime and gateway
+  process liveness (`gateway.pid`) remain visible even when `default` is not listed, because
+  they describe the machine, not a profile. They never carry hidden-profile detail, counts or
+  a per-profile breakdown.
 - **Free text is not scanned (pending owner ruling).** If an allowlisted board's task or
   comment text literally spells a hidden profile name, that prose is board content and is
   returned unchanged. This is the one known residual channel; scanning it is a separate

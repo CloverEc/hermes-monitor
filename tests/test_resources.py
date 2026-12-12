@@ -24,7 +24,7 @@ GIB = 1024**3
 
 
 def _cfg(
-    home: Path, profiles: tuple[str, ...] = ("maint", "chief", "p"), **resources: object
+    home: Path, profiles: tuple[str, ...] = ("default", "maint", "chief", "p"), **resources: object
 ) -> Config:
     mapping: dict[str, object] = {
         "homes": [str(home)],
@@ -545,7 +545,7 @@ def test_usage_buckets_and_state_db_sizes(tmp_path: Path) -> None:
     home = _tree(tmp_path)
     out = collect_resources(
         home,
-        _cfg(home, ("a", "b"), disk_free_min_bytes=0, min_free_percent=0),
+        _cfg(home, ("default", "a", "b"), disk_free_min_bytes=0, min_free_percent=0),
         gateway=None,
         run=_Run(),
         now=1000,
@@ -569,6 +569,53 @@ def test_usage_buckets_and_state_db_sizes(tmp_path: Path) -> None:
     assert usage["value"]["skills_usage"]["parsed"] is True
     assert usage["value"]["skills_usage"]["entries"] == 1
     assert usage["value"]["partial"] is False
+
+
+def test_root_state_db_size_is_hidden_unless_default_is_allowlisted(tmp_path: Path) -> None:
+    """QA-001 F2: ``<home>/state.db`` is the default profile's data.
+
+    Its size is reported only when ``sessions.allow_profiles`` lists ``"default"``.  Denied,
+    the field is ``None`` — the same value a home without a ``state.db`` produces — while
+    the host disk totals (which are not per-profile) keep counting the file.
+    """
+    home = _tree(tmp_path)
+    out = collect_resources(
+        home,
+        _cfg(home, ("a", "b"), disk_free_min_bytes=0, min_free_percent=0),
+        gateway=None,
+        run=_Run(),
+        now=1000,
+        platform="linux",
+        statvfs=lambda _path: _vfs(),
+        meminfo_path=_meminfo(tmp_path),
+    )
+    usage = out["resources.usage"]
+    assert usage["state"] == "ok"
+    assert usage["value"]["state_db_bytes"] is None
+    assert usage["value"]["state_db_wal_bytes"] is None
+    assert usage["value"]["profile_logs"] == {"a": 100, "b": 50}
+    assert usage["value"]["total_bytes"] == 350 + 30 + 7 + 3 + 11 + 5 + 13
+
+    absent_home = _tree(tmp_path / "absent")
+    (absent_home / "state.db").unlink()
+    (absent_home / "state.db-wal").unlink()
+    absent_out = collect_resources(
+        absent_home,
+        _cfg(absent_home, ("a", "b"), disk_free_min_bytes=0, min_free_percent=0),
+        gateway=None,
+        run=_Run(),
+        now=1000,
+        platform="linux",
+        statvfs=lambda _path: _vfs(),
+        meminfo_path=_meminfo(tmp_path),
+    )
+    absent = absent_out["resources.usage"]["value"]
+    assert absent["state_db_bytes"] is None
+    assert absent["state_db_wal_bytes"] is None
+    # A home with no root database and a home whose root database is hidden produce the
+    # same two fields: denial is indistinguishable from absence.
+    assert absent["state_db_bytes"] == usage["value"]["state_db_bytes"]
+    assert absent["state_db_wal_bytes"] == usage["value"]["state_db_wal_bytes"]
 
 
 def test_usage_json_summary_is_parsed_and_secret_free(tmp_path: Path) -> None:

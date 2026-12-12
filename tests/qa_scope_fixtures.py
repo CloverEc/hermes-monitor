@@ -76,6 +76,12 @@ VISIBLE: Final[dict[str, str]] = {
     "comment": "QA001-SENTINEL-LIVE-COMMENT",
 }
 
+#: Tokens that identify the **host-level** rows written at the home root
+#: (``state.db`` goal + ``cron/`` job).  They belong to the default profile, so they must
+#: disappear together with every other profile-scoped token once ``"default"`` is not in
+#: ``sessions.allow_profiles`` — the fixture's allowlist never lists it.
+ROOT_MARKERS: Final[tuple[str, ...]] = ("qaRoot", "qa-root-job", "<root>")
+
 
 #: A PEM block planted in an allowlisted message: the redactor must mask it in place.
 PEM_BLOCK: Final = "\n-----BEGIN PRIVATE KEY-----\nMIIQA001FAKEKEYBODY\n-----END PRIVATE KEY-----"

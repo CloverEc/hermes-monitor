@@ -10,8 +10,13 @@ from hermes_fleetwatch.core.state import collect_state
 
 
 def _cfg(home: Path) -> Config:
+    # ``"default"`` is the literal allowlist name for the host-level ``state.db``/``cron``
+    # rows (QA-001); these tests exercise those root rows, so it is listed.
     return Config.from_mapping(
-        {"homes": [str(home)], "sessions": {"allow_profiles": ["maint", "chief"]}}
+        {
+            "homes": [str(home)],
+            "sessions": {"allow_profiles": ["default", "maint", "chief"]},
+        }
     )
 
 

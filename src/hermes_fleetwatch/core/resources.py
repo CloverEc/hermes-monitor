@@ -45,7 +45,7 @@ from typing import Any
 from . import envelope
 from .config import Config
 from .proc import RunFn, read_hw_memsize, run_argv
-from .profile_scope import ProfileGate
+from .profile_scope import DEFAULT_PROFILE, ProfileGate
 
 __all__ = ["BUCKET_NAMES", "collect_resources"]
 
@@ -402,6 +402,12 @@ def _collect_usage(
     gate: ProfileGate | None = None,
 ) -> dict[str, Any]:
     home_path = Path(home)
+    gate = ProfileGate.from_config(cfg) if gate is None else gate
+    # QA-001: ``<home>/state.db`` is the default profile's database, so its size is
+    # profile-attributed data — reported only when ``sessions.allow_profiles`` lists
+    # ``"default"``.  The disk buckets/``total_bytes`` stay host-scoped (a whole-home
+    # figure is not per-profile), but no per-file size of a hidden profile is published.
+    root_state_in_scope = gate.allows(DEFAULT_PROFILE)
     if not home_path.exists():
         return envelope(
             "resources.usage",
@@ -428,8 +434,10 @@ def _collect_usage(
         "entry_budget": cfg.resources.du_max_entries,
         "partial": du["partial"],
         "cached": du["cached"],
-        "state_db_bytes": _file_size(home_path / "state.db"),
-        "state_db_wal_bytes": _file_size(home_path / "state.db-wal"),
+        "state_db_bytes": _file_size(home_path / "state.db") if root_state_in_scope else None,
+        "state_db_wal_bytes": (
+            _file_size(home_path / "state.db-wal") if root_state_in_scope else None
+        ),
         "profile_logs": _profile_log_sizes(home_path / "profiles", gate),
         "skills_usage": _usage_json(home_path / "skills" / ".usage.json"),
     }

@@ -30,7 +30,15 @@ def home(tmp_path: Path) -> Path:
 
 
 def _cfg(home: Path) -> Config:
-    return Config.from_mapping({"homes": [str(home)], "boards": {"include": ["*"]}})
+    # QA-001: nothing is profile-scoped unless allowlisted; ``"default"`` is the literal
+    # name for the host-level rows the fixture seeds at the home root.
+    return Config.from_mapping(
+        {
+            "homes": [str(home)],
+            "boards": {"include": ["*"]},
+            "sessions": {"allow_profiles": ["default", "maint", "chief"]},
+        }
+    )
 
 
 def _findings(home: Path, tmp_path: Path) -> list[dict[str, Any]]:

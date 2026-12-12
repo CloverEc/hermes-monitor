@@ -193,9 +193,17 @@ def _board_value(cfg: Config, value: Any) -> Any:
     QA-001: ``assignee``/``actor``/``author``/``trigger`` columns can name a profile the
     allowlist hides. Such a cell becomes ``None`` — the same shape an unassigned task or an
     anonymous event already uses — so the column cannot be read as an existence oracle.
+
+    The top-level ``filters`` block is exempt: it mirrors the caller's own arguments
+    verbatim, so echoing a hidden name there tells the caller nothing it did not send.  It
+    must stay byte-for-byte the same for a *denied* and a *never-existing* filter, which is
+    what makes the two answers indistinguishable (F1).
     """
     gate = ProfileGate.from_config(cfg)
-    return _redactor(cfg)(gate.collapse_board_fields(value, _denied_profiles(cfg)))
+    collapsed = gate.collapse_board_fields(value, _denied_profiles(cfg))
+    if isinstance(collapsed, dict) and isinstance(value, dict) and "filters" in value:
+        collapsed["filters"] = value["filters"]
+    return _redactor(cfg)(collapsed)
 
 
 def guard_internal_errors(fn: Callable[..., Any], cfg: Config) -> Callable[..., Any]:
@@ -1085,37 +1093,20 @@ def kanban_tasks_document(
     requested = TASK_PAGE_LIMIT if limit is None else limit
     clamped = requested > MAX_LIMIT
     effective = min(requested, MAX_LIMIT)
-    if assignee and assignee.strip() in _denied_profiles(cfg):
-        # QA-001: filtering by a hidden profile must be indistinguishable from filtering by
-        # a name that matches nothing, so no SQL runs and the ordinary no-match page
-        # comes back.
-        return envelope(
-            KANBAN_SIGNAL_TASKS,
-            value={
-                "board": slug,
-                "home": ref.home,
-                "path": str(ref.db_path),
-                "filters": {"status": status, "assignee": assignee},
-                "limit": effective,
-                "limit_requested": requested,
-                "limit_clamped": clamped,
-                "offset": offset,
-                "count": 0,
-                "has_more": False,
-                "next_offset": None,
-                "truncated": clamped,
-                "dropped": 0,
-                "tasks": [],
-            },
-            state="empty",
-            reason="the board was read successfully and no task matched this page or filter",
-            source=str(ref.db_path),
-        )
+    # QA-001: filtering by a profile outside ``sessions.allow_profiles`` must be
+    # indistinguishable from filtering by a name that matches nothing.  ``list_task_page``
+    # applies the filter as a never-match clause (no name reaches the SQL), so the caller
+    # gets the ordinary empty page — same shape, same reason — and the only thing that
+    # differs between two denied spellings is the caller's own literal echoed back.
+    assignee_denied = bool(assignee) and ProfileGate.from_config(cfg).hides(
+        assignee or "", cfg.homes
+    )
     try:
         page = list_task_page(
             ref,
             status=status,
             assignee=assignee,
+            assignee_denied=assignee_denied,
             limit=effective,
             offset=offset,
             cfg=cfg,
@@ -2106,6 +2097,14 @@ def kanban_workers_document(
         )
     clamped = requested > MAX_LIMIT
     effective = min(requested, MAX_LIMIT)
+    # QA-001: a ``profile`` filter resolves only against an allowlisted name.  Anything
+    # else — a hidden profile, a misspelling, a profile that never existed — is answered
+    # with the ordinary empty page: no row can satisfy it, the name never reaches the SQL,
+    # and neither ``filters.profile`` nor the board's ``profile_filter`` echoes it.  A
+    # denied name and an absent name therefore produce byte-for-byte the same answer.
+    profile_denied = bool(profile) and not ProfileGate.from_config(cfg).allows(
+        (profile or "").strip()
+    )
 
     homes_per_slug: dict[str, int] = {}
     for ref in refs:
@@ -2152,6 +2151,7 @@ def kanban_workers_document(
             read = read_workers(
                 ref,
                 profile=profile,
+                profile_denied=profile_denied,
                 limit=effective,
                 cfg=cfg,
                 tmp_root=tmp_root,
@@ -2250,7 +2250,7 @@ def kanban_workers_document(
         )
 
     value: dict[str, Any] = {
-        "filters": {"board": slug, "profile": profile},
+        "filters": {"board": slug, "profile": None if profile_denied else profile},
         "boards": entries,
         "claims": claims,
         "count": len(claims),

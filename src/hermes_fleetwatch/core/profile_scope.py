@@ -30,6 +30,15 @@ contract:
     A value that names a hidden profile is emitted as ``null`` — exactly the
     value an unassigned row carries — with no restricted flag, placeholder or
     count, so the column cannot be used as an existence oracle.
+
+The two predicates deliberately use **different** matching strengths.
+:meth:`ProfileGate.names_profile` (board cells) matches a hidden name only
+exactly, or through an anchored ``profile=...`` / ``profiles/<name>/`` shape:
+a bare substring rule would null *allowed* identities too (hidden ``ops`` would
+erase allowed ``ops-backup``), which is a false negative for a permitted
+profile.  :meth:`ProfileGate.drop_line` keeps a conservative substring test —
+over-dropping a shared log line is fail-closed (it only costs an allowed
+profile one line), while over-*keeping* a hidden one would leak it.
 """
 
 from __future__ import annotations
@@ -42,9 +51,18 @@ from typing import Any
 
 __all__ = [
     "BOARD_IDENTITY_FIELDS",
+    "DEFAULT_PROFILE",
     "ProfileGate",
     "profile_reference",
 ]
+
+#: The literal ``sessions.allow_profiles`` name that makes the *root* home — the
+#: host-level ``state.db`` and ``cron/`` rows Hermes attributes to no profile — part of
+#: the allowlist.  Root rows are profile-scoped data (they carry the default profile's
+#: goals, cron jobs, session ids), so they are denied unless this name is listed; pure
+#: host metrics (uptime, disk, gateway process liveness) are a separate scope and stay
+#: visible.  See ``docs/config.md`` §"Profile scope".
+DEFAULT_PROFILE: str = "default"
 
 #: Board columns whose value may be a profile name.  Collapsed to ``null`` when the
 #: named profile is outside the allowlist (same shape as "unassigned").
@@ -123,6 +141,23 @@ class ProfileGate:
         ]
         return self.denied(discovered)
 
+    def hides(self, name: str, homes: Iterable[str | Path]) -> bool:
+        """True when ``name`` is a profile present on disk that this gate denies.
+
+        Profile names are compared case-insensitively: the kanban ``task_runs.profile``
+        filter is itself ``lower(trim(...))``, so a caller who spells a denied name in
+        another case must get the same answer as one who spells it exactly.  A name that
+        is *not* on disk is not "hidden" — it is absent, and the ordinary no-match path
+        handles it.
+        """
+        folded = name.strip().casefold()
+        if not folded:
+            return False
+        for home in homes:
+            if folded in {hidden.casefold() for hidden in self.denied_in(home)}:
+                return True
+        return False
+
     def drop_line(self, text: str, denied: Iterable[str]) -> bool:
         """True when a shared log line must be dropped at ingestion.
 
@@ -145,7 +180,15 @@ class ProfileGate:
         return False
 
     def names_profile(self, value: Any, denied: Iterable[str]) -> bool:
-        """True when ``value`` is (or embeds) the name of a hidden profile."""
+        """True when ``value`` *is* a hidden profile's name, or anchors one.
+
+        Exact match plus the anchored ``profile=<name>`` / ``profiles/<name>/`` shapes
+        only — never a bare substring.  A substring rule over-collapses an *allowed*
+        identity: a hidden ``ops`` would null an allowed ``ops-backup`` cell, silently
+        erasing a permitted profile's attribution.  :meth:`drop_line` deliberately keeps
+        the conservative substring test; the asymmetry is documented in the module
+        docstring.
+        """
         if not isinstance(value, str) or not value:
             return False
         stripped = value.strip()
@@ -154,9 +197,6 @@ class ProfileGate:
         blocked = {name for name in denied if isinstance(name, str) and name}
         if stripped in blocked:
             return True
-        for name in blocked:
-            if name in stripped:
-                return True
         for match in _ATTRIBUTION_RE.finditer(stripped):
             if not self.allows(match.group(1)):
                 return True

@@ -41,6 +41,7 @@ from tests.qa_scope_fixtures import (
     LIVE,
     MISSING,
     NX,
+    ROOT_MARKERS,
     TOMB,
     VISIBLE,
     all_sentinels,
@@ -74,7 +75,7 @@ TOOL_CALLS: dict[str, dict[str, Any]] = {
     "fleet_task_detail": {"board": ALPHA, "task_id": "qaT1"},
     "fleet_task_comments": {"board": ALPHA, "task_id": "qaT1", "include_body": True},
     "fleet_task_events": {"board": ALPHA, "task_id": "qaT1"},
-    "fleet_workers": {"board": ALPHA},
+    "fleet_workers": {"board": ALPHA, "profile": NX},
 }
 
 #: Substrings that must never appear in a response while the allowlist hides them.
@@ -85,6 +86,8 @@ FORBIDDEN_TOKENS: tuple[str, ...] = (
     BETA,
     "qaN1",  # the hidden profile's session id
     "qaB1",  # the forbidden board's task id
+    # host-level rows belong to the default profile, which the fixture never allowlists
+    *ROOT_MARKERS,
     *all_sentinels(),
 )
 
@@ -259,6 +262,133 @@ def test_denied_and_absent_profiles_share_one_envelope(qa_cfg: Config, tmp_path:
         assert stripped[0] == stripped[1], name
 
 
+# --- (b2) every profile-ish *filter* answers denied like absent -----------------------
+
+#: One probe per (tool, argument, base arguments) that carries a profile-ish filter.
+#: Every registration in ``mcp_server/server.py`` that accepts ``profile``, ``profiles``
+#: or ``assignee`` is listed; a new such argument must be added here.
+PROFILE_FILTER_PROBES: tuple[tuple[str, str, dict[str, Any]], ...] = (
+    ("fleet_sessions", "profile", {}),
+    ("fleet_session_messages", "profile", {"session": "qaS1"}),
+    ("fleet_session_search", "profile", {"query": "QA001"}),
+    ("fleet_session_relations", "profile", {"session": "qaS1"}),
+    ("fleet_usage", "profile", {}),
+    ("fleet_usage", "profiles", {}),
+    ("fleet_agents", "profile", {}),
+    ("fleet_agents", "profiles", {}),
+    ("fleet_workers", "profile", {"board": ALPHA}),
+    ("fleet_tasks", "assignee", {"board": ALPHA}),
+)
+
+#: Probe arguments whose value is a list of names rather than a single name.
+LIST_ARGUMENTS: frozenset[str] = frozenset({"profiles"})
+
+#: Fields that report when the read happened, not what it found.  Any key ending in
+#: ``_at`` or ``_age_s`` is treated the same way: two calls a second apart may disagree
+#: on how old the same unreadable row is.
+CLOCK_FIELDS: tuple[str, ...] = ("read_at", "staleness_s")
+
+
+def _is_clock(key: str) -> bool:
+    return key in CLOCK_FIELDS or key.endswith(("_at", "_age_s", "age_s"))
+
+
+def _spell(base: dict[str, Any], argument: str, literal: str) -> dict[str, Any]:
+    spelled = dict(base)
+    spelled[argument] = [literal] if argument in LIST_ARGUMENTS else literal
+    return spelled
+
+
+def _answer(payload: dict[str, Any], literal: str) -> dict[str, Any]:
+    """The answer with the clock dropped and the caller's own literal neutralised.
+
+    A caller-chosen string echoed back (``filters.assignee``, a board name in a reason)
+    carries no information the caller did not already have, so both sides are compared
+    with that string replaced by a placeholder.
+    """
+    doc = json.loads(json.dumps(payload, default=str).replace(literal, "<profile>"))
+
+    def strip(node: Any) -> Any:
+        if isinstance(node, dict):
+            return {key: strip(value) for key, value in node.items() if not _is_clock(key)}
+        if isinstance(node, list):
+            return [strip(item) for item in node]
+        return node
+
+    return strip(doc)
+
+
+def test_every_profile_filter_answers_denied_like_never_existing(
+    qa_cfg: Config, tmp_path: Path
+) -> None:
+    """F1: ``profile=NX`` and ``profile=<never existed>`` must return the same answer.
+
+    Any difference — a different ``state``, a null filter echo on one side only, a reason
+    that names the filter — tells the caller whether the hidden profile exists.  The sweep
+    covers every tool that takes a profile-ish argument, not just the ones audited above.
+    """
+    assert {tool for tool, _, _ in PROFILE_FILTER_PROBES} <= set(TOOL_CALLS)
+    for tool, argument, base in PROFILE_FILTER_PROBES:
+        where = f"{tool}.{argument}"
+        _, denied, denied_text = _call(qa_cfg, tool, _spell(base, argument, NX), tmp_path)
+        _, absent, absent_text = _call(qa_cfg, tool, _spell(base, argument, MISSING), tmp_path)
+        denied_answer = _answer(denied, NX)
+        absent_answer = _answer(absent, MISSING)
+        assert denied_answer == absent_answer, where
+        assert _answer(json.loads(denied_text), NX) == _answer(json.loads(absent_text), MISSING), (
+            where
+        )
+        # nothing hidden may ride along in the denied answer, and no path may point at it
+        _assert_quiet(json.dumps(denied_answer), where=where)
+        for where_path, value in _walk_paths(denied_answer):
+            assert f"profiles/{NX}" not in value, f"{where}{where_path}"
+
+
+def test_workers_profile_filter_denies_without_echoing_the_name(
+    qa_cfg: Config, tmp_path: Path
+) -> None:
+    """F1: the filter is dropped *and* its echo is dropped; allowed names still select."""
+    allowed_args = {"board": ALPHA, "profile": LIVE}
+    _, allowed, _ = _call(qa_cfg, "fleet_workers", allowed_args, tmp_path)
+    assert [row["profile"] for row in allowed["value"]["claims"]] == [LIVE]
+    assert allowed["value"]["boards"][0]["profile_filter"] == LIVE
+
+    _, denied, denied_text = _call(
+        qa_cfg, "fleet_workers", {"board": ALPHA, "profile": NX}, tmp_path
+    )
+    assert denied["state"] == "empty"
+    assert denied["value"]["claims"] == []
+    assert denied["value"]["count"] == 0
+    assert denied["value"]["filters"]["profile"] is None
+    assert denied["value"]["boards"][0]["profile_filter"] is None
+    assert "matching profile" not in denied["reason"]
+    assert NX not in denied_text
+
+    # Kanban matches ``lower(trim(profile))``, so an alternate spelling is the same name
+    # and must not revive the echo.
+    _, cased, cased_text = _call(
+        qa_cfg, "fleet_workers", {"board": ALPHA, "profile": NX.upper()}, tmp_path
+    )
+    assert _answer(cased, NX.upper()) == _answer(denied, NX)
+    assert NX.upper() not in cased_text
+
+
+def test_hidden_collapsed_identity_matches_a_genuinely_unowned_row(
+    qa_cfg: Config, tmp_path: Path
+) -> None:
+    """F3: ``is None`` is not enough — a hidden assignee must look exactly unassigned."""
+    _, tasks, _ = _call(qa_cfg, "fleet_tasks", {"board": ALPHA}, tmp_path)
+    by_id = {row["id"]: row for row in tasks["value"]["tasks"]}
+    hidden, unowned = by_id["qaT1"], by_id["qaT3"]
+    assert set(hidden) == set(unowned)
+    identity = ("assignee", "actor", "author", "profile", "owner", "reviewer")
+    assert {key: hidden[key] for key in set(hidden) & set(identity)} == {
+        key: unowned[key] for key in set(unowned) & set(identity)
+    }
+    assert set(hidden) - set(unowned) == set()
+    assert hidden["assignee"] is None and unowned["assignee"] is None
+
+
 def test_profile_deny_is_not_found_while_board_deny_keeps_its_code(
     qa_cfg: Config, tmp_path: Path
 ) -> None:
@@ -295,6 +425,36 @@ def test_empty_allowlist_denies_every_tool(qa_home: Path, tmp_path: Path) -> Non
     node = snapshot["value"]["homes"][0]
     assert node["profiles"]["profiles"]["value"]["profiles"] == []
     assert snapshot["value"]["config_echo"]["sessions"]["allow_profiles"] == []
+
+    # F2: the host-level ``state.db`` and ``cron/`` rows are the default profile's data.
+    # With no allowlist they must be *absent*, not merely unnamed: an empty row list, and
+    # no per-profile bookkeeping left behind about the store that was skipped.
+    goals = node["goals"]
+    assert goals["state"] == "empty"
+    assert goals["value"]["rows"] == []
+    assert goals["value"]["count"] == 0
+    assert goals["value"]["files"] == []
+    cron = node["cron"]
+    assert cron["state"] == "empty"
+    assert cron["value"]["cron"] == []
+    assert cron["value"]["count"] == 0
+    assert cron["value"]["profiles_scanned"] == 0
+    assert cron["value"]["absent"] == []
+    assert "in scope" in goals["reason"] and "default-profile" in goals["reason"]
+    assert "in scope" in cron["reason"] and "default-profile" in cron["reason"]
+
+    # the same rows *do* appear once ``default`` is named — the absence above is the gate,
+    # not an empty fixture
+    listed = qa_config(qa_home, allow=(LIVE, DEAD, "default"))
+    _, with_default, with_default_text = _call(listed, "fleet_snapshot", {}, tmp_path)
+    default_node = with_default["value"]["homes"][0]
+    assert [row["key"] for row in default_node["goals"]["value"]["rows"]]
+    assert default_node["cron"]["value"]["cron"]
+    for marker in ROOT_MARKERS:
+        assert marker in with_default_text, marker
+    # naming ``default`` admits the host rows only: the hidden profiles stay hidden
+    for token in (NX, TOMB, MISSING, *all_sentinels()):
+        assert token not in with_default_text, token
 
 
 # --- (d) two homes, one profile name -------------------------------------------------

@@ -268,7 +268,7 @@ def _cfg(home: Path) -> Config:
         {
             "homes": [str(home)],
             "boards": {"include": ["*"]},
-            "sessions": {"allow_profiles": ["maint", "chief", "zealot"]},
+            "sessions": {"allow_profiles": ["default", "maint", "chief", "zealot"]},
         }
     )
 
