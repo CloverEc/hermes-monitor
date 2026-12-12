@@ -317,6 +317,22 @@ class RedactionCfg:
 
 
 @dataclass(frozen=True)
+class LogsCfg:
+    """Shared-log sampling policy (Q1b C1).
+
+    ``scrub_shared_ids`` defaults **on**: a root/shared log line can mix an allowed
+    profile's attribution with a hidden profile's session/goal id, so the sample text
+    rewrites bare id-shaped tokens to ``<id:scrubbed>``.  Per-profile logs, already gated
+    by the allowlist, are untouched.  Set ``false`` to restore verbatim samples.
+    """
+
+    scrub_shared_ids: bool = True
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"scrub_shared_ids": self.scrub_shared_ids}
+
+
+@dataclass(frozen=True)
 class SessionsCfg:
     """Session-history read scope and budgets (DESIGN §5.9, §6.4, M3a).
 
@@ -459,6 +475,7 @@ class Config:
     journal: JournalCfg = field(default_factory=JournalCfg)
     http: HttpCfg = field(default_factory=HttpCfg)
     redaction: RedactionCfg = field(default_factory=RedactionCfg)
+    logs: LogsCfg = field(default_factory=LogsCfg)
     sessions: SessionsCfg = field(default_factory=SessionsCfg)
     kanban: KanbanCfg = field(default_factory=KanbanCfg)
 
@@ -473,6 +490,7 @@ class Config:
             "journal": self.journal.to_dict(),
             "http": self.http.to_dict(),
             "redaction": self.redaction.to_dict(),
+            "logs": self.logs.to_dict(),
             "sessions": self.sessions.to_dict(),
             "kanban": self.kanban.to_dict(),
         }
@@ -505,6 +523,7 @@ class Config:
             journal=_parse_section(JournalCfg, data.get("journal", {}), "journal"),
             http=_parse_section(HttpCfg, data.get("http", {}), "http"),
             redaction=_parse_section(RedactionCfg, data.get("redaction", {}), "redaction"),
+            logs=_parse_section(LogsCfg, data.get("logs", {}), "logs"),
             sessions=_parse_section(SessionsCfg, data.get("sessions", {}), "sessions"),
             kanban=_parse_section(KanbanCfg, data.get("kanban", {}), "kanban"),
         )
@@ -540,6 +559,7 @@ _CONFIG_KEYS: Final = (
     "journal",
     "http",
     "redaction",
+    "logs",
     "sessions",
     "kanban",
 )
@@ -569,6 +589,7 @@ _THRESHOLD_KEYS: Final = (
     "agents_limit",
 )
 _JOURNAL_KEYS: Final = ("path", "daily_retention_days", "node_timeout_s")
+_LOGS_KEYS: Final = ("scrub_shared_ids",)
 _RESOURCES_KEYS: Final = (
     "disk_free_min_bytes",
     "min_free_percent",
@@ -600,6 +621,7 @@ _SECTION_KEYS: Final = {
     "journal": _JOURNAL_KEYS,
     "http": _HTTP_KEYS,
     "redaction": _REDACTION_KEYS,
+    "logs": _LOGS_KEYS,
     "sessions": _SESSIONS_KEYS,
     "kanban": _KANBAN_KEYS,
 }

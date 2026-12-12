@@ -476,3 +476,129 @@ def write_qa_config(path: Path, mapping: dict[str, Any]) -> Path:
 
 def all_sentinels() -> tuple[str, ...]:
     return tuple(SENTINELS.values())
+
+
+#: Bare ids planted in the shared root log and the allowed profile log (Q1b C1).
+SHARED_IDS: Final[dict[str, str]] = {
+    "task": "t_a1b2c3d4",
+    "deleg": "deleg_00aa11bb",
+    "session": "20261208_101112_cafebabe",
+    "kanban": "kb_55667788",
+}
+
+
+def plant_q1b_channels(home: Path, *, now: int | None = None) -> Path:
+    """Add the Q1b residual channels to a :func:`build_qa_home` tree.
+
+    Four leaks, all synthetic:
+
+    * a ``task_workspaces`` row on the *allowed* board whose ``workspace_path`` points into
+      ``profiles/qa-profile-nx/…`` (C4 evidence path);
+    * a gateway heartbeat row with ``profile`` NULL but ``backend_id`` spelling ``NX`` and a
+      legacy flat ``gateway_state.json`` platform key that names ``NX`` (C4 drops);
+    * a comment authored by ``NX`` on ``qaT1`` (already planted) plus a task whose body
+      names only ``NX`` and one mixed body (C3 body gate);
+    * a shared root log line mixing an allowed attribution with bare session/goal id
+      tokens (C1), and a profile log line that keeps the same tokens (negative control).
+    """
+    stamp = int(time.time()) if now is None else int(now)
+    board_db = home / "kanban" / "boards" / ALPHA / "kanban.db"
+    hidden_ws = home / "profiles" / NX / "workspace" / "repo"
+    hidden_ws.mkdir(parents=True, exist_ok=True)
+
+    conn = sqlite3.connect(board_db)
+    conn.row_factory = sqlite3.Row
+    conn.execute(
+        "INSERT INTO task_workspaces"
+        " (task_id, workspace_kind, workspace_path, branch_name, created_at)"
+        " VALUES (?, ?, ?, ?, ?)",
+        ("qaT2", "repo", str(hidden_ws), "qa/nx-branch", stamp - 90),
+    )
+    _insert(
+        conn,
+        "tasks",
+        [
+            {
+                "id": "qaT4",
+                "title": "handoff note",
+                "body": f"rotate the token for {NX} before Friday",
+                "assignee": LIVE,
+                "status": "todo",
+                "created_by": LIVE,
+                "created_at": stamp - 80,
+            },
+            {
+                "id": "qaT5",
+                "title": "mixed note",
+                "body": f"{LIVE} and {NX} paired on the migration",
+                "assignee": LIVE,
+                "status": "todo",
+                "created_by": LIVE,
+                "created_at": stamp - 70,
+            },
+        ],
+    )
+    _insert(
+        conn,
+        "task_comments",
+        [
+            {
+                "task_id": "qaT1",
+                "author": LIVE,
+                "body": "visible first comment",
+                "created_at": stamp - 150,
+            },
+            {
+                "task_id": "qaT1",
+                "author": LIVE,
+                "body": "visible second comment",
+                "created_at": stamp - 140,
+            },
+        ],
+    )
+    conn.commit()
+    conn.close()
+
+    state = sqlite3.connect(home / "state.db")
+    state.row_factory = sqlite3.Row
+    _insert(
+        state,
+        "gateway_heartbeats",
+        [
+            {
+                "backend_id": f"qa-{NX}-orphan",
+                "pid": 7171,
+                "started_at": stamp - 40,
+                "last_heartbeat": stamp - 5,
+                "profile": None,
+                "host": "qa-host",
+            }
+        ],
+    )
+    state.commit()
+    state.close()
+
+    state_path = home / "gateway_state.json"
+    state_doc = json.loads(state_path.read_text(encoding="utf-8"))
+    state_doc["platforms"][f"{NX}-plugin"] = {"connected": True}
+    state_path.write_text(json.dumps(state_doc), encoding="utf-8")
+
+    (home / "logs").mkdir(parents=True, exist_ok=True)
+    when = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(stamp - 30))
+    with (home / "logs" / "errors.log").open("a", encoding="utf-8") as handle:
+        handle.write(
+            f"{when},101 ERROR hermes.gateway: auth failed for profile={LIVE} "
+            f"sid={SHARED_IDS['session']} goal={SHARED_IDS['deleg']} "
+            f"board={SHARED_IDS['kanban']} task={SHARED_IDS['task']} retry\n"
+        )
+    live_log = home / "profiles" / LIVE / "logs" / "errors.log"
+    with live_log.open("a", encoding="utf-8") as handle:
+        handle.write(
+            f"{when},102 ERROR hermes.gateway: auth failed for profile={LIVE} "
+            f"board={SHARED_IDS['task']} profile-log-keeps-ids\n"
+        )
+    return home
+
+
+def q1b_home(root: Path, *, now: int | None = None) -> Path:
+    return plant_q1b_channels(build_qa_home(root, now=now), now=now)

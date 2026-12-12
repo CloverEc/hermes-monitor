@@ -42,6 +42,29 @@ __all__ = [
 #: Per-file read cap, measured backwards from EOF (DESIGN §5.1 log tails).
 DEFAULT_MAX_BYTES: Final = 4 * 1024 * 1024
 
+#: Bare session/goal/task-id grammar scrubbed from SHARED (root) log samples (Q1b C1):
+#: ``t_<8hex>``, ``deleg_<8hex>``, ``YYYYMMDD_HHMMSS_<8hex>`` session ids, and kanban
+#: task ids ``kb_<8hex>``/``task_<8hex>``.  Deliberately narrow — it scrubs identifiers,
+#: never the log text around them, so fingerprints, counts and the 64 KiB budget do not
+#: move.  Per-profile logs are already allowlisted and keep their ids verbatim.
+_SHARED_ID_RE: Final = re.compile(
+    r"(?<![A-Za-z0-9_])(?:"
+    r"deleg_[0-9a-fA-F]{8}"
+    r"|t_[0-9a-fA-F]{8}"
+    r"|[0-9]{8}_[0-9]{6}_[0-9a-fA-F]{8}"
+    r"|(?:kb|task)_[0-9a-fA-F]{8}"
+    r")(?![A-Za-z0-9_])"
+)
+SCRUBBED_ID: Final = "<id:scrubbed>"
+
+
+def _scrub_shared_ids(text: str, *, enabled: bool) -> str:
+    """Rewrite bare id-shaped tokens in a shared-log sample; a no-op when disabled."""
+    if not enabled:
+        return text
+    return _SHARED_ID_RE.sub(SCRUBBED_ID, text)
+
+
 #: Logger prefixes that can carry gateway/platform/auth signal. ``("*",)`` disables filtering.
 DEFAULT_LOGGER_ALLOWLIST: Final[tuple[str, ...]] = (
     "hermes",
@@ -203,7 +226,12 @@ def collect_logs(
                     "first_seen": record.timestamp,
                     "last_seen": record.timestamp,
                     "recent_ts": [],
-                    "sample": _clip(redact_text(record.message)),
+                    "sample": _clip(
+                        _scrub_shared_ids(
+                            redact_text(record.message),
+                            enabled=profile is None and cfg.logs.scrub_shared_ids,
+                        )
+                    ),
                 }
                 groups[key] = group
             group["count"] += 1

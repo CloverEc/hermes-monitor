@@ -92,12 +92,31 @@ _NAME_CHARS = r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}"
 #: ``profile=name``, ``profile: name``, ``"profile": "name"`` — the shapes a log line
 #: or a structured payload uses to attribute a record to a profile.
 _ATTRIBUTION_RE = re.compile(rf"profile[\"']?\s*[=:]\s*[\"']?({_NAME_CHARS})", re.IGNORECASE)
-#: ``profiles/<name>/`` evidence paths embedded in text.
+#: ``profiles/<name>/`` evidence paths embedded in text — with or without a trailing
+#: separator, so a path that ends the string is scrubbed too.
 _PATH_RE = re.compile(rf"profiles/({_NAME_CHARS})/")
+_PATH_END_RE = re.compile(rf"profiles/({_NAME_CHARS})(?=/|$)")
+
+#: Replacement for a denied profile's name inside an emitted path.  Not a legal profile
+#: name (``<`` and ``>`` are outside ``_NAME_CHARS``), so it cannot collide with one.
+REDACTED_PROFILE_SEGMENT = "<redacted>"
+
+#: Characters that may appear inside a profile name when scanning free text.
+_TOKEN_SPLIT_RE = re.compile(r"[^A-Za-z0-9._-]+")
 
 
 def _is_name(value: Any) -> bool:
     return isinstance(value, str) and bool(re.fullmatch(_NAME_CHARS, value))
+
+
+def _text_tokens(value: str) -> list[str]:
+    """Split free text into candidate profile names, stripping surrounding punctuation."""
+    tokens: list[str] = []
+    for raw in _TOKEN_SPLIT_RE.split(value):
+        token = raw.strip("._-")
+        if token:
+            tokens.append(token)
+    return tokens
 
 
 @dataclass(frozen=True)
@@ -211,6 +230,61 @@ class ProfileGate:
             if match.group(1).casefold() not in allowed_folded:
                 return True
         return False
+
+    def mentions_denied(self, value: Any, denied: Iterable[str]) -> bool:
+        """True when ``value`` carries a denied profile name as a bare substring (casefold).
+
+        Only for opaque host identifiers that are not attribution columns — a heartbeat
+        ``backend_id`` such as ``qa-qa-profile-nx``.  Attribution columns keep the
+        anchored :meth:`names_profile` rule so an allowed ``ops-backup`` is never erased
+        by a hidden ``ops``.
+        """
+        if not isinstance(value, str) or not value:
+            return False
+        folded = value.casefold()
+        return any(isinstance(name, str) and name and name.casefold() in folded for name in denied)
+
+    def names_only_denied(self, value: Any, denied: Iterable[str]) -> bool:
+        """True when every profile name ``value`` mentions is denied, and one is named.
+
+        Used for free text whose *subject* is the disclosure: a body that talks only
+        about denied profiles is unattributable, so it cannot be emitted even as an
+        excerpt.  A body that also names an allowed profile is **mixed** — it stays
+        subject to the ordinary ``include_body`` permission and :func:`redact_text`.
+        """
+        if not isinstance(value, str) or not value:
+            return False
+        blocked = {name for name in denied if isinstance(name, str) and name}
+        if not blocked:
+            return False
+        blocked_folded = {name.casefold() for name in blocked}
+        allowed_folded = {name.casefold() for name in self.allowed}
+        subjects = [
+            token
+            for token in _text_tokens(value)
+            if token.casefold() in blocked_folded or token.casefold() in allowed_folded
+        ]
+        return bool(subjects) and all(self.names_profile(token, blocked) for token in subjects)
+
+    def scrub_paths(self, value: Any, denied: Iterable[str]) -> Any:
+        """Rewrite ``profiles/<denied>`` path segments to ``profiles/<redacted>``.
+
+        Shape-preserving: only the name segment changes, so a path stays a path and a
+        sentence stays a sentence.  An allowed or absent name is left verbatim; matching
+        is casefold, like every other profile-name comparison in this module.
+        """
+        if not isinstance(value, str) or not value:
+            return value
+        blocked_folded = {name.casefold() for name in denied if isinstance(name, str) and name}
+        if not blocked_folded:
+            return value
+
+        def _replace(match: re.Match[str]) -> str:
+            if match.group(1).casefold() in blocked_folded:
+                return "profiles/" + REDACTED_PROFILE_SEGMENT
+            return match.group(0)
+
+        return _PATH_END_RE.sub(_replace, value)
 
     def collapse_board_fields(self, payload: Any, denied: Iterable[str]) -> Any:
         """Return ``payload`` with hidden-profile board columns set to ``null``.

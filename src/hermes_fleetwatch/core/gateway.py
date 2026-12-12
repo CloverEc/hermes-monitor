@@ -27,7 +27,7 @@ import json
 import os
 import sqlite3
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -591,11 +591,11 @@ def _read_gateway_state(
 
     platforms = _platform_entries(data.get("platforms"), read_at, stall_s)
     if gate is not None:
-        # Keep host-level rows (no profile attribution); drop every row owned by a
-        # hidden profile so neither the row nor its auth anomaly is countable.
-        platforms = [
-            row for row in platforms if row.get("profile") is None or gate.allows(row["profile"])
-        ]
+        # Host-level rows (no profile attribution) stay; a row owned by — or a legacy flat
+        # row whose platform key names — a hidden profile is dropped so neither the row nor
+        # its auth anomaly is countable (Q1b C4).
+        denied = gate.denied_in(path.parent)
+        platforms = [row for row in platforms if not _platform_row_hidden(row, gate, denied)]
     anomalies = [row for row in platforms if row["auth_anomaly"]]
     session_store = data.get("session_store")
     session_status = session_store.get("status") if isinstance(session_store, dict) else None
@@ -671,6 +671,19 @@ def _platform_entries(raw: Any, read_at: int, stall_s: int) -> list[dict[str, An
         rows.append(_platform_row(profile or None, platform, entry, read_at, stall_s))
     rows.sort(key=lambda row: ((row["profile"] or ""), row["platform"]))
     return rows
+
+
+def _platform_row_hidden(row: Mapping[str, Any], gate: ProfileGate, denied: frozenset[str]) -> bool:
+    """True when a normalized platform row discloses a hidden profile.
+
+    Attributed rows use the ordinary allowlist test.  Legacy flat rows (``platform`` key
+    without ``profile:``) have no profile column, but a key such as ``qa-profile-nx`` still
+    names one; a substring test is correct here because the row is unattributable anyway.
+    """
+    profile = row.get("profile")
+    if profile is not None:
+        return not gate.allows(profile)
+    return gate.mentions_denied(row.get("platform"), denied)
 
 
 def _platform_row(
@@ -786,16 +799,20 @@ def _read_heartbeats_table(
             )
 
     out: list[dict[str, Any]] = []
+    denied = gate.denied_in(state_db.parent) if gate is not None else frozenset()
     for row in rows:
         record = dict(zip(selected, row, strict=False))
-        if (
-            gate is not None
-            and record.get("profile") is not None
-            and not gate.allows(record.get("profile"))
-        ):
-            # Hidden-profile heartbeat rows are dropped before scoring, so they can
-            # neither be listed nor move the ok/empty state.
-            continue
+        if gate is not None:
+            profile = record.get("profile")
+            if profile is not None and not gate.allows(profile):
+                # Hidden-profile heartbeat rows are dropped before scoring, so they can
+                # neither be listed nor move the ok/empty state.
+                continue
+            if profile is None and gate.mentions_denied(record.get("backend_id"), denied):
+                # An unattributed backend whose id still spells a hidden profile is the
+                # same disclosure with the label filed off; drop the row rather than emit
+                # a placeholder that would confirm the slot exists.
+                continue
         stamp = _first_timestamp(record.get("last_heartbeat"))
         age = _age(stamp, read_at)
         out.append(
