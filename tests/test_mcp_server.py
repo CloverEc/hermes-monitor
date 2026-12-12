@@ -2308,7 +2308,7 @@ def test_comments_unknown_task_board_policy_and_unreadable_are_distinct(
     assert unreadable["code"] == "E_UNAVAILABLE"
 
 
-def test_comments_newest_first_since_filter_and_limit_truncation(
+def test_comments_newest_first_since_filter_and_limit_page_cursor(
     home: Home, tmp_path: Path
 ) -> None:
     _kanban(home, "alpha", [_task(1)])
