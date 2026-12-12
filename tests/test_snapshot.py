@@ -34,7 +34,11 @@ def home(tmp_path: Path) -> Path:
 
 
 def _cfg(home: Path, **extra: object) -> Config:
-    data: dict[str, object] = {"homes": [str(home)], "boards": {"include": ["*"]}}
+    data: dict[str, object] = {
+        "homes": [str(home)],
+        "boards": {"include": ["*"]},
+        "sessions": {"allow_profiles": ["maint", "chief"]},
+    }
     data.update(extra)
     return Config.from_mapping(data)
 
@@ -378,7 +382,13 @@ def test_collect_local_sweeps_stale_scratch(home: Path, tmp_path: Path) -> None:
     stale.mkdir()
     os.utime(stale, (1_000_000, 1_000_000))
 
-    cfg = Config.from_mapping({"homes": [str(home)], "boards": {"include": ["*"]}})
+    cfg = Config.from_mapping(
+        {
+            "homes": [str(home)],
+            "boards": {"include": ["*"]},
+            "sessions": {"allow_profiles": ["maint", "chief"]},
+        }
+    )
     collect_local(cfg, tmp_root=root)
 
     assert not stale.exists()
@@ -388,7 +398,13 @@ def test_collect_local_sweeps_stale_scratch(home: Path, tmp_path: Path) -> None:
 
 def test_node_identity_carries_the_live_code_sha(home: Path, tmp_path: Path) -> None:
     """RV-M1 R-B6-2: a fresh gateway_state.json supplies the version component."""
-    cfg = Config.from_mapping({"homes": [str(home)], "boards": {"include": ["*"]}})
+    cfg = Config.from_mapping(
+        {
+            "homes": [str(home)],
+            "boards": {"include": ["*"]},
+            "sessions": {"allow_profiles": ["maint", "chief"]},
+        }
+    )
     snap = collect_local(cfg, tmp_root=tmp_path / "scratch")
     identity = snap.node["value"]
     assert identity["version"] == "deadbeefcafe1234"
@@ -402,7 +418,13 @@ def test_node_identity_drops_a_stale_code_sha(home: Path, tmp_path: Path) -> Non
     state["updated_at"] = int(time.time()) - 48 * 3600
     (home / "gateway_state.json").write_text(json.dumps(state), encoding="utf-8")
 
-    cfg = Config.from_mapping({"homes": [str(home)], "boards": {"include": ["*"]}})
+    cfg = Config.from_mapping(
+        {
+            "homes": [str(home)],
+            "boards": {"include": ["*"]},
+            "sessions": {"allow_profiles": ["maint", "chief"]},
+        }
+    )
     snap = collect_local(cfg, tmp_root=tmp_path / "scratch")
     identity = snap.node["value"]
     assert identity["version"] is None

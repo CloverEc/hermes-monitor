@@ -45,6 +45,7 @@ from typing import Any
 from . import envelope
 from .config import Config
 from .proc import RunFn, read_hw_memsize, run_argv
+from .profile_scope import DEFAULT_PROFILE, ProfileGate
 
 __all__ = ["BUCKET_NAMES", "collect_resources"]
 
@@ -54,8 +55,8 @@ BUCKET_NAMES: tuple[str, ...] = ("profiles", "logs", "cache")
 #: Parse at most this many bytes of ``skills/.usage.json`` for the activity summary.
 _USAGE_JSON_MAX_BYTES = 1_048_576
 
-#: Process-lifetime du cache: ``(home, max_entries) -> (sampled_at, result)``.
-_DU_CACHE: dict[tuple[str, int], tuple[float, dict[str, Any]]] = {}
+#: Process-lifetime du cache: ``(home, max_entries, denied) -> (sampled_at, result)``.
+_DU_CACHE: dict[tuple[str, int, tuple[str, ...]], tuple[float, dict[str, Any]]] = {}
 _DU_CACHE_LOCK = threading.Lock()
 
 #: ``ps`` stat one-liner: pid, resident set size (KiB) and lifetime %CPU, no header.
@@ -72,6 +73,7 @@ def collect_resources(
     platform: str | None = None,
     statvfs: Callable[[str], Any] | None = None,
     meminfo_path: str | Path | None = None,
+    gate: ProfileGate | None = None,
 ) -> dict[str, Any]:
     """Return the four §5.6 metric envelopes for ``home``.
 
@@ -94,6 +96,7 @@ def collect_resources(
 
     pids = _gateway_live_pids(gateway)
     stats, proc_error = _ps_stats(pids, run)
+    gate = ProfileGate.from_config(cfg) if gate is None else gate
 
     return {
         "resources.cpu": _collect_cpu(stats, proc_error, pids, read_at),
@@ -101,8 +104,30 @@ def collect_resources(
             stats, proc_error, pids, run, plat, meminfo_path, read_at
         ),
         "resources.disk": _collect_disk(home, cfg, statvfs_fn, read_at),
-        "resources.usage": _collect_usage(home, cfg, sampled_at, read_at),
+        "resources.usage": _collect_usage(home, cfg, sampled_at, read_at, gate=gate),
     }
+
+
+def _profile_usage_skip(home: Path, gate: ProfileGate) -> frozenset[str]:
+    """Profile directories the usage walk must not measure.
+
+    Every top-level directory under ``profiles/`` the gate does not allow — a denied
+    profile *or* a ``.deleted`` tombstone.  The gate's discovery deliberately omits
+    tombstones from its *denied* evidence, so they have to be added back here: otherwise
+    the du walk would still bill a retired profile's bytes.  Excluded here, a hidden
+    subtree's bytes are absent from the buckets and totals exactly as if it never existed.
+    """
+    profiles = Path(home) / "profiles"
+    try:
+        # Materialize the listing inside the try: on Python <3.13 Path.iterdir()
+        # is a generator, so a missing profiles/ directory would otherwise raise
+        # FileNotFoundError lazily at consumption time, outside this guard.
+        entries = list(profiles.iterdir())
+    except OSError:
+        return frozenset()
+    return frozenset(
+        entry.name for entry in entries if entry.is_dir() and not gate.allows(entry.name)
+    )
 
 
 # --- CPU ---------------------------------------------------------------------------
@@ -377,8 +402,24 @@ def _collect_disk(
 # --- usage -------------------------------------------------------------------------
 
 
-def _collect_usage(home: Path, cfg: Config, sampled_at: float, read_at: int) -> dict[str, Any]:
+def _collect_usage(
+    home: Path,
+    cfg: Config,
+    sampled_at: float,
+    read_at: int,
+    *,
+    gate: ProfileGate | None = None,
+) -> dict[str, Any]:
     home_path = Path(home)
+    gate = ProfileGate.from_config(cfg) if gate is None else gate
+    # QA-001: ``<home>/state.db`` is the default profile's database, so its size is
+    # profile-attributed data — reported only when ``sessions.allow_profiles`` lists
+    # ``"default"``.  The ``profiles/`` bucket is measured only over allowlisted
+    # profiles: a denied or ``.deleted`` profile subtree is pruned at the walk, so its
+    # bytes are absent from that bucket and from ``total_bytes`` exactly as if it never
+    # existed.  ``logs/``, ``cache/`` and the rest of the home stay host-level because
+    # they carry no per-profile breakdown.
+    root_state_in_scope = gate.allows(DEFAULT_PROFILE)
     if not home_path.exists():
         return envelope(
             "resources.usage",
@@ -395,6 +436,7 @@ def _collect_usage(home: Path, cfg: Config, sampled_at: float, read_at: int) -> 
         cfg.resources.du_cache_ttl_s,
         cfg.resources.du_max_entries,
         sampled_at,
+        denied=_profile_usage_skip(home_path, gate),
     )
     value: dict[str, Any] = {
         "buckets": du["buckets"],
@@ -404,9 +446,11 @@ def _collect_usage(home: Path, cfg: Config, sampled_at: float, read_at: int) -> 
         "entry_budget": cfg.resources.du_max_entries,
         "partial": du["partial"],
         "cached": du["cached"],
-        "state_db_bytes": _file_size(home_path / "state.db"),
-        "state_db_wal_bytes": _file_size(home_path / "state.db-wal"),
-        "profile_logs": _profile_log_sizes(home_path / "profiles"),
+        "state_db_bytes": _file_size(home_path / "state.db") if root_state_in_scope else None,
+        "state_db_wal_bytes": (
+            _file_size(home_path / "state.db-wal") if root_state_in_scope else None
+        ),
+        "profile_logs": _profile_log_sizes(home_path / "profiles", gate),
         "skills_usage": _usage_json(home_path / "skills" / ".usage.json"),
     }
     if du["partial"] and du["reason"]:
@@ -440,13 +484,20 @@ def _collect_usage(home: Path, cfg: Config, sampled_at: float, read_at: int) -> 
     )
 
 
-def _du_cached(home: Path, ttl_s: int, max_entries: int, sampled_at: float) -> dict[str, Any]:
+def _du_cached(
+    home: Path,
+    ttl_s: int,
+    max_entries: int,
+    sampled_at: float,
+    *,
+    denied: frozenset[str] = frozenset(),
+) -> dict[str, Any]:
     """Return the subtree walk, reusing a process-lifetime in-memory result.
 
     Nothing is written to disk: the cache dies with the process, so a snapshot
     leaves no fleetwatch cache file behind (§7 read-only).
     """
-    key = (str(home), max_entries)
+    key = (str(home), max_entries, tuple(sorted(denied)))
     if ttl_s > 0:
         with _DU_CACHE_LOCK:
             cached = _DU_CACHE.get(key)
@@ -454,7 +505,7 @@ def _du_cached(home: Path, ttl_s: int, max_entries: int, sampled_at: float) -> d
                 result = dict(cached[1])
                 result["cached"] = True
                 return result
-    result = _du_tree(home, max_entries=max_entries)
+    result = _du_tree(home, max_entries=max_entries, denied=denied)
     result["cached"] = False
     if ttl_s > 0:
         with _DU_CACHE_LOCK:
@@ -462,7 +513,9 @@ def _du_cached(home: Path, ttl_s: int, max_entries: int, sampled_at: float) -> d
     return result
 
 
-def _du_tree(home: Path, *, max_entries: int) -> dict[str, Any]:
+def _du_tree(
+    home: Path, *, max_entries: int, denied: frozenset[str] = frozenset()
+) -> dict[str, Any]:
     """Size each top-level bucket with a fair share of a bounded, symlink-safe walk.
 
     The budget is split evenly across ``profiles/``, ``logs/``, ``cache/`` plus one
@@ -483,7 +536,12 @@ def _du_tree(home: Path, *, max_entries: int) -> dict[str, Any]:
         if not bucket_root.is_dir():
             # An absent bucket is normal, not an unreadable one: zero, not partial.
             continue
-        walked = _walk_subtree(bucket_root, share, skip_top=frozenset(), label=f"{name}/")
+        walked = _walk_subtree(
+            bucket_root,
+            share,
+            skip_top=denied if name == "profiles" else frozenset(),
+            label=f"{name}/",
+        )
         buckets[name] = walked["bytes"]
         entries += walked["entries"]
         total_bytes += walked["bytes"]
@@ -573,14 +631,18 @@ def _file_size(path: Path) -> int | None:
     return info.st_size if stat.S_ISREG(info.st_mode) else None
 
 
-def _profile_log_sizes(profiles_dir: Path) -> dict[str, int]:
-    """Per-profile ``logs/`` footprint; unreadable profiles are simply omitted."""
+def _profile_log_sizes(profiles_dir: Path, gate: ProfileGate | None = None) -> dict[str, int]:
+    """Per-profile ``logs/`` footprint; unreadable and hidden profiles are omitted."""
     sizes: dict[str, int] = {}
     try:
         profiles = sorted(os.scandir(profiles_dir), key=lambda entry: entry.name)
     except OSError:
         return sizes
     for profile in profiles:
+        if gate is not None and not gate.allows(profile.name):
+            # A hidden profile's log footprint is not measured, so it cannot appear as
+            # a key or shift the totals.
+            continue
         try:
             if not profile.is_dir(follow_symlinks=False):
                 continue

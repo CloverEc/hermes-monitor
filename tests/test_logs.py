@@ -14,7 +14,13 @@ from tests.fixtures import write_log
 
 
 def _cfg(home: Path) -> Config:
-    return Config.from_mapping({"homes": [str(home)], "boards": {"include": ["*"]}})
+    return Config.from_mapping(
+        {
+            "homes": [str(home)],
+            "boards": {"include": ["*"]},
+            "sessions": {"allow_profiles": ["maint", "chief"]},
+        }
+    )
 
 
 def test_fixture_auth_anomalies_are_detected(home: Path) -> None:

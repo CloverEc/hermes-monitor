@@ -350,15 +350,18 @@ in §4.1. **UNVERIFIED** — the exact `codex mcp add` flags on releases other t
 | tunnel does not appear in ChatGPT | tunnel not associated with the workspace, or missing Tunnels Read + Use | Platform tunnel settings → associations; ask the org owner for the role |
 | ChatGPT shows tools but every call fails | `tunnel-client run` is not up, or points at the wrong URL/profile | `tunnel-client doctor --profile fleetwatch --explain`, check `/ui` |
 | `401` from `curl` against the port | expected: bearer required unless `--insecure` | send `Authorization: Bearer $HERMES_FLEETWATCH_TOKEN`, or use the tunnel |
-| `E_FORBIDDEN` in an envelope | `sessions.allow_profiles` does not list the profile | add it to the config, restart the server |
+| `E_NOT_FOUND` in an envelope | the profile is not in `sessions.allow_profiles` — or does not exist; the answer is deliberately identical | add it to the config, restart the server |
 | `insufficient_evidence` / `E_SCHEMA_MISMATCH` | the home's `state.db` is missing, unreadable, or from a newer schema | the `reason` names the missing pieces; this is a refusal to guess, not a crash |
 | a request dies after ~120 s | **VERIFIED** tunnel request deadline (also 10 MiB per serialized response, 600 requests/min) | ask for smaller pages: lower `limit`, set `max_chars` |
 
 ## 6. Privacy and blast radius
 
 - **Default deny.** `sessions.allow_profiles` starts empty and the allowlist is enforced before
-  the database is opened: an unlisted profile gets `E_FORBIDDEN`, identical in shape to an
-  unknown one, so the connector cannot even probe which profiles exist.
+  the database or log is opened: an unlisted profile gets `E_NOT_FOUND`, byte-identical to an
+  unknown one, so the connector cannot even probe which profiles exist. The exclusion covers
+  names, ids, log lines, goals, cron jobs, gateway locks, usage totals, counts, aggregate
+  deltas and evidence paths; board identity fields referencing an unlisted profile read as
+  `null`, exactly like `unassigned`.
 - **Redaction at the boundary.** Every emitted string passes the redaction rules
   (`src/hermes_fleetwatch/core/redact.py`) — API keys, bearer tokens, `password=`-style
   assignments. Tool-result bodies are withheld by default: a `tool` row is summarised as the

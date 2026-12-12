@@ -29,6 +29,7 @@ from .kanban import enumerate_boards, read_board, read_current_slug
 from .lastgood import LAST_GOOD, LastGoodStore
 from .logs import collect_logs
 from .nodes import node_id
+from .profile_scope import ProfileGate
 from .profiles import collect_profiles
 from .resources import collect_resources
 from .rules import evaluate_findings, suppress_duplicate_liveness
@@ -326,6 +327,11 @@ def _collect_home(
     last_good: LastGoodStore,
 ) -> NodeSnapshot:
     boards: dict[str, dict[str, Any]] = {}
+    #: QA-001: board rows name profiles in ``assignee``/``actor``/``author``/... columns.
+    #: A value naming a hidden profile is emitted as ``null`` (the unassigned shape) so
+    #: the column cannot be used as an existence oracle.
+    board_gate = ProfileGate.from_config(cfg)
+    hidden_names = board_gate.denied_in(home)
     if home.is_dir():
         for location in enumerate_boards(home, scope=cfg.boards):
             data = read_board(
@@ -335,10 +341,10 @@ def _collect_home(
                 now=read_at,
             )
             boards[location.slug] = {
-                "tasks": data.tasks,
-                "runs": data.runs,
-                "events": data.events,
-                "comments": data.comments,
+                "tasks": board_gate.collapse_board_fields(data.tasks, hidden_names),
+                "runs": board_gate.collapse_board_fields(data.runs, hidden_names),
+                "events": board_gate.collapse_board_fields(data.events, hidden_names),
+                "comments": board_gate.collapse_board_fields(data.comments, hidden_names),
                 "freshness": data.freshness,
             }
 
@@ -450,4 +456,8 @@ def _safe_config(cfg: Config, homes: list[Path] | None = None) -> dict[str, Any]
         },
         "boards_dir": str(effective_homes[0] / "kanban" / "boards") if effective_homes else None,
         "current_board": current,
+        # Effective profile scope (FM-34a / QA-001): the one list every tool is gated
+        # by. Echoed so a client can audit *why* a profile is absent without the
+        # response ever naming a profile this echo does not contain.
+        "sessions": {"allow_profiles": sorted(str(name) for name in cfg.sessions.allow_profiles)},
     }

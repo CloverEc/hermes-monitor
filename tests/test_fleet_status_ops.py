@@ -812,8 +812,6 @@ def _ops_fields(row: dict[str, Any]) -> str:
     """
     keys = (
         "profile_activity",
-        "profile_activity_hidden",
-        "profile_activity_note",
         "agents",
         "agents_total",
         "agents_shown",
@@ -871,10 +869,11 @@ def test_deny_side_exposes_no_names_counts_via_reasons(tmp_path: Path) -> None:
     assert "default" not in blob
     assert [p["profile"] for p in row["profile_activity"]] == ["maint"]
     assert [a["profile"] for a in row["agents"]] == ["maint"]
-    # hidden tenants are counted, never enumerated
-    assert row["profile_activity_hidden"] == 2
-    assert "2 profile(s) hidden" in row["profile_activity_note"]
-    assert row["agents_total"] == 1  # the denied profiles' rows are not counted either
+    # QA-001: hidden tenants are not counted either — the fields are gone, not zeroed,
+    # because even a count is an existence oracle the caller has no right to read.
+    assert "profile_activity_hidden" not in row
+    assert "profile_activity_note" not in row
+    assert row["agents_total"] == 1
 
 
 def test_denied_profile_state_db_is_never_opened(tmp_path: Path) -> None:
@@ -898,8 +897,8 @@ def test_agents_state_and_activity_follow_the_visible_set(tmp_path: Path) -> Non
     home = _three_state_home(tmp_path)
     full = _row(home, tmp_path)
     scoped = _row(home, tmp_path, allow=("default",))
-    assert full["profile_activity_hidden"] == 0
-    assert scoped["profile_activity_hidden"] == 2
+    assert "profile_activity_hidden" not in full
+    assert "profile_activity_hidden" not in scoped
     assert [a["session_id"] for a in scoped["agents"]] == ["s_run"]
     assert scoped["agents_state"] == full["agents_state"] == "ok"
 
@@ -1030,7 +1029,7 @@ def test_default_deny_reports_unknown_not_empty(tmp_path: Path) -> None:
     row = _row(home, tmp_path, allow=())
     assert row["agents"] == []
     assert row["agents_state"] == "unknown"
-    assert row["profile_activity_hidden"] == 3
+    assert "profile_activity_hidden" not in row
     row = _row(home, tmp_path, allow=("no-such-profile",))
     assert row["agents_state"] == "unknown"
 
@@ -1045,14 +1044,25 @@ def test_allowlisted_profile_without_sessions_is_verified_empty(tmp_path: Path) 
     assert row["agents_total"] == 0
 
 
-def test_hidden_count_covers_inventory_only_profiles(tmp_path: Path) -> None:
-    """Review L3: a denied name that lives only in the profile inventory is counted."""
+def test_inventory_only_denied_profiles_are_absent_not_counted(tmp_path: Path) -> None:
+    """QA-001: a denied profile that lives only in the inventory leaves no trace at all.
+
+    The old FM-31f contract counted it (``profile_activity_hidden``); that count is itself
+    an oracle — "3 hidden" tells an unauthorized caller that three tenants exist — so the
+    field is removed and the whole row must be indistinguishable from a two-profile host.
+    """
     home = _three_state_home(tmp_path)
     (home / "profiles" / "ghost").mkdir(parents=True)
     _seed_state(home, "ghost")  # inventory-only: no goal/loop rows name it
     row = _row(home, tmp_path, allow=("maint",))
-    assert row["profile_activity_hidden"] == 3  # default, chief, ghost
     assert "ghost" not in _ops_fields(row)
+    assert "profile_activity_hidden" not in row
+    assert "profile_activity_note" not in row
+    # The gold check: the whole published row equals the row of a host where the hidden
+    # profile was never created.
+    clean = _three_state_home(tmp_path / "clean")
+    reference = _row(clean, tmp_path, allow=("maint",))
+    assert _ops_fields(row) == _ops_fields(reference)
 
 
 def test_denied_profiles_are_never_resolved_or_queried(tmp_path: Path, monkeypatch: Any) -> None:

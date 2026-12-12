@@ -101,11 +101,13 @@ ERROR_STATES: Final[dict[str, tuple[str, ...]]] = {
     "E_JOURNAL_FULL": ("ok",),
     "E_PARTIAL_NODE": ENVELOPE_STATES,
     # M3a session surface (§5.9 rules 1-2): client-side refusals, added to the §3.3
-    # vocabulary because §5.9 names them normatively. ``E_FORBIDDEN`` is an
-    # authorization denial (profile not in ``sessions.allow_profiles``) and
-    # ``E_CURSOR_INVALID`` is an untrustworthy pagination anchor (undecodable,
-    # wrong kind/scope/filter fingerprint, or its anchor row is gone). Neither has a
-    # "clean read" reading, so they are coded states, not ``empty``.
+    # vocabulary because §5.9 names them normatively. QA-001 (FM-34a) unified *profile*
+    # denials onto ``E_NOT_FOUND`` so a hidden profile is indistinguishable from an absent
+    # one; ``E_FORBIDDEN`` now only marks non-profile scope refusals (a board outside
+    # ``boards.include``) and an unreadable cron directory. ``E_CURSOR_INVALID`` is an
+    # untrustworthy pagination anchor (undecodable, wrong kind/scope/filter fingerprint,
+    # or its anchor row is gone). Neither has a "clean read" reading, so they are coded
+    # states, not ``empty``.
     "E_FORBIDDEN": ("unreachable",),
     "E_CURSOR_INVALID": ("unknown",),
     # M3.1b (DESIGN §6.5.4): codes the derived host/gateway/agent layer can attach to a

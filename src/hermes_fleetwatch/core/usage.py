@@ -263,14 +263,18 @@ def _scope_profiles(cfg: SessionsCfg, profile: Any, profiles: Any) -> list[str]:
         if not requested:
             raise _BadRequest(
                 "no profiles are permitted; add names to sessions.allow_profiles",
-                code="E_FORBIDDEN",
+                code="E_NOT_FOUND",
             )
     resolved: list[str] = []
     for name in requested:
         if not _profile_allowed(name, cfg):
+            # QA-001 (FM-34a): a profile outside the allowlist is refused exactly like a
+            # profile that is not there — same code, same state, no existence probe. The
+            # scope decision never touches the filesystem, so a hidden profile and an
+            # absent one cannot be told apart from the response.
             raise _BadRequest(
                 "a requested profile is not in sessions.allow_profiles",
-                code="E_FORBIDDEN",
+                code="E_NOT_FOUND",
             )
         if name not in resolved:
             resolved.append(name)
@@ -1968,11 +1972,13 @@ def _after_agent(key: tuple[float, str], anchor: tuple[float | None, str], direc
 def _refusal(signal: str, exc: _BadRequest, *, read_at: int | None) -> dict[str, Any]:
     """Map a caller-side fault onto its §3.3 state.
 
-    ``E_FORBIDDEN`` is an authorization denial and may only be reported as
-    ``unreachable``; every other refusal here is a malformed request (``E_PARSE`` /
-    ``E_CURSOR_INVALID``), which §3.3 pairs with ``unknown``.
+    A profile outside ``sessions.allow_profiles`` is refused as ``E_NOT_FOUND`` and may
+    only be reported as ``unreachable`` — the same envelope a profile that is not present
+    gets (QA-001: denial must not be observable as a distinct code). Every other refusal
+    here is a malformed request (``E_PARSE`` / ``E_CURSOR_INVALID``), which §3.3 pairs
+    with ``unknown``.
     """
-    state = "unreachable" if exc.code == "E_FORBIDDEN" else "unknown"
+    state = "unreachable" if exc.code == "E_NOT_FOUND" else "unknown"
     return _error_envelope(signal, state, exc.code, exc.reason, "", read_at)
 
 

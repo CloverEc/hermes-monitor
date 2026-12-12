@@ -22,6 +22,7 @@ from typing import Any, Final
 
 from . import envelope
 from .config import Config
+from .profile_scope import ProfileGate
 from .sqlite_ro import read_db
 
 __all__ = ["CRON_MARKERS", "collect_profiles"]
@@ -43,9 +44,16 @@ def collect_profiles(
     now: int | None = None,
     tmp_root: str | Path | None = None,
     copy_small_max_bytes: int | None = None,
+    gate: ProfileGate | None = None,
 ) -> dict[str, dict[str, Any]]:
-    """Return one ``profiles`` envelope with a fact row per non-tombstone profile."""
+    """Return one ``profiles`` envelope with a fact row per non-tombstone profile.
+
+    ``gate`` is the ``sessions.allow_profiles`` scope.  A profile outside it is not
+    enumerated, not stat-ed and not opened: the row set *is* the allowlisted set, so a
+    forbidden profile cannot be inferred from a name, a count or an absent-entry list.
+    """
     read_at = int(time.time()) if now is None else int(now)
+    gate = ProfileGate.from_config(cfg) if gate is None else gate
     root = Path(home)
     profiles_dir = root / "profiles"
     if not profiles_dir.exists():
@@ -77,6 +85,9 @@ def collect_profiles(
     rows: list[dict[str, Any]] = []
     for entry in entries:
         if not entry.is_dir() or entry.name.endswith(".deleted"):
+            continue
+        if not gate.allows(entry.name):
+            # Gate BEFORE the row is built: no stat, no state.db open, no log listing.
             continue
         rows.append(
             _profile_row(

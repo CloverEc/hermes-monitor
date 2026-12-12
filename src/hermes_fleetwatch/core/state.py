@@ -26,6 +26,7 @@ from . import envelope
 from .config import Config
 from .gateway import parse_timestamp
 from .proc import pid_alive as default_pid_alive
+from .profile_scope import DEFAULT_PROFILE, ProfileGate
 from .redact import redact_text
 from .sqlite_ro import read_db, table_has
 
@@ -122,17 +123,34 @@ def collect_state(
     now: int | None = None,
     tmp_root: str | Path | None = None,
     copy_small_max_bytes: int | None = None,
+    gate: ProfileGate | None = None,
 ) -> dict[str, dict[str, Any]]:
-    """Return ``goals``, ``loops`` and ``cron`` envelopes for one home."""
+    """Return ``goals``, ``loops`` and ``cron`` envelopes for one home.
+
+    ``gate`` (``sessions.allow_profiles``) is applied before any profile ``state.db`` or
+    ``cron/`` directory is enumerated: a hidden profile contributes no goal, loop, cron
+    row, no ``profiles_scanned``/``absent`` entry and no file source line.
+
+    The host-level rows Hermes writes at ``<home>/state.db`` and ``<home>/cron/`` carry no
+    profile column, but they are the **default profile's** data.  They are therefore part
+    of the allowlist too: they are read only when ``sessions.allow_profiles`` lists the
+    literal name :data:`~hermes_fleetwatch.core.profile_scope.DEFAULT_PROFILE`
+    (``"default"``).  Otherwise no root database is opened at all, so its session ids,
+    goal keys, cron job ids and the ``<root>`` attribution cannot appear in any envelope
+    or finding subject.  Pure host metrics (uptime, disk, gateway process liveness) are a
+    separate scope and keep working — they never carry per-profile rows.
+    """
     read_at = int(time.time()) if now is None else int(now)
+    gate = ProfileGate.from_config(cfg) if gate is None else gate
     root = Path(home)
 
     goals: list[dict[str, Any]] = []
     loops: list[dict[str, Any]] = []
     files: list[dict[str, Any]] = []
-    db_paths = [(None, root / "state.db")] + [
-        (profile.name, profile / "state.db") for profile in _profile_dirs(root)
-    ]
+    db_paths: list[tuple[str | None, Path]] = []
+    if gate.allows(DEFAULT_PROFILE):
+        db_paths.append((None, root / "state.db"))
+    db_paths.extend((profile.name, profile / "state.db") for profile in _profile_dirs(root, gate))
 
     for profile, path in db_paths:
         file_row, goal_rows, loop_rows = _read_state_db(
@@ -164,7 +182,12 @@ def collect_state(
             read_at=read_at,
         ),
         "cron": collect_cron(
-            root, cfg, now=read_at, tmp_root=tmp_root, copy_small_max_bytes=copy_small_max_bytes
+            root,
+            cfg,
+            now=read_at,
+            tmp_root=tmp_root,
+            copy_small_max_bytes=copy_small_max_bytes,
+            gate=gate,
         ),
     }
 
@@ -303,12 +326,23 @@ def collect_cron(
     tmp_root: str | Path | None = None,
     copy_small_max_bytes: int | None = None,
     pid_alive: Any = default_pid_alive,
+    gate: ProfileGate | None = None,
 ) -> dict[str, Any]:
-    """Return the ``cron`` envelope for the root home and every profile."""
+    """Return the ``cron`` envelope for the root home and every allowlisted profile.
+
+    The root ``<home>/cron/`` directory is the **default profile's** cron store: it is
+    read only when ``sessions.allow_profiles`` lists ``"default"`` (see
+    :data:`~hermes_fleetwatch.core.profile_scope.DEFAULT_PROFILE`).  Denied, it
+    contributes no job id, no ``profiles_scanned``/``absent`` entry and no ``<root>``
+    attribution — the same envelope a home with no cron store at all produces.
+    """
     read_at = int(time.time()) if now is None else int(now)
     root = Path(home)
-    targets: list[tuple[str | None, Path]] = [(None, root / "cron")]
-    targets.extend((profile.name, profile / "cron") for profile in _profile_dirs(root))
+    gate = ProfileGate.from_config(cfg) if gate is None else gate
+    targets: list[tuple[str | None, Path]] = []
+    if gate.allows(DEFAULT_PROFILE):
+        targets.append((None, root / "cron"))
+    targets.extend((profile.name, profile / "cron") for profile in _profile_dirs(root, gate))
 
     rows = [
         _cron_row(
@@ -371,7 +405,12 @@ def collect_cron(
             value=value,
             state="empty",
             source="cron/ per profile",
-            reason="no cron jobs.json present for root or any profile",
+            reason=(
+                "no cron jobs.json present for root or any profile"
+                if rows
+                else "no cron jobs.json in scope: the allowlist admits no profile cron "
+                "store and no default-profile host cron store"
+            ),
             read_at=read_at,
         )
     skipped = ", ".join(profile or "<root>" for profile in absent)
@@ -655,6 +694,22 @@ def _aggregate(
     unreachable = [row for row in files if row["tier"] == "unreachable"]
     value = {"rows": rows, "files": files, "count": len(rows)}
     source = "state.db#state_meta (root + profiles)"
+    if not files:
+        # Nothing is in scope: the allowlist admits no profile directory, and the
+        # host-level ``state.db`` belongs to the default profile (read only when the
+        # allowlist names ``"default"``).  An empty scope is a successful empty read — not
+        # ``E_NOT_FOUND``, which would claim the home was probed and had no database.
+        return envelope(
+            signal,
+            value=value,
+            state="empty",
+            source=source,
+            reason=(
+                "no state.db in scope: the allowlist admits no profile database and no "
+                "default-profile host database"
+            ),
+            read_at=read_at,
+        )
     if not readable:
         absent = [row for row in files if row.get("exists") is False]
         if absent and len(absent) == len(files):
@@ -717,13 +772,19 @@ def _aggregate(
     )
 
 
-def _profile_dirs(root: Path) -> list[Path]:
+def _profile_dirs(root: Path, gate: ProfileGate | None = None) -> list[Path]:
     profiles = root / "profiles"
     try:
         entries = sorted(profiles.iterdir(), key=lambda item: item.name)
     except OSError:
         return []
-    return [entry for entry in entries if entry.is_dir() and not entry.name.endswith(".deleted")]
+    return [
+        entry
+        for entry in entries
+        if entry.is_dir()
+        and not entry.name.endswith(".deleted")
+        and (gate is None or gate.allows(entry.name))
+    ]
 
 
 def _decode_state_json(raw: Any) -> tuple[dict[str, Any] | None, str | None]:

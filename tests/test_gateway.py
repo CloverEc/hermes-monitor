@@ -14,8 +14,14 @@ from hermes_fleetwatch.core.config import Config
 from hermes_fleetwatch.core.gateway import collect_gateway
 
 
-def _cfg(home: Path) -> Config:
-    return Config.from_mapping({"homes": [str(home)], "boards": {"include": ["*"]}})
+def _cfg(home: Path, profiles: tuple[str, ...] = ("maint", "chief")) -> Config:
+    return Config.from_mapping(
+        {
+            "homes": [str(home)],
+            "boards": {"include": ["*"]},
+            "sessions": {"allow_profiles": list(profiles)},
+        }
+    )
 
 
 def test_root_pid_file_is_live(home: Path, tmp_path: Path) -> None:
@@ -197,7 +203,7 @@ def test_heartbeats_table_stale_row_is_stale(tmp_path: Path) -> None:
             }
         ],
     )
-    gw = collect_gateway(home, _cfg(home), now=now, tmp_root=tmp_path / "s")
+    gw = collect_gateway(home, _cfg(home, ("p",)), now=now, tmp_root=tmp_path / "s")
     rows = gw["gateway.heartbeats"]["value"]["rows"]
     assert rows[0]["fresh"] is False
     assert rows[0]["age_s"] >= 90_000
@@ -255,7 +261,7 @@ def test_topology_multi_gateway_for_distinct_pids(tmp_path: Path) -> None:
     (home / "gateway.pid").write_text(json.dumps({"pid": 111, "kind": "gateway"}), encoding="utf-8")
     gw = collect_gateway(
         home,
-        _cfg(home),
+        _cfg(home, ("p1", "p2")),
         now=int(time.time()),
         tmp_root=tmp_path / "s",
         pid_alive=lambda pid: pid in (111, 222),

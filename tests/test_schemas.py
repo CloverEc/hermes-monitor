@@ -466,3 +466,21 @@ def test_boards_row_schema_keeps_unread_counts_nullable() -> None:
         "duplicate_homes",
         "tier",
     }
+
+
+def test_removed_hidden_count_fields_appear_nowhere_under_schema() -> None:
+    """QA-001: the removed hidden-count fields must not reappear in any schema doc.
+
+    ``profile_activity_hidden`` / ``profile_activity_note`` were deleted from
+    ``fleet_status.json`` because a count of withheld profiles is itself an oracle.  This
+    pins that down across *every* published descriptor so a description rewrite or a
+    stale ``x-payload-keys`` entry cannot silently revive the field.
+    """
+    banned = ("profile_activity_hidden", "profile_activity_note")
+    offenders = [
+        f"{path.relative_to(SCHEMA_DIR)}: {name}"
+        for path in sorted(SCHEMA_DIR.rglob("*.json"))
+        for name in banned
+        if name in path.read_text(encoding="utf-8")
+    ]
+    assert not offenders, offenders

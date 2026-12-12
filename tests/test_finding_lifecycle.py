@@ -264,7 +264,13 @@ def test_finding_records_are_a_v2_contract() -> None:
 
 
 def _cfg(home: Path) -> Config:
-    return Config.from_mapping({"homes": [str(home)], "boards": {"include": ["*"]}})
+    return Config.from_mapping(
+        {
+            "homes": [str(home)],
+            "boards": {"include": ["*"]},
+            "sessions": {"allow_profiles": ["default", "maint", "chief", "zealot"]},
+        }
+    )
 
 
 def _set_goal_last_turn(home: Path, value: int) -> None:

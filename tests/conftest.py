@@ -18,7 +18,17 @@ def home(tmp_path: Path) -> Path:
 
 @pytest.fixture()
 def cfg(home: Path) -> Config:
-    return Config.from_mapping({"homes": [str(home)], "boards": {"include": ["*"]}})
+    return Config.from_mapping(
+        {
+            "homes": [str(home)],
+            "boards": {"include": ["*"]},
+            # QA-001: the fixture home ships ``profiles/maint`` and ``profiles/chief``;
+            # an empty allowlist is deny-all, so profile-scoped tests must name them.
+            # ``"default"`` is the literal name for the host-level ``state.db``/``cron``
+            # rows the fixtures seed at the root, so they stay in scope here.
+            "sessions": {"allow_profiles": ["default", "maint", "chief"]},
+        }
+    )
 
 
 @pytest.fixture()

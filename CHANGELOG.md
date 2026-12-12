@@ -14,6 +14,105 @@ belongs to the entry that changed it; earlier, still-correct counts stay as reco
 
 ### Added
 
+- **FM-34a — profile scope is enforced at ingestion across every tool (QA-001, P0).**
+  `sessions.allow_profiles` moves from an output filter on a few tools to a read-time gate
+  over all seventeen MCP tools, identical over stdio and StreamableHTTP. The collectors build
+  one `core.profile_scope.ProfileGate` and apply it before target selection, file open and
+  aggregation, so a profile outside the list is **indistinguishable from one that never
+  existed** — no name, id, log line, goal, cron job, gateway lock, usage total, count,
+  hidden-count, aggregate delta, error code or evidence path. `E_FORBIDDEN` is retired for
+  profiles in favour of `E_NOT_FOUND` (denied and missing return a byte-identical envelope;
+  board policy, `boards.include`, keeps `E_FORBIDDEN`). Root-level shared logs are filtered
+  per record while reading, so totals and occurrence counts describe allowlisted profiles only
+  and a line naming an unlisted profile is dropped rather than masked. Board identity columns
+  (`assignee`, comment `author`, event `actor`, run `profile`, plus `created_by`,
+  `updated_by`, `task_assignee`) collapse to `null` exactly like an unassigned row, with
+  `profile_known: false` — no restricted flag, placeholder or count. The legacy
+  `profile_activity_hidden` / `profile_activity_note` fields are **removed**: a count of
+  withheld profiles is itself an oracle. `config_echo.sessions.allow_profiles` publishes the
+  effective allowlist so the gate in force is auditable from the response. An empty allowlist
+  denies everything. Host-level liveness and resource readings stay visible but carry no
+  hidden-profile detail or counts. Free text is deliberately **not** scanned (owner decision
+  pending) — see `docs/config.md`. Round 0 tests: 1148 passed (baseline 1134), adding
+  `tests/test_profile_scope_qa001.py`: a 17-tool sentinel scan on the in-process, stdio and
+  HTTP transports, denied-versus-missing envelope equality, empty-allowlist deny-all,
+  multi-home per-home isolation, aggregate-only-over-allowed, board identity null-collapse
+  with positive controls, `config_echo` audit, evidence-path audit, and budget/redaction
+  invariants.
+
+  *Review round 1 (independent review, REQUEST CHANGES):*
+
+  - **`fleet_workers` filter is no longer an oracle.** The `profile=` argument was passed
+    straight into `read_workers` with no gate, and the board matches `lower(trim(profile))`
+    case-insensitively, so `profile='<hidden>'` returned `state=ok`, the hidden claims and
+    the echoed `profile_filter` — distinguishable from a name that never existed. The
+    filter now resolves only against an allowlisted name; anything else is answered with
+    the ordinary empty page (`state=empty`, no claims, `filters.profile` and
+    `profile_filter` null, no filter named in the reason), byte-identical to a profile
+    that never existed. Allowed names still select their rows.
+  - **Root rows are gated by the literal name `default`.** The host-level
+    `<home>/state.db` (sessions, goals) and `<home>/cron/` (job ids, `profiles_scanned`,
+    `absent`) were read through an ungated `(None, root)` entry, so an empty allowlist
+    still leaked the default profile's session ids, cron ids, `<root>` attribution and
+    `state_db_bytes`. Those reads — and the findings subjects derived from them
+    (`goal:…`, `profile:<root>`) and the resources sizes — now require `"default"` in
+    `sessions.allow_profiles`. Denied, they answer an empty page with no rows, no files
+    and no attribution, the same answer as a home without those stores; host CPU/memory/
+    disk totals, uptime and `gateway.pid` liveness stay visible as a separate scope.
+  - **`names_profile` no longer over-collapses.** The bare-substring fallback blanked an
+    *allowed* identity whenever a hidden name was a substring of it (hidden `ops` nulled
+    allowed `ops-backup`). Identity columns now match on exact name or the anchored
+    `profile:NAME` / `profiles/NAME/` shapes only, while the ingestion log filter keeps
+    the conservative substring rule on purpose (over-dropping a shared line fails closed).
+    The asymmetry is documented in the module docstring and `docs/config.md`. Residual,
+    documented rather than implemented: a shared line that names a hidden profile only by
+    session id or goal key survives the name-based filter.
+  - **Blind spots closed in the suite.** `fleet_workers` and `fleet_tasks` filters are
+    covered by a new ten-probe sweep that calls every profile-ish argument with a denied
+    and a never-existing name and requires equal answers (clock fields and the caller's own
+    literal neutralised); the QA-001 sentinel scan now calls `fleet_workers` with a denied
+    profile and forbids the root-level tokens (`qaRoot`, `qa-root-job`, `<root>`) in every
+    tool's answer; the empty-allowlist test asserts the snapshot's goal and cron row lists
+    are empty (not merely unnamed) and that listing `default` brings them back; and a
+    hidden-collapsed task row is required to equal a genuinely unowned row field for field.
+    Tests: 1152 passed (matrix without the MCP transport modules: 983), adding
+    `test_every_profile_filter_answers_denied_like_never_existing`,
+    `test_workers_profile_filter_denies_without_echoing_the_name`,
+    `test_hidden_collapsed_identity_matches_a_genuinely_unowned_row` and the
+    absent-state-db-equals-hidden-profile case in `tests/test_resources.py`.
+
+  *Review round 2 (independent review, APPROVE with closing items):*
+
+  - **Hidden names collapse in any case (N1).** `names_profile` compared case-sensitively
+    while `hides` is case-insensitive, so a hidden `ops` still leaked as the assignee `OPS`
+    on an allowlisted board. The exact and anchored (`profile=` / `profiles/…/`) comparisons
+    are now casefolded; the `allows()` short-circuit runs first, so an *allowed*
+    `ops-backup` / `OPS-BACKUP` still survives. The conservative substring rule in the
+    ingestion log filter is unchanged. Unit test:
+    `test_names_profile_collapses_hidden_names_case_insensitively`.
+  - **Denied profile subtrees are absent from disk buckets, not merely unnamed (N2).**
+    The `resources.usage` walk now prunes every `profiles/` directory the gate does not
+    allow — including `.deleted` tombstones that discovery omits — so their bytes are absent
+    from `buckets.profiles` and `total_bytes` exactly as in a home where they never existed.
+    Host sections with no per-profile breakdown (`logs/`, `cache/`, the rest of the home)
+    still cover the whole host. Test:
+    `test_denied_and_tombstoned_profile_subtrees_are_absent_from_bucket_totals`.
+  - **Schema drift removed (N3).** `fleet_status.json` dropped the stale
+    `profile_activity_hidden` / `profile_activity_note` `x-payload-keys` entries and rewrites
+    the description to the invisibility contract (no hidden-count field exists).
+    `test_removed_hidden_count_fields_appear_nowhere_under_schema` scans every
+    `schema/*.json` so the field names cannot creep back. Broader idea, not implemented
+    here: a generic check that each `x-payload-keys` entry appears in the tool's reference
+    payload, or is legitimately conditional.
+  - **Docs (N4 / residual 3).** `docs/config.md` now records that host metrics are
+    allowlist-scoped where attributable, that `gateway.state.active_agents` is an ungated
+    host-level count, and that a `homes:` entry pointing directly at a profile directory is
+    equivalent to allowlisting it (a home is a trust root). It also names the accepted
+    carve-out from round-2 review: when `default` is denied, its root `state.db`/
+    `state.db-wal` bytes still appear inside the filesystem-wide `other_bytes`/`total_bytes`
+    disk walk, while the per-file `state_db_bytes` fields are `None`. Tests: 1155 passed
+    (matrix without the MCP transport modules: 985).
+
 - **M3.2 — kanban comment bodies are opt-in, budgeted and redacted (FM-32a.3).**
   `core.kanban_ro.list_comments` now returns `body_chars`/`has_body` only by default;
   `include_body=True` (or `kanban.include_comment_body`) adds a redacted body capped at

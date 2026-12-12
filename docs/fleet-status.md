@@ -24,8 +24,7 @@ Row keys are additive over the pre-M3.1b set — `node`, `home`, `state`, `signa
 | `host_reason` | `{code, reason, last_good_at}`; `code` is `null` iff `host_state` is `ok`/`empty` |
 | `gateway_verdict` | `{state, alive, pid, version, version_state, per_gateway, mode, reason_code, reason}` from the gateway consensus, never a second probe |
 | `profile_activity` | one row per **allowlisted** profile (see scoping below): `profile`, `activity`, `state`, `session_count`, `session_ids`, `read_at`, `age_s`, `reason_code`, `reason` |
-| `profile_activity_hidden` | count of profiles on this node whose detail rows were withheld by `sessions.allow_profiles` (FM-31f); names are never exposed |
-| `profile_activity_note` | human-readable hidden-count note; empty when nothing was hidden |
+| ~~`profile_activity_hidden`~~ | **removed (FM-34a).** A count of withheld profiles is itself an oracle: it tells the caller how many profiles exist outside `sessions.allow_profiles`. Rows are now simply absent. |
 | `agents` | agent rows at node + profile + session granularity (see below), for allowlisted profiles only |
 | `agents_total` | rows computed for allowlisted profiles before `thresholds.agents_limit` clipped the page |
 | `agents_shown` | rows actually serialized (equals `len(agents)`) |

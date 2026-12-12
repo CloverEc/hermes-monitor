@@ -298,20 +298,28 @@ def test_totals_sum_only_allowlisted_profiles(home: Path) -> None:
 def test_default_deny_when_allowlist_is_empty(home: Path) -> None:
     env = _api(home, allow=()).usage(period="30d", read_at=NOW)
     assert env["state"] == "unreachable"
-    assert env["code"] == "E_FORBIDDEN"
+    # QA-001: profile scope denies as E_NOT_FOUND so a hidden profile and an absent one
+    # share one rejection envelope.
+    assert env["code"] == "E_NOT_FOUND"
     assert env["value"] is None
 
 
-def test_out_of_scope_profile_is_forbidden(home: Path) -> None:
-    env = _api(home).usage(profile="beta", read_at=NOW)
-    assert env["state"] == "unreachable"
-    assert env["code"] == "E_FORBIDDEN"
-    assert "sessions.allow_profiles" in env["reason"]
+def test_out_of_scope_profile_is_indistinguishable_from_absent(home: Path) -> None:
+    # ``beta`` exists on disk; ``ghost`` never does. Both are outside the allowlist, so
+    # both must come back with one identical rejection — the response cannot be used to
+    # decide which of the two directories is real.
+    denied = _api(home).usage(profile="beta", read_at=NOW)
+    absent = _api(home).usage(profile="ghost", read_at=NOW)
+    assert denied == absent
+    assert denied["state"] == "unreachable"
+    assert denied["code"] == "E_NOT_FOUND"
+    assert "sessions.allow_profiles" in denied["reason"]
+    assert str(home) not in json.dumps(denied)
 
 
 def test_unknown_profile_name_is_rejected(home: Path) -> None:
     env = _api(home).usage(profile="../etc", read_at=NOW)
-    assert env["code"] in {"E_FORBIDDEN", "E_BAD_ARGUMENT"}
+    assert env["code"] in {"E_NOT_FOUND", "E_BAD_ARGUMENT"}
     assert env["value"] is None
 
 

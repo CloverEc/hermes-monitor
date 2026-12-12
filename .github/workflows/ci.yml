@@ -54,7 +54,10 @@ jobs:
         # dedicated `mcp` job below.
         run: uv sync --extra dev --python ${{ matrix.python }}
       - name: pytest
-        run: uv run pytest -q --ignore=tests/test_mcp_server.py
+        # The QA-001 profile-scope module drives tools through the MCP client surface
+        # (tests.test_mcp_server._call), so it belongs to the extra-guarded group like
+        # the server suite itself; the mcp job below runs it in the full suite.
+        run: uv run pytest -q --ignore=tests/test_mcp_server.py --ignore=tests/test_profile_scope_qa001.py
 
   mcp:
     name: mcp (py3.12, optional extra)
