@@ -119,7 +119,10 @@ def _profile_usage_skip(home: Path, gate: ProfileGate) -> frozenset[str]:
     """
     profiles = Path(home) / "profiles"
     try:
-        entries = profiles.iterdir()
+        # Materialize the listing inside the try: on Python <3.13 Path.iterdir()
+        # is a generator, so a missing profiles/ directory would otherwise raise
+        # FileNotFoundError lazily at consumption time, outside this guard.
+        entries = list(profiles.iterdir())
     except OSError:
         return frozenset()
     return frozenset(
