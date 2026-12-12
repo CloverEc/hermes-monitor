@@ -271,7 +271,11 @@ counts, hidden-counts, aggregate deltas, error codes, evidence paths or related 
   process liveness (`gateway.pid`) remain visible even when `default` is not listed, because
   they describe the machine, not a profile. They never carry hidden-profile detail, counts or
   a per-profile breakdown. `gateway.state.active_agents` is likewise an **ungated host-level
-  count**: it is not per-profile and does not identify any profile.
+  count**: it is not per-profile and does not identify any profile. One named carve-out: when
+  `default` is denied, the default profile's root `state.db`/`state.db-wal` files still count
+  toward the filesystem-wide `other_bytes`/`total_bytes` disk walk (host disk totals describe
+  the filesystem). The per-file `state_db_bytes`/`state_db_wal_bytes` fields are `None` in
+  that case, and no per-profile breakdown is produced.
 - **A home is a trust root (residual).** A `homes:` entry that points directly at a profile
   directory is read as that profile, so configuring such a home is equivalent to allowlisting
   it. The allowlist scopes the profiles *within* a trusted home; it does not defend a home you

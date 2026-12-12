@@ -107,8 +107,11 @@ belongs to the entry that changed it; earlier, still-correct counts stay as reco
   - **Docs (N4 / residual 3).** `docs/config.md` now records that host metrics are
     allowlist-scoped where attributable, that `gateway.state.active_agents` is an ungated
     host-level count, and that a `homes:` entry pointing directly at a profile directory is
-    equivalent to allowlisting it (a home is a trust root). Tests: 1155 passed (matrix
-    without the MCP transport modules: 985).
+    equivalent to allowlisting it (a home is a trust root). It also names the accepted
+    carve-out from round-2 review: when `default` is denied, its root `state.db`/
+    `state.db-wal` bytes still appear inside the filesystem-wide `other_bytes`/`total_bytes`
+    disk walk, while the per-file `state_db_bytes` fields are `None`. Tests: 1155 passed
+    (matrix without the MCP transport modules: 985).
 
 - **M3.2 — kanban comment bodies are opt-in, budgeted and redacted (FM-32a.3).**
   `core.kanban_ro.list_comments` now returns `body_chars`/`has_body` only by default;
