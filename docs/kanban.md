@@ -215,11 +215,23 @@ is not empty. `tier` is always `copy`: the read uses the copy rung, never the li
 | `since` | inclusive lower bound on `created_at`, in unix seconds |
 | `limit` | rows to return: default `100`, hard cap `500` (`limit_clamped` says when a larger ask was clamped) |
 | `include_body` | **default `false`** — when false, no comment text is returned at all |
+| `offset` | rows to skip, newest first; pass the previous page's `next_offset` |
 
-One task's comments, **newest first** (`created_at DESC, id DESC`), the same direction
-`fleet_tasks` pages in. The board gate, the `E_NOT_FOUND`-for-unknown-task rule, the
-`E_KANBAN_SCOPE_AMBIGUOUS` duplicate-home refusal and the `E_UNAVAILABLE` unreadable-board
-mapping are `fleet_task_detail`'s, worded identically.
+One task's comments, **newest first** (`created_at DESC, id DESC` — `id` breaks a
+`created_at` tie so a backfilled or imported row sorts by when it happened, not by when it was
+written), the same direction and the same tie-break `fleet_tasks` pages in. The board gate, the
+`E_NOT_FOUND`-for-unknown-task rule, the `E_KANBAN_SCOPE_AMBIGUOUS` duplicate-home refusal and
+the `E_UNAVAILABLE` unreadable-board mapping are `fleet_task_detail`'s, worded identically.
+
+### Paging
+
+`limit` is a page size, not a cutoff. `has_more` and `next_offset` are the continuation contract,
+the same plain-integer `offset` scheme [`fleet_tasks`](#fleet_tasks) publishes — no opaque
+cursors, no fingerprint. `next_offset` always points past the rows actually delivered, including
+rows the byte guard withheld from this page, so a caller that follows it to the end sees every
+comment **exactly once** and `dropped` only ever counts what this page could not carry. The
+terminal page carries `next_offset: null` and `has_more: false`; it carries
+`E_KANBAN_LIMIT_TRUNCATED` only if that last page still withheld something (bodies, below).
 
 **Privacy default: bodies are OFF.** With `include_body: false` a row carries only
 `id`, `author`, `created_at`, `chars` and `has_body` — `chars` is the **post-redaction
@@ -232,10 +244,12 @@ The document is bounded by the same **65,536-byte** guard the other kanban tools
 withholding order is explicit: (1) if the document would exceed the guard, **every** body is
 withheld (`body: null`, `body_omitted: true` on each row, `bodies_withheld: true` on the value)
 while ids, authors and lengths stay answerable; (2) if it *still* would not fit, the oldest rows
-are trimmed until the delivered document fits. Either step sets `truncated`/`dropped`/`total`
-as `fleet_tasks` does (`count` is what was delivered, `total` the full count under the same
-`since`) and code `E_KANBAN_LIMIT_TRUNCATED` with a reason naming what was withheld; `state`
-stays `ok`.
+of that page are trimmed until the delivered document fits, and `next_offset` resumes at the
+first trimmed row — the trimmed rows are the next page, not a loss. Both steps set
+`truncated`/`dropped`/`total` as `fleet_tasks` does (`count` is what was delivered, `total` the
+full count under the same `since`) and code `E_KANBAN_LIMIT_TRUNCATED` with a reason naming what
+was withheld; `state` stays `ok`. A page that withheld bodies keeps that code even when it is
+the terminal page — the paging flags, not the code, say whether there is more history.
 
 A task with genuinely no comments is `state="empty"` with a reason naming the board and task —
 reading a board that has no comments is a successful read, not a missing row. A board whose
@@ -252,12 +266,15 @@ board exists elsewhere or never did.
 | `task_id` | optional exact task id; omitted reads the whole board's event log |
 | `since` | inclusive lower bound on `created_at`, in unix seconds |
 | `limit` | rows to return: default `100`, hard cap `500`; newest first |
+| `offset` | rows to skip, newest first; pass the previous page's `next_offset` |
 
-Event rows, newest first, reduced to what is safe to show. Each row carries `id`, `task_id`,
-`type` (the board's `kind` column), `actor`, `run_id`, `created_at` and a **filtered** `payload`.
+Event rows, newest first (`created_at DESC, id DESC`), reduced to what is safe to show. Each row
+carries `id`, `task_id`, `type`, `actor`, `run_id`, `created_at` and a **filtered** `payload`.
+**DB `kind` → wire `type`:** the row's `type` *is* the board's `kind` column, renamed only at the
+wire boundary so the field does not read like a Python builtin.
 
 The raw `payload` blob is never returned. Only small scalar keys observed on the live board are
-kept — `status`, `assignee`, `author`, `by`, `claimer`, `reviewer`, `profile`, `run_id`,
+kept — `actor`, `status`, `assignee`, `author`, `by`, `claimer`, `reviewer`, `profile`, `run_id`,
 `exit_code`, `pid`, `parent_id`, `child_id`, `from`/`to`, `assigned_at`, `started_at`,
 `expires`, `branch_name`, `workspace_kind`, `kind`, `len`, `manual`, `sticky`, `demoted`,
 `failures`, `recurrences`, `shard`, `tenant`, `goal_mode`, `model_override`,
@@ -272,13 +289,17 @@ key that did not survive is counted in `payload_omitted`. A row with no payload 
 object is withheld with `payload_present: true` and `payload_omitted: 1`. `actor` is a
 *payload-derived* hint: the first of `actor`/`by`/`author`/`claimer`/`reviewer`/`assignee`
 present as a short string, redacted, else `null` — the schema has no actor column and this tool
-never invents one.
+never invents one. Because `actor` is allowlisted, the key the hint reads first is also visible
+in `payload` (redacted and clipped like every scalar), so a caller can see where the hint came
+from.
 
 `task_id` narrows to one task; a name that is not on the readable board is `E_NOT_FOUND` (not an
 empty log), while a board or task with genuinely no events is `state="empty"` with a reason
-naming what was read. `since`/`limit` work as in `fleet_task_comments`; the 65,536-byte guard
-trims the oldest rows tail-first with `dropped`/`total`/`truncated` and
-`E_KANBAN_LIMIT_TRUNCATED`, and `tier` is always `copy`.
+naming what was read. `since`/`limit`/`offset` work exactly as in `fleet_task_comments`: the same
+`created_at DESC, id DESC` order, the same `has_more`/`next_offset` continuation cursor, and the
+65,536-byte guard trims the oldest rows off the tail of a page while `next_offset` points at the
+first trimmed row — so a 1,201-event task is read in full, page by page, with `dropped` counting
+only what one page could not carry. `tier` is always `copy`.
 
 ## `fleet_workers`
 

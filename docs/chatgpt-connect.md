@@ -68,8 +68,8 @@ Seventeen read-only tools, each answering with one DESIGN §3.2 envelope:
 | `fleet_boards` | the boards named in `boards.include`, each with host identity, counts by status and last activity; an unreadable board keeps a coded row instead of vanishing ([contract](kanban.md)) |
 | `fleet_tasks` | one allowed board's task rows, offset-paged with `has_more` / `next_offset`, titles redacted and the page bounded by a byte budget ([contract](kanban.md)) |
 | `fleet_task_detail` | one task by id, with a redacted body excerpt, parent/child links and comment/event **counts** only; an unknown id is `E_NOT_FOUND` ([contract](kanban.md)) |
-| `fleet_task_comments` | one task's comments, newest first, **bodies off by default** (id/author/created_at/chars/has_body only); opted-in excerpts are redacted and capped at 2,000 chars, and the document stays under the 65,536-byte guard ([contract](kanban.md)) |
-| `fleet_task_events` | one board's or one task's events, newest first, payloads reduced to allowlisted scalars with `payload_omitted`/`payload_truncated` — the raw payload blob is never returned ([contract](kanban.md)) |
+| `fleet_task_comments` | one task's comments, newest first, **bodies off by default** (id/author/created_at/chars/has_body only); opted-in excerpts are redacted and capped at 2,000 chars, the document stays under the 65,536-byte guard, and `has_more`/`next_offset` page the full history ([contract](kanban.md)) |
+| `fleet_task_events` | one board's or one task's events, newest first, payloads reduced to allowlisted scalars with `payload_omitted`/`payload_truncated`; `has_more`/`next_offset` page the full history and the raw payload blob is never returned ([contract](kanban.md)) |
 | `fleet_workers` | open task claims per board from `task_runs`, tagged host/home/board with claim and heartbeat ages — a liveness caveat, not a liveness verdict ([contract](kanban.md)) |
 
 There is no write path, no shell, no process control, and no file access. Every tool also

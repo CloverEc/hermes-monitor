@@ -493,8 +493,9 @@ belongs to the entry that changed it; earlier, still-correct counts stay as reco
 - **FM-32a.4.3 — fleet_task_comments + fleet_task_events MCP tools (card `t_832945dc`).**
   Part 3 of the kanban surface, on the same single registry (17 tools total; stdio and HTTP
   advertise byte-identical schemas and `ops/update_fleetwatch.py`'s expected inventory moves with
-  them). `fleet_task_comments(board, task_id, since?, limit?, include_body=false)` reads one
-  task's comments newest-first from the copy tier only, with `fleet_task_detail`'s board gate word
+  them). `fleet_task_comments(board, task_id, since?, limit?, include_body=false, offset=0)` reads one
+  task's comments newest-first (`created_at DESC, id DESC` — `id` breaks a `created_at` tie so a
+  backfilled row sorts by when it happened) from the copy tier only, with `fleet_task_detail`'s board gate word
   for word (`E_FORBIDDEN` for a slug outside `boards.include` whether or not it exists,
   `E_KANBAN_SCOPE_AMBIGUOUS` for a slug under two homes, `E_NOT_FOUND` for an allowlisted board
   with no database, `E_UNAVAILABLE` for an unreadable one) and a task id that is not on the board
@@ -505,21 +506,34 @@ belongs to the entry that changed it; earlier, still-correct counts stay as reco
   `body_truncated`. The document is held under the same 65,536-byte guard as the other kanban
   tools, withholding **all** bodies first (`body: null`, `body_omitted`, `bodies_withheld`) and then
   trimming the oldest rows, with `count`/`total`/`dropped`/`truncated` and
-  `E_KANBAN_LIMIT_TRUNCATED` describing what was withheld. A readable board whose task has no
+  `E_KANBAN_LIMIT_TRUNCATED` describing what was withheld. **The full history is paginated**: both
+  tools carry `fleet_tasks`' plain-integer continuation contract (`offset` in, `has_more` and
+  `next_offset` out; `next_offset` is `null` on the terminal page), the byte guard trims only the
+  page and `next_offset` resumes at the first trimmed row, so `dropped` counts what one page could
+  not carry and never a silently lost tail — a 1,201-event task pages out 292/293/293/293/30 rows,
+  each document at or under 65,536 bytes, until all 1,201 ids have been delivered exactly once. A
+  readable board whose task has no
   comments is `state="empty"` with a reason naming the board and task. `fleet_task_events(board,
-  task_id?, since?, limit?)` returns event rows newest-first with `type` (the board's `kind`),
+  task_id?, since?, limit?, offset=0)` returns event rows newest-first (`created_at DESC, id DESC`)
+  with `type` (the board's `kind` — the DB column renamed only at the wire boundary),
   `actor`, `run_id`, `created_at`, `task_id` and a filtered `payload`: only small allowlisted
   scalar keys are echoed (strings redacted and clipped to 120; `error`/`reason`/`summary` clipped
-  to 160 with `payload_truncated`), nested objects/arrays/free-text blobs such as `worker_output`
+  to 160 with `payload_truncated`), `actor` is on that allowlist so the key the actor *hint* reads
+  first is visible in `payload` too, nested objects/arrays/free-text blobs such as `worker_output`
   are dropped and counted in `payload_omitted`, and a non-object payload is withheld whole rather
   than echoed. Both tools pass `prefer="copy"`, read no auth/env file and add no dependency;
   `README.md`, `docs/chatgpt-connect.md` and `docs/kanban.md` gain a row/section each, including the
-  privacy note that bodies are opt-in and OFF by default. Tests: 1126 passed (at this commit),
+  privacy note that bodies are opt-in and OFF by default. Tests: 1132 passed (at this commit),
   covering default-off bodies leaking nothing from a PEM/bearer/`ghp_` fixture, opted-in redaction
   and clipping, the zero-comment empty reason, unknown task/board/policy/unreadable distinctions
   with wording identical to `fleet_task_detail`, the `since` filter and newest-first ordering, the
   body-withholding budget branch under 65,536 bytes, event payload reduction with omission counts,
-  the duplicate-home `E_KANBAN_SCOPE_AMBIGUOUS` parity, and a crashed-writer WAL fixture whose
+  full-history pagination walks that reach every row exactly once (1,201-event task in five pages,
+  the 517-event issue-#7 shape, 600 comments metadata-only, and a 600-row `include_body=true` walk
+  where each page withholds bodies while the metadata keeps paging), a shuffled-`created_at`
+  backfill fixture proving `created_at DESC, id DESC` across a two-row-at-a-time walk, the
+  `payload.actor` allowlist entry feeding the actor hint, the duplicate-home
+  `E_KANBAN_SCOPE_AMBIGUOUS` parity, and a crashed-writer WAL fixture whose
   directory sha256 and file list are unchanged after both reads (tier `copy`, no `-shm`).
 
 ### Changed
