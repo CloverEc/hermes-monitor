@@ -233,6 +233,14 @@ comment **exactly once** and `dropped` only ever counts what this page could not
 terminal page carries `next_offset: null` and `has_more: false`; it carries
 `E_KANBAN_LIMIT_TRUNCATED` only if that last page still withheld something (bodies, below).
 
+**Walks always terminate.** A page that can deliver nothing still advances: when the only row
+left at an offset is itself larger than the 65,536-byte guard, no offset could ever deliver it,
+so it is *skipped* instead of repeated — `oversized_skipped` counts it, `skipped` names it
+(`id`, `created_at`), and `next_offset` advances one past it even when `count` is `0`. That page
+keeps `E_KANBAN_LIMIT_TRUNCATED` and its reason names the skipped id. Nothing is silently lost:
+the union of delivered and skipped ids is the whole history, and a `while has_more` walk that
+follows `next_offset` ends.
+
 **Privacy default: bodies are OFF.** With `include_body: false` a row carries only
 `id`, `author`, `created_at`, `chars` and `has_body` — `chars` is the **post-redaction
 length** of the stored body, never the text itself. `include_body: true`
@@ -245,7 +253,9 @@ withholding order is explicit: (1) if the document would exceed the guard, **eve
 withheld (`body: null`, `body_omitted: true` on each row, `bodies_withheld: true` on the value)
 while ids, authors and lengths stay answerable; (2) if it *still* would not fit, the oldest rows
 of that page are trimmed until the delivered document fits, and `next_offset` resumes at the
-first trimmed row — the trimmed rows are the next page, not a loss. Both steps set
+first trimmed row — the trimmed rows are the next page, not a loss. The one exception is a row
+that cannot fit *alone*: it is skipped and reported as above, because no offset could deliver
+it. These steps set
 `truncated`/`dropped`/`total` as `fleet_tasks` does (`count` is what was delivered, `total` the
 full count under the same `since`) and code `E_KANBAN_LIMIT_TRUNCATED` with a reason naming what
 was withheld; `state` stays `ok`. A page that withheld bodies keeps that code even when it is
@@ -299,7 +309,11 @@ naming what was read. `since`/`limit`/`offset` work exactly as in `fleet_task_co
 `created_at DESC, id DESC` order, the same `has_more`/`next_offset` continuation cursor, and the
 65,536-byte guard trims the oldest rows off the tail of a page while `next_offset` points at the
 first trimmed row — so a 1,201-event task is read in full, page by page, with `dropped` counting
-only what one page could not carry. `tier` is always `copy`.
+only what one page could not carry. Walks always terminate here too: a single event larger than
+the guard can never be delivered at any offset, so it is skipped-and-counted
+(`oversized_skipped`; `skipped` names its `id`, `created_at` and a clipped `type`) and
+`next_offset` advances past it, so no `count: 0` page ever repeats its own offset. `tier` is
+always `copy`.
 
 ## `fleet_workers`
 

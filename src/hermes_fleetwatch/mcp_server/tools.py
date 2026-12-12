@@ -1512,7 +1512,9 @@ def kanban_task_comments_document(
     ``offset`` is the same plain-integer cursor ``fleet_tasks`` publishes: ``has_more`` and
     ``next_offset`` continue the history past the ``limit`` cap *and* past rows the byte
     guard could not fit, so 1,200 comments are reachable page by page. The terminal page
-    carries ``next_offset: null``, ``has_more: false`` and no truncation code.
+    carries ``next_offset: null``, ``has_more: false`` and no truncation code. A row that
+    *alone* exceeds the guard can never be delivered at any offset: it is skipped and
+    reported (``oversized_skipped`` count, ``skipped`` ids) so every walk advances and ends.
 
     A task id that is not on a readable board is ``E_NOT_FOUND``; a readable board whose
     task genuinely has no comments is ``state="empty"`` with a reason naming the task.
@@ -1640,6 +1642,8 @@ def kanban_task_comments_document(
         "next_offset": read.next_offset,
         "truncated": False,
         "dropped": 0,
+        "oversized_skipped": 0,
+        "skipped": [],
         "bodies_withheld": False,
         "body_budget_chars": TASK_COMMENT_BODY_CHARS,
         "revision": read.revision,
@@ -1664,18 +1668,23 @@ def kanban_task_comments_document(
         )
 
     budget_hit = False
+    skipped: list[dict[str, Any]] = []
 
     def _flags() -> None:
         delivered = len(rows)
         # ``dropped`` is what the byte guard withheld from *this* page, not from the
         # history: the withheld rows stay reachable at ``next_offset``, so the only rows a
-        # caller loses are the ones it chooses not to page to.
+        # caller loses are the ones it chooses not to page to. ``oversized_skipped`` is the
+        # one exception: a row that *alone* exceeds the guard can never be delivered at any
+        # offset, so it is skipped (and reported by id) instead of stalling the walk.
         value["count"] = delivered
-        value["dropped"] = fetched - delivered
-        more = read.has_more or delivered < fetched
+        value["oversized_skipped"] = len(skipped)
+        value["skipped"] = skipped
+        value["dropped"] = fetched - delivered - len(skipped)
+        more = read.has_more or (delivered + len(skipped)) < fetched
         value["has_more"] = more
-        value["next_offset"] = (read.offset + delivered) if more else None
-        value["truncated"] = value["dropped"] > 0 or budget_hit
+        value["next_offset"] = (read.offset + delivered + len(skipped)) if more else None
+        value["truncated"] = value["dropped"] > 0 or bool(skipped) or budget_hit
 
     def _reason() -> str:
         parts: list[str] = []
@@ -1690,6 +1699,16 @@ def kanban_task_comments_document(
                 f"{_KANBAN_CHILD_BUDGET_BYTES}-byte response budget; continue at "
                 f"next_offset {value['next_offset']}"
             )
+        if value["oversized_skipped"]:
+            ids = ", ".join(str(item["id"]) for item in value["skipped"])
+            text = (
+                f"{value['oversized_skipped']} comment(s) skipped at this offset: each alone "
+                f"exceeds the {_KANBAN_CHILD_BUDGET_BYTES}-byte response budget and cannot be "
+                f"delivered at any offset (id {ids})"
+            )
+            if value["has_more"]:
+                text += f"; the walk continues at next_offset {value['next_offset']}"
+            parts.append(text)
         return "; ".join(parts)
 
     def _document() -> dict[str, Any]:
@@ -1721,10 +1740,30 @@ def kanban_task_comments_document(
         budget_hit = _withhold_bodies()
     # Newest rows are the useful ones: drop oldest-first until the delivered envelope fits.
     while rows and _size() > _KANBAN_CHILD_BUDGET_BYTES:
+        if len(rows) == 1:
+            # The newest remaining row is itself over the guard: no offset can ever deliver
+            # it, so skip it (reported by id) and let next_offset advance past it instead of
+            # returning count:0 at the same offset, which would stall a naive walk forever.
+            oversized = rows.pop(0)
+            skipped.append({"id": oversized.get("id"), "created_at": oversized.get("created_at")})
+            continue
         rows.pop()
         _flags()
     _flags()
     return _document()
+
+
+def _event_skipped_identity(row: dict[str, Any]) -> dict[str, Any]:
+    """Report a skipped event by identity only, small enough to never re-blow the guard.
+
+    ``type`` is clipped because it is the one unbounded field an event row carries: echoing a
+    70 KB kind back inside ``skipped`` would put the page back over the byte budget it just
+    failed.
+    """
+    kind = row.get("type")
+    if isinstance(kind, str) and len(kind) > 64:
+        kind = kind[:64] + "…"
+    return {"id": row.get("id"), "created_at": row.get("created_at"), "type": kind}
 
 
 def kanban_task_events_document(
@@ -1747,7 +1786,9 @@ def kanban_task_events_document(
     ``offset``/``has_more``/``next_offset`` continuation cursor — a 1,201-event task is
     reachable page by page even when the byte guard fits only a fraction of a 500-row ask.
     The byte guard trims the oldest rows tail-first and ``next_offset`` resumes at the first
-    withheld row, so no row is skipped and none is dropped unless the caller stops.
+    withheld row, so no row is dropped unless the caller stops — except a row that alone
+    exceeds the guard, which no offset can deliver: it is skipped and reported
+    (``oversized_skipped`` count, ``skipped`` ids) so every walk advances and ends.
     """
     stamp = _now(read_at)
     empty_value: dict[str, Any] = {
@@ -1862,6 +1903,8 @@ def kanban_task_events_document(
         "next_offset": read.next_offset,
         "truncated": False,
         "dropped": 0,
+        "oversized_skipped": 0,
+        "skipped": [],
         "revision": read.revision,
         "tier": read.tier,
     }
@@ -1887,27 +1930,42 @@ def kanban_task_events_document(
         )
 
     budget_hit = False
+    skipped: list[dict[str, Any]] = []
 
     def _flags() -> None:
         delivered = len(rows)
         # ``dropped`` counts only rows the byte guard could not fit on this page; they stay
         # reachable at ``next_offset``, so continuation is the fix and the counter is
-        # information, not a silent loss.
+        # information, not a silent loss. A row too big to *ever* fit is skipped instead
+        # (``oversized_skipped``) so the walk advances rather than repeating its offset.
         value["count"] = delivered
-        value["dropped"] = fetched - delivered
-        more = read.has_more or delivered < fetched
+        value["oversized_skipped"] = len(skipped)
+        value["skipped"] = skipped
+        value["dropped"] = fetched - delivered - len(skipped)
+        more = read.has_more or (delivered + len(skipped)) < fetched
         value["has_more"] = more
-        value["next_offset"] = (read.offset + delivered) if more else None
-        value["truncated"] = value["dropped"] > 0 or budget_hit
+        value["next_offset"] = (read.offset + delivered + len(skipped)) if more else None
+        value["truncated"] = value["dropped"] > 0 or bool(skipped) or budget_hit
 
     def _reason() -> str:
-        if not value["dropped"]:
-            return ""
-        return (
-            f"{value['dropped']} event(s) withheld from this page by the "
-            f"{_KANBAN_CHILD_BUDGET_BYTES}-byte response budget; continue at "
-            f"next_offset {value['next_offset']}"
-        )
+        parts: list[str] = []
+        if value["dropped"]:
+            parts.append(
+                f"{value['dropped']} event(s) withheld from this page by the "
+                f"{_KANBAN_CHILD_BUDGET_BYTES}-byte response budget; continue at "
+                f"next_offset {value['next_offset']}"
+            )
+        if value["oversized_skipped"]:
+            ids = ", ".join(str(item["id"]) for item in value["skipped"])
+            text = (
+                f"{value['oversized_skipped']} event(s) skipped at this offset: each alone "
+                f"exceeds the {_KANBAN_CHILD_BUDGET_BYTES}-byte response budget and cannot be "
+                f"delivered at any offset (id {ids})"
+            )
+            if value["has_more"]:
+                text += f"; the walk continues at next_offset {value['next_offset']}"
+            parts.append(text)
+        return "; ".join(parts)
 
     def _document() -> dict[str, Any]:
         reason = _reason()
@@ -1926,6 +1984,13 @@ def kanban_task_events_document(
 
     _flags()
     while rows and _size() > _KANBAN_CHILD_BUDGET_BYTES:
+        if len(rows) == 1:
+            # The newest remaining row is itself over the guard: no offset can ever deliver
+            # it, so skip it (reported by id) and let next_offset advance past it instead of
+            # returning count:0 at the same offset, which would stall a naive walk forever.
+            oversized = rows.pop(0)
+            skipped.append(_event_skipped_identity(oversized))
+            continue
         rows.pop()
         budget_hit = True
         _flags()

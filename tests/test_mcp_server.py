@@ -2541,18 +2541,24 @@ def _walk(tool: str, cfg: Config, params: dict[str, Any], tmp_path: Path) -> lis
         value = payload["value"]
         assert value["offset"] == offset
         assert _doc_size(payload) <= _CHILD_BUDGET_BYTES
-        assert value["count"] == len(value["events" if tool == "fleet_task_events" else "comments"])
-        assert value["count"] >= 1
+        rows = value["events" if tool == "fleet_task_events" else "comments"]
+        assert value["count"] == len(rows)
+        # A page normally carries rows; the one exception is a page whose only remaining
+        # row is itself oversized, which is skipped rather than repeated forever.
+        assert value["count"] >= 1 or value["oversized_skipped"] >= 1
         pages.append(payload)
         if not value["has_more"]:
             # Terminal page: no continuation cursor, nothing withheld from the page.
             assert value["next_offset"] is None
             assert value["dropped"] == 0
-            if not value.get("bodies_withheld"):
+            if not value.get("bodies_withheld") and not value["oversized_skipped"]:
                 assert payload["code"] is None
             return pages
-        # A mid-walk page must hand back a cursor that resumes exactly after its last row.
-        assert value["next_offset"] == offset + value["count"]
+        # A mid-walk page must hand back a cursor that resumes exactly after everything it
+        # consumed — the rows it delivered plus any oversized row it skipped. Never the
+        # same offset, so a ``while has_more`` walk always terminates.
+        assert value["next_offset"] == offset + value["count"] + value["oversized_skipped"]
+        assert value["next_offset"] > offset
         offset = value["next_offset"]
     raise AssertionError(f"{tool} pagination never terminated")
 
@@ -2704,6 +2710,95 @@ def test_comments_include_body_walk_withholds_bodies_but_keeps_paging(
     assert small["value"]["bodies_withheld"] is False
     assert all(row["body"] for row in small["value"]["comments"])
     assert small["value"]["has_more"] is True
+
+
+def test_comments_walk_terminates_past_a_single_oversized_row(home: Home, tmp_path: Path) -> None:
+    """A row that alone busts the guard is skipped-and-counted, never a count:0 page that
+    repeats its own offset — a naive ``while has_more`` walk must still reach every id once.
+
+    Bodies are capped to 2,000 chars before delivery, so the oversized row here is one whose
+    *author* is 70 KB: any single row whose delivered JSON exceeds 65,536 bytes takes this
+    path (comments or events), and the guard must advance past it instead of stalling.
+    """
+    _kanban(home, "alpha", [_task(1)])
+    fat = "f" * 70_000
+    comments = [
+        ("t1", fat if index == 5 else f"author{index}", f"comment {index}", 1_700_000_000 + index)
+        for index in range(12)
+    ]
+    _child_rows(home, "alpha", comments=comments)
+    cfg = _kanban_cfg(home, ["alpha"])
+
+    pages = _walk(
+        "fleet_task_comments",
+        cfg,
+        {"board": "alpha", "task_id": "t1", "limit": 5, "include_body": False},
+        tmp_path,
+    )
+
+    delivered = [row["id"] for page in pages for row in page["value"]["comments"]]
+    skipped = [item for page in pages for item in page["value"]["skipped"]]
+    # Union of delivered and skipped ids is the whole history: nothing silently lost.
+    assert len(delivered) + len(skipped) == 12
+    assert set(delivered) | {item["id"] for item in skipped} == set(range(1, 13))
+    assert [item["id"] for item in skipped] == [6]  # the 70 KB row, index 5 -> id 6
+    assert skipped[0]["created_at"] == 1_700_000_005
+    # Order survives the skip: created_at DESC, id DESC across the delivered rows.
+    assert delivered == [row for row in range(12, 0, -1) if row != 6]
+
+    skip_pages = [page for page in pages if page["value"]["oversized_skipped"]]
+    assert len(skip_pages) == 1
+    skipped_page = skip_pages[0]
+    assert skipped_page["value"]["offset"] == 6
+    assert skipped_page["value"]["count"] == 0
+    assert skipped_page["value"]["oversized_skipped"] == 1
+    assert skipped_page["value"]["dropped"] == 4  # withheld, and reachable at next_offset
+    assert skipped_page["value"]["next_offset"] == 7  # advanced exactly one past the skip
+    assert skipped_page["value"]["has_more"] is True
+    assert skipped_page["value"]["truncated"] is True
+    assert skipped_page["code"] == "E_KANBAN_LIMIT_TRUNCATED"
+    assert "skipped at this offset" in skipped_page["reason"]
+    assert "id 6" in skipped_page["reason"]
+    assert all(
+        page["value"]["oversized_skipped"] == 0 for page in pages if page is not skip_pages[0]
+    )
+
+
+def test_events_walk_terminates_past_a_single_oversized_row(home: Home, tmp_path: Path) -> None:
+    """The event guard takes the same skip path: an over-guard row never stalls the walk."""
+    _kanban(home, "alpha", [_task(1)])
+    fat_kind = "k" * 70_000
+    events = [
+        (
+            "t1",
+            fat_kind if index == 4 else f"event-{index}",
+            1_700_000_000 + index,
+            json.dumps({"status": "running"}),
+            None,
+        )
+        for index in range(9)
+    ]
+    _child_rows(home, "alpha", events=events)
+    cfg = _kanban_cfg(home, ["alpha"])
+
+    pages = _walk(
+        "fleet_task_events",
+        cfg,
+        {"board": "alpha", "task_id": "t1", "limit": 4},
+        tmp_path,
+    )
+    delivered = [row["id"] for page in pages for row in page["value"]["events"]]
+    skipped = [item for page in pages for item in page["value"]["skipped"]]
+    assert len(delivered) + len(skipped) == 9
+    assert set(delivered) | {item["id"] for item in skipped} == set(range(1, 10))
+    assert [item["id"] for item in skipped] == [5]  # index 4 -> id 5
+    assert skipped[0]["type"] == fat_kind[:64] + "…"
+    skip_page = next(page for page in pages if page["value"]["oversized_skipped"])
+    assert skip_page["value"]["count"] == 0
+    assert skip_page["value"]["next_offset"] == skip_page["value"]["offset"] + 1
+    assert skip_page["code"] == "E_KANBAN_LIMIT_TRUNCATED"
+    assert "skipped at this offset" in skip_page["reason"]
+    assert "id 5" in skip_page["reason"]
 
 
 def test_child_order_is_created_at_desc_then_id_desc_for_backfilled_rows(

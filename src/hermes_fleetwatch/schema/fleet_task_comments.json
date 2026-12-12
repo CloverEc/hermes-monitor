@@ -1,6 +1,6 @@
 {
   "name": "fleet_task_comments",
-  "description": "Read one task's comments from an allowlisted board, newest first. Bodies are OFF by default: rows carry id/author/created_at/chars/has_body only, and chars is the post-redaction length, not body text. include_body=true adds a redacted excerpt capped at the documented per-row budget with body_truncated; a page that would exceed the 65,536-byte response budget withholds bodies first (bodies_withheld), then the oldest rows of that page. The full history is paginated: has_more/next_offset in the value continue past the limit cap and past withheld rows, so pass next_offset back as offset until it is null; dropped counts only rows withheld from the current page and they stay reachable, never silently lost. A task id that is not on a readable board is E_NOT_FOUND, never an empty success; a task with genuinely no comments is state=empty with a reason naming it. The board gate is identical to fleet_task_detail.",
+  "description": "Read one task's comments from an allowlisted board, newest first. Bodies are OFF by default: rows carry id/author/created_at/chars/has_body only, and chars is the post-redaction length, not body text. include_body=true adds a redacted excerpt capped at the documented per-row budget with body_truncated; a page that would exceed the 65,536-byte response budget withholds bodies first (bodies_withheld), then the oldest rows of that page. The full history is paginated: has_more/next_offset in the value continue past the limit cap and past withheld rows, so pass next_offset back as offset until it is null; dropped counts only rows withheld from the current page and they stay reachable, never silently lost. A row that alone exceeds the budget cannot be delivered at any offset: it is skipped and reported (oversized_skipped count plus skipped [{id, created_at}] identities) so every walk advances and terminates. A task id that is not on a readable board is E_NOT_FOUND, never an empty success; a task with genuinely no comments is state=empty with a reason naming it. The board gate is identical to fleet_task_detail.",
   "inputSchema": {
     "type": "object",
     "properties": {
@@ -61,6 +61,8 @@
     "next_offset",
     "truncated",
     "dropped",
+    "oversized_skipped",
+    "skipped",
     "bodies_withheld",
     "body_budget_chars",
     "revision",

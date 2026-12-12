@@ -1,6 +1,6 @@
 {
   "name": "fleet_task_events",
-  "description": "Read an allowlisted board's task events, newest first, optionally narrowed to one task. Rows carry type (the board's kind), actor, created_at, task_id, run_id and only small allowlisted payload scalars; the raw payload blob is never returned, free-text fields are redacted and length-capped, and withheld keys are counted in payload_omitted (payload_truncated flags clipped text). since is an inclusive unix-seconds lower bound on created_at. The full history is paginated: has_more/next_offset in the value continue past the limit cap and past any rows the 65,536-byte guard could not fit on one page, so pass next_offset back as offset until it is null; dropped counts only rows withheld from the current page and they stay reachable, never silently lost. A named task id that is not on the board is E_NOT_FOUND; a real task with no events is state=empty.",
+  "description": "Read an allowlisted board's task events, newest first, optionally narrowed to one task. Rows carry type (the board's kind), actor, created_at, task_id, run_id and only small allowlisted payload scalars; the raw payload blob is never returned, free-text fields are redacted and length-capped, and withheld keys are counted in payload_omitted (payload_truncated flags clipped text). since is an inclusive unix-seconds lower bound on created_at. The full history is paginated: has_more/next_offset in the value continue past the limit cap and past any rows the 65,536-byte guard could not fit on one page, so pass next_offset back as offset until it is null; dropped counts only rows withheld from the current page and they stay reachable, never silently lost. A row that alone exceeds the budget cannot be delivered at any offset: it is skipped and reported (oversized_skipped count plus skipped [{id, created_at, type}] identities, type clipped) so every walk advances and terminates. A named task id that is not on the board is E_NOT_FOUND; a real task with no events is state=empty.",
   "inputSchema": {
     "type": "object",
     "properties": {
@@ -54,6 +54,8 @@
     "next_offset",
     "truncated",
     "dropped",
+    "oversized_skipped",
+    "skipped",
     "revision",
     "tier"
   ]
