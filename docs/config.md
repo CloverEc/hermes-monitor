@@ -289,9 +289,13 @@ counts, hidden-counts, aggregate deltas, error codes, evidence paths or related 
 - **Derived values fail closed too (Q1b).** A comment row whose `author` collapsed to hidden
   keeps its identity fields but publishes `chars: null` and `has_body: false`, and is excluded
   from the comment `total` and from the page `count`: length and existence are content-derived
-  and would otherwise be an oracle. The hidden row still occupies a placeholder slot so the
-  cursor does not skip it, but `count` counts only visible rows, so `count <= total` always
-  holds and no per-page hidden count leaks. `fleet_task_detail` with `include_body` likewise
+  and would otherwise be an oracle. The hidden row still occupies a placeholder slot (its
+  `id` and `created_at` stay on the wire so the cursor does not skip it) and `count` counts
+  only visible rows, so `count <= total` always holds. Honest boundary: a client that counts
+  the delivered rows can derive *how many* comments on a page were hidden
+  (`len(comments) − count`) and sees the placeholder slot's `id`/`created_at`; what never
+  leaks is the author, the text or its length (see the residual-boundaries item below).
+  `fleet_task_detail` with `include_body` likewise
   collapses a body whose text names or attributes **only** hidden subjects to the *exact*
   absent-body shape — `body` and `body_chars: 0`, `has_body: false`, no `body_omitted` /
   withheld marker, no explanatory clause — so "a hidden body exists" is indistinguishable
@@ -302,6 +306,20 @@ counts, hidden-counts, aggregate deltas, error codes, evidence paths or related 
   `profiles/<redacted>/` at the tool boundary — findings evidence, error strings and every
   other payload — with the rest of the path preserved. A *bare* hidden name that is not a
   path segment is free text and is not rewritten.
+- **Residual boundaries of the gate (Q1b, documented as-is).** This gating is defense in
+  depth for a board-scoped monitor, **not complete permission separation**. Known channels
+  that stay outside it: (i) *bare* hidden names inside free text (titles, plans, mixed
+  bodies) — the general text scanner stays the unimplemented Plan A; (ii) envelope
+  `source`/`reason` strings are built before the value redactor runs, so an operator who
+  points a configured `home` at a path that itself contains `profiles/<denied>` would see
+  that name in those two envelope fields (in normal per-host `~/.hermes` layouts no db path
+  carries a `profiles/` segment); (iii) `backend_id` of a heartbeat row with a *visible*
+  `profile` is emitted verbatim even if it embeds a hidden name — the drop rule covers
+  unattributable (`profile: null`) rows only; (iv) placeholder comment slots keep their
+  `id`/`created_at` and per-page position for cursor stability, so the hidden-row count of a
+  page is derivable (bullet above); (v) size-budget markers (`body_omitted`,
+  `*_dropped`, `truncated_reason`) disclose that content exists beyond a byte budget — a
+  pre-Q1b budget property that never exposes a hidden subject's text or length.
 - **Unattributable gateway rows are dropped (Q1b).** A heartbeat row with a `NULL` profile
   column whose `backend_id` casefold-mentions a denied profile, and a legacy flat
   `gateway_state.json` platform-map entry whose key or entry names one, are omitted entirely

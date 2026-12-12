@@ -418,8 +418,10 @@ belongs to the entry that changed it; earlier, still-correct counts stay as reco
     `profile: unknown`.
   - **C3 — comment statistics.** A comment whose `author` collapsed to hidden now publishes
     `chars: null`, `has_body: false` and is excluded from both the comment `total` and the page
-    `count` (the placeholder row stays only so the cursor does not skip it, so `count <= total`
-    and no per-page hidden count leaks). `fleet_task_detail` with `include_body` collapses a
+    `count` (the placeholder row stays only so the cursor does not skip it; `count <= total`
+    holds, and the placeholder's `id`/`created_at` and the page's hidden-row count remain
+    observable as a documented residual boundary, never the author, text or length).
+    `fleet_task_detail` with `include_body` collapses a
     body that names or attributes **only** denied subjects to the exact absent-body shape
     (`body`/`body_chars: 0`, `has_body: false`, no `body_omitted` marker, no reason clause), so
     a hidden-but-existing body is indistinguishable from an absent one; a mixed body that also
