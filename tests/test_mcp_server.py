@@ -2341,14 +2341,34 @@ def test_comments_newest_first_since_filter_and_limit_truncation(
     )
     assert [row["author"] for row in limited["value"]["comments"]] == ["carol", "bob"]
     assert limited["value"]["total"] == 3
-    assert limited["value"]["dropped"] == 1
-    assert limited["value"]["truncated"] is True
-    assert limited["code"] == "E_KANBAN_LIMIT_TRUNCATED"
+    # A limit is a page boundary, not a silent drop: nothing was withheld, and the third
+    # comment is one offset away.
+    assert limited["value"]["dropped"] == 0
+    assert limited["value"]["truncated"] is False
+    assert limited["code"] is None
+    assert limited["value"]["has_more"] is True
+    assert limited["value"]["next_offset"] == 2
+
+    _, rest, _ = _call(
+        cfg,
+        "fleet_task_comments",
+        {"board": "alpha", "task_id": "t1", "limit": 2, "offset": limited["value"]["next_offset"]},
+        tmp_path,
+    )
+    assert [row["author"] for row in rest["value"]["comments"]] == ["alice"]
+    assert rest["value"]["has_more"] is False
+    assert rest["value"]["next_offset"] is None
+    assert rest["value"]["count"] == 1
 
     _, bad_limit, _ = _call(
         cfg, "fleet_task_comments", {"board": "alpha", "task_id": "t1", "limit": 0}, tmp_path
     )
     assert bad_limit["code"] == "E_PARSE"
+
+    _, bad_offset, _ = _call(
+        cfg, "fleet_task_comments", {"board": "alpha", "task_id": "t1", "offset": -1}, tmp_path
+    )
+    assert bad_offset["code"] == "E_PARSE"
 
 
 def test_comments_byte_budget_withholds_bodies_before_dropping_rows(
@@ -2496,3 +2516,274 @@ def test_comments_and_events_read_the_private_copy_and_never_touch_the_board(
     assert not (board_dir / "kanban.db-shm").exists()
     assert sorted(entry.name for entry in board_dir.iterdir()) == names
     assert _dir_digest(board_dir) == before
+
+
+# ---------------------------------------------------------------------------
+# full-history pagination (PR #25 rework, FM-32a.4.3)
+# ---------------------------------------------------------------------------
+
+_CHILD_BUDGET_BYTES = 65_536
+_WALK_STEP_LIMIT = 500
+
+
+def _doc_size(payload: dict[str, Any]) -> int:
+    """Same measurement the tool's byte guard uses, applied to what the caller received."""
+    return len(json.dumps(payload, separators=(",", ":"), default=str).encode("utf-8"))
+
+
+def _walk(tool: str, cfg: Config, params: dict[str, Any], tmp_path: Path) -> list[dict[str, Any]]:
+    """Follow ``next_offset`` until the terminal page; assert the contract at every step."""
+    pages: list[dict[str, Any]] = []
+    offset = 0
+    for _step in range(200):
+        _, payload, _ = _call(cfg, tool, {**params, "offset": offset}, tmp_path)
+        assert payload["state"] == "ok", payload
+        value = payload["value"]
+        assert value["offset"] == offset
+        assert _doc_size(payload) <= _CHILD_BUDGET_BYTES
+        assert value["count"] == len(value["events" if tool == "fleet_task_events" else "comments"])
+        assert value["count"] >= 1
+        pages.append(payload)
+        if not value["has_more"]:
+            # Terminal page: no continuation cursor, nothing withheld from the page.
+            assert value["next_offset"] is None
+            assert value["dropped"] == 0
+            if not value.get("bodies_withheld"):
+                assert payload["code"] is None
+            return pages
+        # A mid-walk page must hand back a cursor that resumes exactly after its last row.
+        assert value["next_offset"] == offset + value["count"]
+        offset = value["next_offset"]
+    raise AssertionError(f"{tool} pagination never terminated")
+
+
+def _event_fixture(
+    total: int, *, task: str = "t1", long_payload: bool = False
+) -> list[tuple[Any, ...]]:
+    """``total`` events, ids in insertion order, created_at strictly increasing."""
+    events: list[tuple[Any, ...]] = []
+    for index in range(total):
+        payload = {"status": "running", "actor": f"worker-{index % 7}", "attempt": index}
+        if long_payload:
+            payload["worker_output"] = "o" * 4000
+        events.append(
+            (
+                task,
+                "commented" if index % 3 else "heartbeat",
+                1_700_000_000 + index,
+                json.dumps(payload),
+                index % 5,
+            )
+        )
+    return events
+
+
+def test_events_full_walk_reaches_all_1201_rows_exactly_once(home: Home, tmp_path: Path) -> None:
+    """The review's probe: 1,201 events at limit=500 must be fully reachable, not 253/948."""
+    _kanban(home, "alpha", [_task(1)])
+    _child_rows(home, "alpha", events=_event_fixture(1201))
+    cfg = _kanban_cfg(home, ["alpha"])
+
+    _, first, _ = _call(
+        cfg,
+        "fleet_task_events",
+        {"board": "alpha", "task_id": "t1", "limit": _WALK_STEP_LIMIT},
+        tmp_path,
+    )
+    assert first["value"]["total"] == 1201
+    assert first["value"]["has_more"] is True
+    assert first["value"]["next_offset"] == first["value"]["count"]
+    # The byte guard, not the limit, decides the page: it must say so instead of losing rows.
+    if first["value"]["count"] < _WALK_STEP_LIMIT:
+        assert first["code"] == "E_KANBAN_LIMIT_TRUNCATED"
+        assert "next_offset" in first["reason"]
+
+    pages = _walk(
+        "fleet_task_events",
+        cfg,
+        {"board": "alpha", "task_id": "t1", "limit": _WALK_STEP_LIMIT},
+        tmp_path,
+    )
+    assert len(pages) > 1
+    seen: list[tuple[int, int]] = []
+    for page in pages:
+        assert page["value"]["total"] == 1201
+        assert page["value"]["truncated"] is (page["value"]["dropped"] > 0)
+        seen.extend((row["created_at"], row["id"]) for row in page["value"]["events"])
+    assert [row_id for _created, row_id in seen].__len__() == 1201
+    assert len({row_id for _created, row_id in seen}) == 1201  # every id once
+    assert {row_id for _created, row_id in seen} == set(range(1, 1202))
+    assert seen == sorted(seen, reverse=True)  # created_at DESC, id DESC, across pages
+    assert pages[-1]["value"]["next_offset"] is None
+    assert pages[-1]["value"]["has_more"] is False
+    assert pages[-1]["code"] is None
+
+
+def test_events_issue_7_shape_walk_completes(home: Home, tmp_path: Path) -> None:
+    """The 517-event board shape that used to deliver 305 rows and drop 212."""
+    _kanban(home, "alpha", [_task(7)])
+    _child_rows(home, "alpha", events=_event_fixture(517, task="t7"))
+    cfg = _kanban_cfg(home, ["alpha"])
+    pages = _walk(
+        "fleet_task_events",
+        cfg,
+        {"board": "alpha", "task_id": "t7", "limit": _WALK_STEP_LIMIT},
+        tmp_path,
+    )
+    ids = [row["id"] for page in pages for row in page["value"]["events"]]
+    assert len(ids) == 517
+    assert sorted(ids) == list(range(1, 518))
+
+
+def test_comments_600_row_walk_completes_without_bodies(home: Home, tmp_path: Path) -> None:
+    _kanban(home, "alpha", [_task(1)])
+    comments = [
+        ("t1", f"author{index % 4}", f"comment {index} " + "c" * 200, 1_700_000_000 + index)
+        for index in range(600)
+    ]
+    _child_rows(home, "alpha", comments=comments)
+    cfg = _kanban_cfg(home, ["alpha"])
+    pages = _walk(
+        "fleet_task_comments",
+        cfg,
+        {"board": "alpha", "task_id": "t1", "limit": _WALK_STEP_LIMIT, "include_body": False},
+        tmp_path,
+    )
+    rows = [row for page in pages for row in page["value"]["comments"]]
+    assert len(rows) == 600
+    assert len({row["id"] for row in rows}) == 600
+    assert all("body" not in row for row in rows)  # bodies stay off on every page
+    assert all(page["value"]["bodies_withheld"] is False for page in pages)
+    assert [(row["created_at"]) for row in rows] == sorted(
+        (row["created_at"] for row in rows), reverse=True
+    )
+    assert pages[-1]["value"]["has_more"] is False
+
+
+def test_comments_include_body_walk_withholds_bodies_but_keeps_paging(
+    home: Home, tmp_path: Path
+) -> None:
+    """Per-page body budget: a page that cannot fit its bodies drops them, never the paging."""
+    _kanban(home, "alpha", [_task(1)])
+    comments = [
+        ("t1", f"author{index % 4}", f"row {index} " + "z" * 4000, 1_700_000_000 + index)
+        for index in range(600)
+    ]
+    _child_rows(home, "alpha", comments=comments)
+    cfg = _kanban_cfg(home, ["alpha"])
+
+    pages = _walk(
+        "fleet_task_comments",
+        cfg,
+        {"board": "alpha", "task_id": "t1", "limit": 100, "include_body": True},
+        tmp_path,
+    )
+    assert len(pages) > 1
+    for page in pages:
+        # 100 x 4,000-char bodies would blow the 65,536-byte guard: bodies are withheld,
+        # the metadata still pages, and the withheld bodies are announced with a code on
+        # every page — including the terminal one, where the paging flags still close out.
+        assert page["value"]["bodies_withheld"] is True
+        assert page["code"] == "E_KANBAN_LIMIT_TRUNCATED"
+        assert "body excerpts were withheld" in page["reason"]
+        assert all(
+            row["body"] is None and row["body_omitted"] is True for row in page["value"]["comments"]
+        )
+        assert all(row["has_body"] is True for row in page["value"]["comments"])
+        assert all(row["chars"] > 0 for row in page["value"]["comments"])
+    rows = [row for page in pages for row in page["value"]["comments"]]
+    assert len({row["id"] for row in rows}) == 600
+
+    # The budget is per page, not per history: a small enough page does carry bodies.
+    _, small, _ = _call(
+        cfg,
+        "fleet_task_comments",
+        {"board": "alpha", "task_id": "t1", "limit": 10, "include_body": True},
+        tmp_path,
+    )
+    assert small["value"]["bodies_withheld"] is False
+    assert all(row["body"] for row in small["value"]["comments"])
+    assert small["value"]["has_more"] is True
+
+
+def test_child_order_is_created_at_desc_then_id_desc_for_backfilled_rows(
+    home: Home, tmp_path: Path
+) -> None:
+    """docs/kanban.md promises created_at DESC, id DESC — rows written out of order prove it."""
+    _kanban(home, "alpha", [_task(1)])
+    stamps = [1_700_000_500, 1_700_000_100, 1_700_000_900, 1_700_000_100, 1_700_000_700]
+    comments = [
+        ("t1", f"author{index}", f"backfill {index}", stamp) for index, stamp in enumerate(stamps)
+    ]
+    _child_rows(home, "alpha", comments=comments)
+    cfg = _kanban_cfg(home, ["alpha"])
+
+    _, payload, _ = _call(cfg, "fleet_task_comments", {"board": "alpha", "task_id": "t1"}, tmp_path)
+    rows = payload["value"]["comments"]
+    # created_at DESC with id DESC breaking the 1_700_000_100 tie (ids 2 and 4).
+    assert [(row["created_at"], row["id"]) for row in rows] == [
+        (1_700_000_900, 3),
+        (1_700_000_700, 5),
+        (1_700_000_500, 1),
+        (1_700_000_100, 4),
+        (1_700_000_100, 2),
+    ]
+
+    # Same rows, walked two at a time: the concatenation must equal the single-page order.
+    walked: list[int] = []
+    offset = 0
+    for _step in range(10):
+        _, page, _ = _call(
+            cfg,
+            "fleet_task_comments",
+            {"board": "alpha", "task_id": "t1", "limit": 2, "offset": offset},
+            tmp_path,
+        )
+        walked.extend(row["id"] for row in page["value"]["comments"])
+        if not page["value"]["has_more"]:
+            break
+        offset = page["value"]["next_offset"]
+    assert walked == [3, 5, 1, 4, 2]
+
+    # Events follow the same documented order.
+    _child_rows(
+        home,
+        "alpha",
+        events=[
+            ("t1", "created", 1_700_000_050, json.dumps({"status": "queued"}), None),
+            ("t1", "claimed", 1_700_000_010, json.dumps({"by": "alice"}), None),
+            ("t1", "heartbeat", 1_700_000_080, None, None),
+        ],
+    )
+    _, events, _ = _call(cfg, "fleet_task_events", {"board": "alpha", "task_id": "t1"}, tmp_path)
+    assert [row["created_at"] for row in events["value"]["events"]] == [
+        1_700_000_080,
+        1_700_000_050,
+        1_700_000_010,
+    ]
+
+
+def test_events_payload_actor_is_an_allowlisted_hint(home: Home, tmp_path: Path) -> None:
+    """payload.actor is documented as the first actor hint, so the allowlist must carry it."""
+    _kanban(home, "alpha", [_task(1)])
+    _child_rows(
+        home,
+        "alpha",
+        events=[
+            (
+                "t1",
+                "claimed",
+                1_700_001_000,
+                json.dumps({"actor": "dana", "status": "running", "note": "x" * 5000}),
+                None,
+            )
+        ],
+    )
+    cfg = _kanban_cfg(home, ["alpha"])
+    _, payload, _ = _call(cfg, "fleet_task_events", {"board": "alpha", "task_id": "t1"}, tmp_path)
+    row = payload["value"]["events"][0]
+    assert row["actor"] == "dana"
+    assert row["payload"]["actor"] == "dana"
+    assert row["payload"]["status"] == "running"
+    assert "note" not in row["payload"]
+    assert row["payload_omitted"] == 1  # ``note`` withheld, ``actor`` no longer counts
