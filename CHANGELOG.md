@@ -400,6 +400,62 @@ belongs to the entry that changed it; earlier, still-correct counts stay as reco
     `schema/fleetwatch-config.schema.json` document every config section, validated by a
     stdlib-only test.
 
+- **FM-34b — Q1b residual channels closed (evidence paths, heartbeats, comment stats, shared-log ids).**
+  Production QA of the FM-34a gate found four channels that still disclosed a hidden profile
+  by identity or by derived value; each is closed here as a tightening only (no new permission,
+  no new dependency):
+  - **C4 — evidence paths.** Any emitted string carrying a `profiles/<name>/` segment the gate
+    denies is rewritten to `profiles/<redacted>/` at the single tool-boundary redactor (so
+    findings evidence citing `task_workspaces.workspace_path`, internal error strings and any
+    other payload all inherit it), shape preserved and matched casefold. The redactor now also
+    covers every session-shaped payload (`fleet_sessions`, `fleet_session_messages`,
+    `fleet_session_search`, `fleet_session_relations`), whose builders previously returned the
+    `SessionsApi` envelope unredacted, and it recognises a path that ends at a quote, comma,
+    sentence period or end-of-string as well as before `/sub` (prefix-safe: `qa-profile-nxyz`
+    is not rewritten for `qa-profile-nx`). A heartbeat row whose
+    `profile` column is `NULL` but whose `backend_id` names a denied profile is **dropped**, as
+    is a legacy flat `gateway_state.json` platform-map entry naming one — neither is emitted as
+    `profile: unknown`.
+  - **C3 — comment statistics.** A comment whose `author` collapsed to hidden now publishes
+    `chars: null`, `has_body: false` and is excluded from both the comment `total` and the page
+    `count` (the placeholder row stays only so the cursor does not skip it; `count <= total`
+    holds, and the placeholder's `id`/`created_at` and the page's hidden-row count remain
+    observable as a documented residual boundary, never the author, text or length).
+    `fleet_task_detail` with `include_body` collapses a
+    body that names or attributes **only** denied subjects to the exact absent-body shape
+    (`body`/`body_chars: 0`, `has_body: false`, no `body_omitted` marker, no reason clause), so
+    a hidden-but-existing body is indistinguishable from an absent one; a mixed body that also
+    names an allowed profile keeps the ordinary
+    explicit `include_body` behaviour plus `redact_text`.
+  - **C1 — shared-log id shapes.** New `logs.scrub_shared_ids` (boolean, **default `true`**)
+    rewrites bare `t_<8hex>`, `deleg_<8hex>`, `kb_<8hex>`/`task_<8hex>` and
+    `YYYYMMDD_HHMMSS_<8hex>` tokens in host-level (unattributed) log samples to
+    `<id:scrubbed>`, including the anomaly samples that reach `fleet_snapshot`/`fleet_status`.
+    Identifier-boundary matching keeps timestamps, fingerprints, counts and the 64 KiB sample
+    budget byte-identical; logs read inside an allowlisted profile keep their tokens, and
+    `false` restores the previous samples. This closes the accepted-then-closed shared-attribution
+    residual. The on-by-default choice and the final key name deviate from the Rev1 sketch
+    (`logs.scrub_id_like`, default OFF): owner ruling 2026-12-13 approved the stricter default
+    (ON) and the final key name.
+  - **Docs honesty.** `docs/config.md` gains the `logs` section and states plainly that board
+    free text is **not** content-scanned (Plan A: `include_body` is the explicit body
+    permission; mixed bodies keep it; Plan B stays unimplemented), and that
+    `gateway.state.active_agents` / host byte totals are non-attributable but countable deltas
+    remain a documented residual (deliberately not clamped). The stale `fleet_status` comment
+    (non-allowlisted rows are now skipped entirely, not counted) and the `body_chars` → `chars`
+    comment-doc drift are fixed.
+  - **Tests.** Synthetic fixtures plant each channel (denied workspace path, NULL-profile
+    heartbeat, legacy platform row, hidden-authored comment with a sentinel body, denied-only
+    and mixed bodies, shared log line with bare ids); per-channel red→green regressions cover
+    casefold variants, denied-vs-absent equivalence, an empty allowlist, cursor stability and the
+    65,536-byte comment budget, and a sentinel/canary sweep runs across all 17 tools over
+    in-process, HTTP and stdio transports. Reverting any one fix turns at least one test red.
+    The denied-vs-absent worker parity test now pins `tools._now()` to one instant for both
+    calls (and sleeps through a deliberate second boundary) so the envelopes compare strictly,
+    with no excluded fields; positive-control assertions keep `last_claim_age_s` a real
+    computed value rather than a blanked one — a regression that let the CI clock tick 140 →
+    141 between the two calls is now a red test, not a flake.
+
 - **FM-33c — issue forms that ask for sanitized evidence.** `.github/ISSUE_TEMPLATE/` gains a
   bug report and a feature request, both as GitHub issue forms (`name`/`description`/`labels`
   plus typed `body` fields):

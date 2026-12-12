@@ -744,14 +744,16 @@ def build_ops_view(
     gateway = _gateway_view(getattr(node, "gateway", {}) or {}, read_at)
 
     profiles_env_state = _state_of(node.profiles, "profiles")
-    #: FM-31f (DESIGN §5.9): the session-derived DETAIL rows of this view —
+    #: FM-31f (DESIGN §5.9) / Q1b: the session-derived DETAIL rows of this view —
     #: ``profile_activity`` entries and ``agents`` entries — are exposed only for
     #: profiles named in ``sessions.allow_profiles``, the same default-deny allowlist
-    #: the session tools enforce. A non-allowlisted profile is counted, never named,
-    #: reasoned, nor opened: the previous build enumerated every co-tenant's activity
-    #: (and opened every ``state.db`` to compute per-profile agent verdicts) even when
-    #: exactly one profile was allowlisted. The gateway-level profile INVENTORY on the
-    #: fleet_status row (issue #6) is a distinct published contract and stays ungated.
+    #: the session tools enforce. A non-allowlisted profile's row is **skipped
+    #: entirely**: it is neither counted nor named, reasoned nor opened (an earlier
+    #: build counted the row and the previous one enumerated every co-tenant's
+    #: activity, opening every ``state.db`` to compute per-profile agent verdicts,
+    #: even when exactly one profile was allowlisted). The gateway-level profile
+    #: INVENTORY on the fleet_status row (issue #6) is a distinct published contract
+    #: and stays ungated.
     allowed = set(cfg.sessions.allow_profiles)
     profile_rows: list[dict[str, Any]] = []
     for row in _rows_of(node.profiles, "profiles"):

@@ -57,7 +57,7 @@ import hashlib
 import json
 import sqlite3
 import tempfile
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -65,6 +65,7 @@ from typing import Any, Final, Literal
 
 from . import ERROR_STATES, envelope
 from .config import Config, KanbanCfg, ThresholdsCfg, literal_board_slugs
+from .profile_scope import ProfileGate
 from .redact import redact_text
 from .sqlite_ro import read_db
 
@@ -1374,10 +1375,13 @@ def read_task_comments(
             clauses.append("created_at >= ?")
             params.append(since_at)
         where = " WHERE " + " AND ".join(clauses)
-        total = int(
-            read.conn.execute(f"SELECT COUNT(*) FROM task_comments{where}", params).fetchone()[0]
-            or 0
-        )
+        hidden_author = _hidden_author_gate(cfg, board)
+        author_rows = read.conn.execute(
+            f"SELECT author FROM task_comments{where}", params
+        ).fetchall()
+        total = len(author_rows)
+        if hidden_author is not None:
+            total -= sum(1 for author in author_rows if hidden_author(author[0]))
         cursor_obj = read.conn.execute(
             f"SELECT {', '.join(select_parts)} FROM task_comments{where} "
             "ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?",
@@ -1386,13 +1390,15 @@ def read_task_comments(
         names = [description[0] for description in cursor_obj.description or ()]
         raws = cursor_obj.fetchall()
         has_more = len(raws) > page_size
+        records = [dict(zip(names, raw, strict=False)) for raw in raws[:page_size]]
         rows = [
             _comment_summary_row(
-                dict(zip(names, raw, strict=False)),
+                record,
                 include_body=include_body,
                 max_chars=max_chars,
+                hidden=hidden_author is not None and hidden_author(record.get("author")),
             )
-            for raw in raws[:page_size]
+            for record in records
         ]
         revision = _revision(read.conn)
         tier = read.tier
@@ -1487,23 +1493,51 @@ def read_task_events(
     )
 
 
+def _denied_scope(cfg: Config | None, board: BoardRef) -> tuple[ProfileGate, frozenset[str]] | None:
+    """The board's denied-profile names, or ``None`` when the caller scoped nothing.
+
+    ``None`` means "no config, no gating": every existing read keeps its old behaviour
+    instead of silently fail-closing for callers that never opted into scope.
+    """
+    if cfg is None:
+        return None
+    gate = ProfileGate.from_config(cfg)
+    denied = gate.denied_in(board.home)
+    return (gate, denied) if denied else None
+
+
+def _hidden_author_gate(cfg: Config | None, board: BoardRef) -> Callable[[Any], bool] | None:
+    """Predicate telling whether a comment author collapses to hidden (Q1b C3)."""
+    scope = _denied_scope(cfg, board)
+    if scope is None:
+        return None
+    gate, denied = scope
+    return lambda author: gate.names_profile(author, denied)
+
+
 def _comment_summary_row(
-    raw: Mapping[str, Any], *, include_body: bool, max_chars: int
+    raw: Mapping[str, Any], *, include_body: bool, max_chars: int, hidden: bool = False
 ) -> dict[str, Any]:
-    """One comment row: metadata always, a redacted excerpt only when opted in."""
+    """One comment row: metadata always, a redacted excerpt only when opted in.
+
+    A comment whose author collapses to hidden is kept as a row — dropping it would make
+    the page disagree with its own ``offset`` — but its values fail closed: ``chars`` and
+    ``has_body`` are ``None``/``False`` and no body text is ever emitted, because a
+    redacted length still tells the reader how much the hidden author wrote (Q1b C3).
+    """
     body = raw.get("body")
-    text = "" if body is None else redact_text(str(body))
+    text = "" if body is None or hidden else redact_text(str(body))
     clipped = include_body and len(text) > max_chars
     row: dict[str, Any] = {
         "id": raw.get("id"),
         "author": raw.get("author"),
         "created_at": raw.get("created_at"),
-        "chars": len(text),
-        "has_body": bool(text),
+        "chars": None if hidden else len(text),
+        "has_body": False if hidden else bool(text),
     }
     if include_body:
-        row["body"] = None if body is None else (text[:max_chars] if clipped else text)
-        row["body_truncated"] = clipped
+        row["body"] = None if hidden or body is None else (text[:max_chars] if clipped else text)
+        row["body_truncated"] = False if hidden else clipped
     return row
 
 
@@ -2003,6 +2037,7 @@ def read_task_detail(
         board, cfg, tmp_root=tmp_root, action="read task detail", prefer=prefer
     ) as read:
         available = set(_require_schema(read.conn, "tasks", _REQUIRED_SCHEMA["tasks"]))
+        scope = _denied_scope(cfg, board)
         select_parts = [
             name if name in available else f"NULL AS {name}" for name in _TASK_LIST_COLUMNS
         ]
@@ -2030,6 +2065,15 @@ def read_task_detail(
                 row[f"{name}_truncated"] = False
                 continue
             text = redact_text(str(value))
+            if name == "body" and scope is not None and scope[0].names_only_denied(text, scope[1]):
+                # A body whose only named subjects are hidden profiles is unattributable:
+                # even an excerpt or a length would describe hidden work (Q1b C3).  Collapse
+                # it to *exactly* the absent-body shape — same null field, same zero count —
+                # so "hidden body" is not distinguishable from "no body" (no oracle).
+                row[name] = None
+                row[f"{name}_chars"] = 0
+                row[f"{name}_truncated"] = False
+                continue
             row[name] = text[:limit]
             row[f"{name}_chars"] = len(text)
             row[f"{name}_truncated"] = len(text) > limit
@@ -2056,6 +2100,14 @@ def read_task_detail(
             return int(result[0]) if result is not None else None
 
         links_available = {"parent_id", "child_id"} <= tables["task_links"]
+        comment_count = _count("task_comments")
+        if comment_count is not None and scope is not None and "author" in tables["task_comments"]:
+            authors = read.conn.execute(
+                "SELECT author FROM task_comments WHERE task_id = ?", (task_id,)
+            ).fetchall()
+            comment_count -= sum(
+                1 for (author,) in authors if scope[0].names_profile(author, scope[1])
+            )
         parents: list[str] = []
         children: list[str] = []
         parents_total = children_total = 0
@@ -2072,7 +2124,7 @@ def read_task_detail(
             links_available=links_available,
             parents_total=parents_total,
             children_total=children_total,
-            comment_count=_count("task_comments"),
+            comment_count=comment_count,
             event_count=_count("task_events"),
             revision=_revision(read.conn),
             tier=read.tier,

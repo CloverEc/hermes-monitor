@@ -26,7 +26,7 @@ import functools
 import json
 import re
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from pathlib import Path
 from typing import Any, Final
 
@@ -142,9 +142,15 @@ def _now(read_at: int | None = None) -> int:
 
 
 class _BoundaryRedactor:
-    """Built-in redaction plus ``redaction.extra_patterns`` from the config."""
+    """Built-in redaction, path scrubbing, and ``redaction.extra_patterns``.
 
-    def __init__(self, patterns: Sequence[str] = ()) -> None:
+    Q1b C4: every string a tool emits also passes :meth:`ProfileGate.scrub_paths`, so a
+    ``profiles/<denied>/`` segment becomes ``profiles/<redacted>/`` no matter which
+    collector produced it (findings evidence, worktree rows, error text, …).  One hook at
+    the serialization boundary is what makes the sweep 17-tools-wide instead of per-field.
+    """
+
+    def __init__(self, patterns: Sequence[str] = (), denied: Iterable[str] = ()) -> None:
         compiled: list[re.Pattern[str]] = []
         for pattern in patterns:
             try:
@@ -153,12 +159,25 @@ class _BoundaryRedactor:
                 # Bad patterns are a config defect; they must never disable the built-ins.
                 continue
         self._patterns = compiled
+        self._gate = ProfileGate()
+        self._denied = tuple(name for name in denied if isinstance(name, str) and name)
 
     def __call__(self, obj: Any) -> Any:
         out = redact_obj(obj)
+        if self._denied:
+            out = self._scrub(out)
         if not self._patterns:
             return out
         return _apply(out, self._patterns)
+
+    def _scrub(self, obj: Any) -> Any:
+        if isinstance(obj, str):
+            return self._gate.scrub_paths(obj, self._denied)
+        if isinstance(obj, dict):
+            return {key: self._scrub(value) for key, value in obj.items()}
+        if isinstance(obj, (list, tuple)):
+            return [self._scrub(item) for item in obj]
+        return obj
 
 
 def _apply(obj: Any, patterns: Sequence[re.Pattern[str]]) -> Any:
@@ -175,7 +194,7 @@ def _apply(obj: Any, patterns: Sequence[re.Pattern[str]]) -> Any:
 
 
 def _redactor(cfg: Config) -> _BoundaryRedactor:
-    return _BoundaryRedactor(cfg.redaction.extra_patterns)
+    return _BoundaryRedactor(cfg.redaction.extra_patterns, _denied_profiles(cfg))
 
 
 def _denied_profiles(cfg: Config) -> frozenset[str]:
@@ -200,10 +219,11 @@ def _board_value(cfg: Config, value: Any) -> Any:
     what makes the two answers indistinguishable (F1).
     """
     gate = ProfileGate.from_config(cfg)
-    collapsed = gate.collapse_board_fields(value, _denied_profiles(cfg))
+    denied = _denied_profiles(cfg)
+    collapsed = gate.collapse_board_fields(value, denied)
     if isinstance(collapsed, dict) and isinstance(value, dict) and "filters" in value:
         collapsed["filters"] = value["filters"]
-    return _redactor(cfg)(collapsed)
+    return _BoundaryRedactor(cfg.redaction.extra_patterns, denied)(collapsed)
 
 
 def guard_internal_errors(fn: Callable[..., Any], cfg: Config) -> Callable[..., Any]:
@@ -614,14 +634,19 @@ def sessions_list_document(
     api, reason = _sessions_api(cfg, node)
     if api is None:
         return _refused("fleet.sessions", reason or "no home")
-    return api.list(
-        profile,
-        limit=limit,
-        cursor=cursor,
-        order=order,
-        since=since,
-        until=until,
-        include_archived=include_archived,
+    # C4 runs at the tool boundary for *every* session-shaped payload — the builders hand
+    # back ``api.*()`` envelopes unredacted otherwise, so a denied ``profiles/<name>/``
+    # path inside an allowed profile's title/message would leak verbatim.
+    return _redactor(cfg)(
+        api.list(
+            profile,
+            limit=limit,
+            cursor=cursor,
+            order=order,
+            since=since,
+            until=until,
+            include_archived=include_archived,
+        )
     )
 
 
@@ -643,18 +668,20 @@ def session_messages_document(
     api, reason = _sessions_api(cfg)
     if api is None:
         return _refused("fleet.session.messages", reason or "no home")
-    return api.messages(
-        profile,
-        session,
-        limit=limit,
-        cursor=cursor,
-        order=order,
-        role=role,
-        since=since,
-        until=until,
-        tools=tools,
-        max_chars=max_chars,
-        include_inactive=include_inactive,
+    return _redactor(cfg)(
+        api.messages(
+            profile,
+            session,
+            limit=limit,
+            cursor=cursor,
+            order=order,
+            role=role,
+            since=since,
+            until=until,
+            tools=tools,
+            max_chars=max_chars,
+            include_inactive=include_inactive,
+        )
     )
 
 
@@ -678,19 +705,21 @@ def session_search_document(
     api, reason = _sessions_api(cfg, node)
     if api is None:
         return _refused("fleet.session.search", reason or "no home")
-    return api.search(
-        profile,
-        query,
-        limit=limit,
-        cursor=cursor,
-        order=order,
-        session=session,
-        role=role,
-        since=since,
-        until=until,
-        tools=tools,
-        max_chars=max_chars,
-        include_inactive=include_inactive,
+    return _redactor(cfg)(
+        api.search(
+            profile,
+            query,
+            limit=limit,
+            cursor=cursor,
+            order=order,
+            session=session,
+            role=role,
+            since=since,
+            until=until,
+            tools=tools,
+            max_chars=max_chars,
+            include_inactive=include_inactive,
+        )
     )
 
 
@@ -698,7 +727,7 @@ def session_relations_document(cfg: Config, profile: str, session: str) -> dict[
     api, reason = _sessions_api(cfg)
     if api is None:
         return _refused("fleet.session.relations", reason or "no home")
-    return api.relations(profile, session)
+    return _redactor(cfg)(api.relations(profile, session))
 
 
 # --- usage / agent inventory ---------------------------------------------------------
@@ -1310,7 +1339,6 @@ def kanban_task_detail_document(
         "comment_count": detail.comment_count,
         "event_count": detail.event_count,
         "body_budget_chars": TASK_DETAIL_BODY_CHARS,
-        "body_omitted": False,
         "revision": detail.revision,
         "tier": detail.tier,
     }
@@ -1713,7 +1741,11 @@ def kanban_task_comments_document(
         # caller loses are the ones it chooses not to page to. ``oversized_skipped`` is the
         # one exception: a row that *alone* exceeds the guard can never be delivered at any
         # offset, so it is skipped (and reported by id) instead of stalling the walk.
-        value["count"] = delivered
+        #
+        # ``count`` is the number of *visible* rows.  A hidden-authored comment keeps a
+        # placeholder row (``chars is None``) only so the cursor advances; counting it would
+        # publish how many hidden rows share this page, so ``count <= total`` holds.
+        value["count"] = sum(1 for row in rows if row.get("chars") is not None)
         value["oversized_skipped"] = len(skipped)
         value["skipped"] = skipped
         value["dropped"] = fetched - delivered - len(skipped)

@@ -326,6 +326,18 @@
         }
       }
     },
+    "logs": {
+      "type": "object",
+      "description": "Shared-log sampling policy (Q1b C1).",
+      "additionalProperties": false,
+      "properties": {
+        "scrub_shared_ids": {
+          "type": "boolean",
+          "description": "Rewrite bare session/goal/task id tokens in SHARED root-log samples to <id:scrubbed>. Profile logs, already allowlisted, keep ids verbatim. Default true.",
+          "default": true
+        }
+      }
+    },
     "sessions": {
       "type": "object",
       "description": "Session-history read scope and budgets (DESIGN \u00a75.9).",
