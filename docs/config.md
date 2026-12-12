@@ -189,6 +189,22 @@ label — RSA/EC/DSA/ENCRYPTED/OPENSSH/plain) becomes `[REDACTED:PEM]`. An unter
 block is masked to the end of the string (fail-closed), so truncated evidence cannot leak
 key material.
 
+## `logs` (shared log sampling, Q1b)
+
+| key | type | default | meaning |
+| --- | --- | --- | --- |
+| `logs.scrub_shared_ids` | boolean | `true` | Rewrite bare session/goal id tokens in **shared** log samples to `<id:scrubbed>`. |
+
+The shared (root) log directory is host-level: its lines are sampled into anomaly groups
+that reach `fleet_snapshot` / `fleet_status` without a profile attribution. The token
+grammar is deliberately small — `t_<8hex>`, `deleg_<8hex>`, `kb_<8hex>` / `task_<8hex>`,
+and `YYYYMMDD_HHMMSS_<8hex>` session ids, matched only at identifier boundaries — so
+timestamps, fingerprints, counts and the 64 KiB sample budget do not move. Logs read
+*inside* an allowlisted profile keep their tokens (that prose belongs to the profile the
+client is allowed to read). Set the key to `false` to restore the previous, unscrubbed
+samples; the residual this closes was the accepted-then-closed shared-attribution channel
+from Q1b (FM-34b), not a new permission.
+
 ## `sessions` (session history, DESIGN §5.9)
 
 | key | type | default | meaning |
@@ -263,6 +279,22 @@ counts, hidden-counts, aggregate deltas, error codes, evidence paths or related 
   `profile` and the `created_by`/`updated_by`/`task_assignee` columns become `null` when they
   name an unlisted profile — the exact shape of `unassigned`, with `profile_known: false` and
   no placeholder, flag or count.
+- **Derived values fail closed too (Q1b).** A comment row whose `author` collapsed to hidden
+  keeps its identity fields but publishes `chars: null` and `has_body: false`, and is excluded
+  from the comment `total`: length and existence are content-derived and would otherwise be an
+  oracle. `fleet_task_detail` with `include_body` likewise omits a body whose text names or
+  attributes **only** hidden subjects (`body`, `body_chars` null, `has_body: false`,
+  `body_omitted: true`); a mixed body that also names an allowed profile keeps the ordinary
+  explicit `include_body` behaviour.
+- **Evidence paths are placeholdered (Q1b).** Any emitted string carrying a
+  `profiles/<name>/` segment whose name the gate denies is rewritten to
+  `profiles/<redacted>/` at the tool boundary — findings evidence, error strings and every
+  other payload — with the rest of the path preserved. A *bare* hidden name that is not a
+  path segment is free text and is not rewritten.
+- **Unattributable gateway rows are dropped (Q1b).** A heartbeat row with a `NULL` profile
+  column whose `backend_id` casefold-mentions a denied profile, and a legacy flat
+  `gateway_state.json` platform-map entry whose key or entry names one, are omitted entirely
+  — never emitted as `profile: unknown`.
 - **Removed fields.** The legacy `profile_activity_hidden` and `profile_activity_note`
   hidden-count fields are gone: a count of withheld profiles is itself an oracle.
 - **Auditable.** `config_echo.sessions.allow_profiles` publishes the effective list, so the
@@ -276,14 +308,29 @@ counts, hidden-counts, aggregate deltas, error codes, evidence paths or related 
   toward the filesystem-wide `other_bytes`/`total_bytes` disk walk (host disk totals describe
   the filesystem). The per-file `state_db_bytes`/`state_db_wal_bytes` fields are `None` in
   that case, and no per-profile breakdown is produced.
+- **Aggregate deltas remain a documented residual (C5).** `gateway.state.active_agents` and
+  the byte totals are non-attributable but *countable*: comparing two snapshots can reveal
+  that some hidden activity happened (one agent more, some bytes more) without naming it.
+  This is accepted and documented rather than clamped — clamping would make the host figures
+  lie — and is a known residual of the Q1 series.
 - **A home is a trust root (residual).** A `homes:` entry that points directly at a profile
   directory is read as that profile, so configuring such a home is equivalent to allowlisting
   it. The allowlist scopes the profiles *within* a trusted home; it does not defend a home you
   chose to point at a specific profile directory.
-- **Free text is not scanned (pending owner ruling).** If an allowlisted board's task or
-  comment text literally spells a hidden profile name, that prose is board content and is
-  returned unchanged. This is the one known residual channel; scanning it is a separate
-  decision.
+- **Free text is not content-scanned (accepted residual, Plan A).** Board prose — task titles,
+  task bodies, comment bodies, event summaries — is **not** scanned for hidden names. If an
+  allowlisted board's text literally spells a hidden profile, that prose is returned as board
+  content: `include_body` (or `kanban.include_comment_body`) is the *explicit* permission for
+  that body text, and mixed bodies keep it. Such prose may therefore carry arbitrary
+  non-allowlisted information, including names, ids and secrets that happen to live in it.
+  Content-scanning board text (the rejected "Plan B") stays unimplemented: it cannot be done
+  without guessing which words are identifiers, and it would silently rewrite customer data.
+  The one narrowing applied on top is fail-closed: a body that names *only* denied subjects is
+  unattributable and is omitted (see "Derived values fail closed").
+- **Shared log samples scrub id shapes (Q1b).** Root/shared log samples are host-level and
+  carry no profile attribution, so bare session/goal-shaped tokens are rewritten to
+  `<id:scrubbed>` by default (`logs.scrub_shared_ids`). Logs read inside an allowlisted
+  profile keep their tokens. See the `logs` section above.
 
 ## `kanban` (dedicated kanban read API, DESIGN §6.7)
 
@@ -293,7 +340,7 @@ still decides which boards exist for them, and an empty list means no board is r
 | key | type | default | meaning |
 | --- | --- | --- | --- |
 | `kanban.enabled` | boolean | `true` | Feature switch for the dedicated kanban read tools (M3.2). `true` ships them advertised; `false` makes every kanban call answer `unknown`/`E_KANBAN_DISABLED` instead of hiding the tool. Board visibility is always `boards.include`. |
-| `kanban.include_comment_body` | boolean | `false` | Whether comment listing returns body text when the call does not say otherwise. Off by default: comment rows carry `body_chars` and `has_body` but no `body`. An explicit `include_body` argument overrides this per call. |
+| `kanban.include_comment_body` | boolean | `false` | Whether comment listing returns body text when the call does not say otherwise. Off by default: comment rows carry `chars` and `has_body` but no `body`. An explicit `include_body` argument overrides this per call. |
 | `kanban.comment_page_limit` | integer (`>= 1`) | `20` | Default page size for comment listing (the generic page default is 50). An explicit `limit` argument is honoured (up to the hard 500 cap); the body budget still applies. Values above 500 are clamped for the default page size. |
 | `kanban.comment_body_budget_bytes` | integer (`>= 1`) | `32768` | Per-call ceiling on the total returned comment body characters (after redaction and `max_comment_chars` clipping) when bodies are requested. On exhaustion the rest of the page is omitted, `has_more` stays true, `next_cursor` anchors the last delivered row and `truncated_reason` contains `body_bytes`. It does **not** need to be at least `max_comment_chars`: one body larger than the whole budget is returned whole (never partially) so pagination always advances. Values above `1048576` (1 MiB) are clamped down at load time; the clamp is silent and only shrinks. |
 | `kanban.max_comment_chars` | integer (`>= 1`) | `4000` | Per-comment cap (and task title/body cap) after redaction. A clipped body keeps its post-redaction original length in `body_chars` and sets `body_truncated`. |
