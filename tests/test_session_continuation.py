@@ -14,6 +14,7 @@ from __future__ import annotations
 import hashlib
 import json
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -432,6 +433,26 @@ def test_msg10d_short_token_prefix_is_rejected_and_full_mismatch_is_stale(
     assert stale["state"] == "stale"
     fresh = _call(tmp_path, cfg, message=mid, content_token=full)
     assert fresh["code"] is None
+
+
+@pytest.mark.parametrize(
+    ("param", "value"),
+    [("role", "user"), ("since", 1), ("until", 2), ("limit", 2), ("max_chars", 10)],
+)
+def test_msg13_row_page_arguments_are_rejected_with_message(
+    tmp_path, home: Home, cfg: SessionsCfg, monkeypatch, param: str, value: Any
+) -> None:
+    """F9: continuation is fail-closed on row-page arguments, before any DB open."""
+
+    def bomb(*_args, **_kwargs):
+        raise AssertionError("database opened before continuation argument validation")
+
+    monkeypatch.setattr(sessions, "_open_state", bomb)
+    env = _call(tmp_path, cfg, message=1, **{param: value})
+    assert env["code"] == "E_PARSE", param
+    assert env["state"] == "unknown", param
+    assert env["value"] is None, param
+    assert param in env["reason"], param
 
 
 def test_msg10b_huge_content_limit_clamps_instead_of_erroring(

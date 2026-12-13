@@ -1,6 +1,6 @@
 {
   "name": "fleet_session_messages",
-  "description": "Bounded message page for one session; tool-role bodies and other sensitive columns stay withheld unless explicitly selected. Supply message (with optional content_offset/content_limit/content_token) to retrieve that one stored message body as redacted, byte-budgeted chunks: the full stored range, not the original Telegram-sent text.",
+  "description": "Bounded message page for one session; tool-role bodies and other sensitive columns stay withheld unless explicitly selected. Supply message (with optional content_offset/content_limit/content_token) to retrieve that one stored message body as redacted, byte-budgeted chunks: the full stored range, not the original Telegram-sent text. Continuation is fail-closed: role, since, until, limit and max_chars are rejected as E_PARSE before any database is opened, never silently ignored.",
   "inputSchema": {
     "type": "object",
     "properties": {
@@ -56,7 +56,7 @@
       "message": {
         "type": "integer",
         "minimum": 1,
-        "description": "Message id from this session's page. Switches the call to content continuation for that one stored message; omit for the unchanged default listing."
+        "description": "Message id from this session's page. Switches the call to content continuation for that one stored message; omit for the unchanged default listing. With message, role/since/until/limit/max_chars are rejected as E_PARSE."
       },
       "content_offset": {
         "type": "integer",

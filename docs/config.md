@@ -234,6 +234,11 @@ unchanged default listing, byte for byte.
   requested `profile`+`session`; any other id — nonexistent, another session, another
   profile, or a profile outside `sessions.allow_profiles` — returns the same
   `E_NOT_FOUND` shape and never a `content_token`.
+- Continuation is **fail-closed on row-page arguments**: `role`, `since`, `until`,
+  `limit` and `max_chars` cannot be combined with `message` and are rejected with
+  `E_PARSE` before any database is opened — never silently ignored. Content paging uses
+  `content_offset`/`content_limit`, not `limit`; the only per-request size knob is
+  `content_limit`.
 - `content_offset` is a **code-point** offset into the *redacted* text, not the raw row:
   the whole stored body is redacted before the first slice, so a credential or path that
   straddles a chunk boundary is masked in the string that gets split. `content_limit`

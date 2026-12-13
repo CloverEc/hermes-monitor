@@ -384,7 +384,9 @@ def session_messages(
     Supplying ``message`` switches to FM-44 content continuation for that single stored
     message: the stored body is redacted in full and then sliced at code-point offsets,
     so the whole stored range is retrievable in per-chunk pieces. Without ``message``
-    the response is the unchanged default listing, byte for byte.
+    the response is the unchanged default listing, byte for byte. Continuation never
+    applies row filters: ``role``, ``since``, ``until``, ``limit`` and ``max_chars``
+    are rejected before the database is opened rather than silently ignored.
     """
     signal = SIGNALS["messages"]
     conf = cfg or SessionsCfg()
@@ -398,6 +400,27 @@ def session_messages(
         selectors = _tool_selectors(tools, include_tool_results)
         cap = _char_cap(conf, max_chars)
         continuation = _content_request(conf, message, content_offset, content_limit, content_token)
+        if continuation is not None:
+            # Fail closed: continuation is a single-body read, so row-page arguments are
+            # ambiguous rather than merely redundant. Rejecting them here keeps the
+            # decision before any database is opened, instead of silently ignoring a
+            # filter the caller believed had been applied (review F9).
+            conflicts = [
+                name
+                for name, value in (
+                    ("role", role),
+                    ("since", since),
+                    ("until", until),
+                    ("limit", limit),
+                    ("max_chars", max_chars),
+                )
+                if value is not None
+            ]
+            if conflicts:
+                raise _BadRequest(
+                    "content continuation does not page or filter rows; "
+                    f"{', '.join(conflicts)} cannot be combined with message"
+                )
         if continuation is not None and cursor is not None:
             raise _BadRequest("cursor pages rows; use content_offset to continue a message body")
         norm_role = _optional_role(role)
