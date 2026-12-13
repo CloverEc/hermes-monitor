@@ -26,6 +26,10 @@ MCP_DOC_TOOLS = (
     "fleet_findings",
 )
 
+#: FM-35 self-identity tool. Server-scoped like the whole-document tools — it reads the running
+#: process, not the fleet — and therefore also takes no parameters at all.
+IDENTITY_TOOLS = ("fleet_info",)
+
 #: M3a session-history tools (DESIGN §5.9). They are profile-scoped rather than
 #: node/board-scoped, so they declare their own required parameters.
 SESSION_TOOLS = (
@@ -65,6 +69,18 @@ KANBAN_TOOLS = (
 )
 
 
+#: Every published tool descriptor, in one tuple for the schema sweeps below.
+ALL_TOOLS = (
+    TOOLS
+    + SESSION_TOOLS
+    + USAGE_TOOLS
+    + PROVIDER_TOOLS
+    + KANBAN_TOOLS
+    + MCP_DOC_TOOLS
+    + IDENTITY_TOOLS
+)
+
+
 def _load(name: str) -> dict:
     return json.loads((SCHEMA_DIR / f"{name}.json").read_text(encoding="utf-8"))
 
@@ -81,6 +97,7 @@ def test_exactly_the_tool_list_exists() -> None:
         | set(PROVIDER_TOOLS)
         | set(KANBAN_TOOLS)
         | set(MCP_DOC_TOOLS)
+        | set(IDENTITY_TOOLS)
         | {CONFIG_SCHEMA}
     )
 
@@ -89,9 +106,7 @@ def test_envelope_schema_exists() -> None:
     assert (SCHEMA_DIR / "core" / "envelope.schema.json").is_file()
 
 
-@pytest.mark.parametrize(
-    "name", TOOLS + SESSION_TOOLS + USAGE_TOOLS + PROVIDER_TOOLS + KANBAN_TOOLS + MCP_DOC_TOOLS
-)
+@pytest.mark.parametrize("name", ALL_TOOLS)
 def test_tool_schema_parses(name: str) -> None:
     doc = _load(name)
     assert doc["name"] == name
@@ -117,16 +132,12 @@ def test_status_schema_declares_only_what_it_honours() -> None:
     assert set(props) == {"node", "board", "limit"}
 
 
-@pytest.mark.parametrize(
-    "name", TOOLS + SESSION_TOOLS + USAGE_TOOLS + PROVIDER_TOOLS + KANBAN_TOOLS + MCP_DOC_TOOLS
-)
+@pytest.mark.parametrize("name", ALL_TOOLS)
 def test_tool_output_schema_refs_envelope(name: str) -> None:
     assert _load(name)["outputSchema"] == {"$ref": "core/envelope.schema.json"}
 
 
-@pytest.mark.parametrize(
-    "name", TOOLS + SESSION_TOOLS + USAGE_TOOLS + PROVIDER_TOOLS + KANBAN_TOOLS + MCP_DOC_TOOLS
-)
+@pytest.mark.parametrize("name", ALL_TOOLS)
 def test_tool_payload_keys_documented(name: str) -> None:
     doc = _load(name)
     assert doc["x-payload-keys"]

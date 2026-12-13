@@ -49,9 +49,11 @@ DETERMINISTIC_ENV: Final = {"LC_ALL": "C", "LANG": "C"}
 #: only here; this tuple proves *what* may be spawned, evaluated on every call.
 ALLOWED_EXECUTABLES: Final[frozenset[str]] = frozenset({"ps", "git", "sysctl"})
 
-#: ``git`` may only run read-only plumbing: ``worktree list`` and ``rev-parse``.
+#: ``git`` may only run read-only plumbing: ``worktree list``, ``rev-parse`` and
+#: ``status --porcelain`` (FM-35: the import-time dirty flag; ``status`` without
+#: ``--porcelain`` stays refused, and ``status`` can never write).
 ALLOWED_GIT_SUBCOMMANDS: Final[frozenset[tuple[str, ...]]] = frozenset(
-    {("worktree", "list"), ("rev-parse",)}
+    {("worktree", "list"), ("rev-parse",), ("status", "--porcelain")}
 )
 
 #: ``sysctl`` is read-only: only ``-n`` plus one of these host-memory keys (§5.6 M2b).

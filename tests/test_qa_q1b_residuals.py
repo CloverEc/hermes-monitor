@@ -480,7 +480,7 @@ def test_scrub_flag_false_restores_shared_ids(home: Path) -> None:
         assert token in shared_text
 
 
-# --- cross-tool sweeps: 17 tools x in-process / HTTP / stdio ---------------------------
+# --- cross-tool sweeps: 18 tools x in-process / HTTP / stdio ---------------------------
 
 
 def test_every_tool_hides_q1b_channels_in_process(cfg: Config, tmp_path: Path) -> None:
@@ -488,6 +488,7 @@ def test_every_tool_hides_q1b_channels_in_process(cfg: Config, tmp_path: Path) -
         "fleet_snapshot",
         "fleet_findings",
         "fleet_status",
+        "fleet_info",
         "fleet_sessions",
         "fleet_session_messages",
         "fleet_session_search",

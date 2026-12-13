@@ -215,6 +215,7 @@ python -m hermes_fleetwatch.mcp_server --stdio --homes ~/.hermes   # same server
 | `fleet_snapshot` | one fleet document: nodes, gateway, profiles, goals, loops, cron, resources, findings |
 | `fleet_findings` | detection verdicts (`firing` / `insufficient_evidence` / `healthy`) |
 | `fleet_status` | the compact status summary the CLI prints |
+| `fleet_info` | the running FleetWatch process's *own* identity — distribution version, build kind, the commit captured once at import, the import instant, and a minimal tool fingerprint; separate from the gateway version/commit `fleet_status` reports, and never a guessed commit ([contract](docs/config.md#fleet_info-server-self-identification-fm-35)) |
 | `fleet_sessions` | paginated session list for one allow-listed profile |
 | `fleet_session_messages` | one session's messages (role/date filters, capped bodies) |
 | `fleet_session_search` | keyword search inside one session or one profile |

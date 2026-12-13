@@ -390,3 +390,28 @@ The dedicated kanban API resolves **literal** board slugs only. `boards.include`
 used by that API must match `[a-z0-9][a-z0-9._-]{0,63}`; fnmatch patterns, absolute
 paths and `..` are rejected with a `ConfigError` (the snapshot reader keeps fnmatch
 semantics, but a glob cannot name one database to page through).
+
+## `fleet_info` (server self-identification, FM-35)
+
+`fleet_info` takes no configuration and no arguments: it reports what the running process already
+knows about itself. Nothing here is settable, and nothing in this section changes what any other
+tool discloses.
+
+| Field | Meaning |
+| --- | --- |
+| `fleetwatch_version` / `version_source` | The version of the imported `hermes-fleetwatch` distribution (`metadata`), or the package's static version (`static`), or `null` with `version_source: null`. |
+| `build_kind` / `build_reason` | `git`, `wheel`, `frozen` (a `sys._MEIPASS` bundle) or `unknown`, with a short reason that never contains a path. |
+| `commit_sha` / `dirty` | The commit and working-tree state **captured once at import** from the git tree the package lives in; `null` when there is no git tree (a wheel or frozen bundle reports no commit rather than a guessed SHA). A `git checkout` after start-up never changes them. |
+| `started_at_epoch` / `started_at_iso` | The process/import instant in UTC, never the call time; always at or before the envelope's `read_at`, identical across calls and different after a restart. |
+| `tool_count` / `tools_sha256` / `tools_schema_version` | A minimal fingerprint of the advertised tool set: the count, a SHA-256 over the sorted names and the envelope schema version. No schemas are embedded. |
+
+This is **not** the gateway identity. `fleet_status` and `fleet_snapshot` report the monitored
+gateway's `code_version`/`code_sha` from `gateway_state.json`; `fleet_info` reports the observer,
+so a drifted monitor cannot be mistaken for a drifted gateway. The tool is server-scoped, which is
+why it stays outside the profile/board permission gate: "denied" and "absent" remain
+indistinguishable there, and the other tools' allow-gating is untouched.
+
+When neither a version nor a recognised build kind can be observed, the document is `unknown` with
+`E_VERSION_UNAVAILABLE` and the reason is repeated in `build_reason`; every unobservable fact is
+`null`, never fabricated. The response is a handful of scalars, well under 2 KB, and carries no
+absolute path, user name, profile/board name or credential (asserted in `tests/test_fleet_info.py`).

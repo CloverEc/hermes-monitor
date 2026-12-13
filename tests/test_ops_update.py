@@ -74,6 +74,7 @@ TOOLS = [
     "fleet_task_comments",
     "fleet_task_events",
     "fleet_workers",
+    "fleet_info",
 ]
 
 argv = sys.argv[1:]
