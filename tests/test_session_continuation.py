@@ -1,0 +1,589 @@
+"""FM-44: content continuation retrieval for ``fleet_session_messages`` (DESIGN §5.9 rule 7).
+
+Every fixture here is synthetic. The fixtures build the same throw-away ``state.db`` the
+M3a session tests use (``tests.test_sessions.Home``), never a live Hermes database.
+
+The matrix mirrors QA MSG-01..12 plus the boundary cases the contract calls out. Test
+names say "stored range" on purpose: this feature returns the full *stored* body in
+chunks, which is not the same claim as recovering the original Telegram-sent message
+(sent-vs-stored differences are out of scope and nothing here asserts them).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+
+import pytest
+
+import hermes_fleetwatch
+from hermes_fleetwatch.core import sessions
+from hermes_fleetwatch.core.config import SessionsCfg
+from hermes_fleetwatch.core.redact import REDACTED
+from hermes_fleetwatch.core.sessions import session_messages
+from tests.test_sessions import BASE, Home
+
+READ_AT = 1_767_000_500
+
+
+# --- fixtures -----------------------------------------------------------------------
+
+
+@pytest.fixture()
+def home(tmp_path) -> Home:
+    holder = Home(tmp_path / "home")
+    con = holder.build()
+    holder.add_session(con, "s1", started=BASE, last=BASE + 10, title="alpha")
+    return holder
+
+
+@pytest.fixture(autouse=True)
+def _bind_home(home: Home) -> None:
+    _ACTIVE["home"] = home
+
+
+_ACTIVE: dict[str, Home] = {}
+
+
+@pytest.fixture()
+def cfg() -> SessionsCfg:
+    return SessionsCfg(allow_profiles=("alpha",))
+
+
+def _msg(home: Home, body: str | None, *, session: str = "s1", role: str = "user", **kw) -> int:
+    con = home.con
+    return home.add_message(con, session, role, body, ts=BASE + 1, **kw)
+
+
+def _call(tmp_path, cfg: SessionsCfg, *, home: Home | None = None, **kw):
+    base = {
+        "home": (home if home is not None else _ACTIVE["home"]).root,
+        "cfg": cfg,
+        "tmp_root": str(tmp_path / "tmp"),
+        "read_at": READ_AT,
+        "profile": "alpha",
+        "session": "s1",
+    }
+    base.update(kw)
+    return session_messages(**base)
+
+
+def _token(raw: str) -> str:
+    return hashlib.sha256(raw.encode("utf-8", "surrogatepass")).hexdigest()[:16]
+
+
+def _collect(tmp_path, cfg: SessionsCfg, message: int, **kw) -> tuple[str, dict]:
+    """Drain the whole stored range, asserting the pagination invariants on every step."""
+    pieces: list[str] = []
+    token = None
+    offset = 0
+    for _ in range(200):
+        env = _call(
+            tmp_path,
+            cfg,
+            message=message,
+            content_offset=offset,
+            content_token=token,
+            **kw,
+        )
+        assert env["state"] == "ok", env
+        value = env["value"]
+        assert value["has_more_content"] is (value["next_content_offset"] is not None)
+        assert value["content_complete"] is (not value["has_more_content"])
+        assert value["content_offset"] == offset
+        pieces.append(value["content_chunk"])
+        if not value["has_more_content"]:
+            return "".join(pieces), env
+        assert value["next_content_offset"] > offset
+        offset = value["next_content_offset"]
+        token = value["content_token"]
+    raise AssertionError("content continuation did not terminate")
+
+
+# --- MSG-01/02/03: ordinary sizes ----------------------------------------------------
+
+
+def test_msg01_short_body_is_one_complete_chunk(tmp_path, home: Home, cfg: SessionsCfg) -> None:
+    body = "a" * 1000
+    mid = _msg(home, body)
+    env = _call(tmp_path, cfg, message=mid)
+    assert env["state"] == "ok"
+    value = env["value"]
+    assert value["content_chunk"] == body
+    assert value["content_complete"] is True
+    assert value["has_more_content"] is False
+    assert value["next_content_offset"] is None
+    assert value["content_chars"] == 1000
+    assert value["content_total_chars"] == 1000
+    assert value["content_token"] == _token(body)
+    assert len(value["content_token"]) == 16
+    assert value["message"]["id"] == mid
+    assert value["message"]["content"] is None
+    assert value["message"]["content_withheld"] is False
+    assert value["units"]["offset_unit"] == "utf-8-codepoint"
+    assert value["units"]["offsets_into"] == "redacted_releasable_text"
+    assert value["units"]["chunk_cap_chars"] == 4000
+    assert value["units"]["response_budget_bytes"] == 65536
+
+
+def test_msg02_body_under_cap_is_a_single_chunk(tmp_path, home: Home, cfg: SessionsCfg) -> None:
+    body = "b" * 2500
+    mid = _msg(home, body)
+    env = _call(tmp_path, cfg, message=mid)
+    value = env["value"]
+    assert value["content_chunk"] == body
+    assert value["content_limit"] == 4000
+    assert value["has_more_content"] is False
+
+
+def test_msg03_9500_char_body_pages_without_gaps_or_duplication(
+    tmp_path, home: Home, cfg: SessionsCfg
+) -> None:
+    body = "".join(f"{i:04d}" for i in range(0, 2375))  # exactly 9500 chars
+    assert len(body) == 9500
+    mid = _msg(home, body)
+    joined, last = _collect(tmp_path, cfg, mid)
+    assert joined == body  # zero duplication, zero gap, exact redacted text
+    assert last["value"]["content_chars"] <= 4000
+    assert last["value"]["next_content_offset"] is None
+    # At least three chunks at the 4000 cap.
+    seen = 0
+    offset = 0
+    for _ in range(5):
+        env = _call(tmp_path, cfg, message=mid, content_offset=offset)
+        seen += 1
+        if not env["value"]["has_more_content"]:
+            break
+        offset = env["value"]["next_content_offset"]
+    assert seen >= 3
+
+
+# --- MSG-04: code-point offsets ------------------------------------------------------
+
+
+def test_msg04_japanese_emoji_markdown_offsets_are_code_points(
+    tmp_path, home: Home, cfg: SessionsCfg
+) -> None:
+    body = "# 見出し\n\nこんにちは 😀🚀 **bold**\n\n- 項目1\n- 項目2\n\n`code` \U0001f9ea tail"
+    mid = _msg(home, body)
+    # Astral-plane characters are one code point each; a UTF-16 or byte model would
+    # mis-slice here and produce lone surrogates or mangled emoji.
+    assert len(body) < len(body.encode("utf-8"))
+    joined, last = _collect(tmp_path, cfg, mid, content_limit=3)
+    assert joined == body
+    assert last["value"]["content_total_chars"] == len(body)
+
+
+def test_msg04b_every_chunk_round_trips_as_utf8(tmp_path, home: Home, cfg: SessionsCfg) -> None:
+    body = "😀" * 40 + "あ" * 40
+    mid = _msg(home, body)
+    offset = 0
+    while True:
+        env = _call(tmp_path, cfg, message=mid, content_offset=offset, content_limit=7)
+        chunk = env["value"]["content_chunk"]
+        # A code-point slice of valid text is always encodable: no split surrogate.
+        assert chunk.encode("utf-8").decode("utf-8") == chunk
+        if not env["value"]["has_more_content"]:
+            break
+        offset = env["value"]["next_content_offset"]
+    joined, _ = _collect(tmp_path, cfg, mid, content_limit=7)
+    assert joined == body
+
+
+# --- MSG-05: revision change ---------------------------------------------------------
+
+
+def test_msg05_revision_change_mid_stream_is_content_stale(
+    tmp_path, home: Home, cfg: SessionsCfg
+) -> None:
+    mid = _msg(home, "c" * 100)
+    first = _call(tmp_path, cfg, message=mid, content_offset=0, content_limit=10)
+    token = first["value"]["content_token"]
+    home.con.execute("UPDATE messages SET content = ? WHERE id = ?", ("d" * 120, mid))
+    home.con.commit()
+
+    stale = _call(tmp_path, cfg, message=mid, content_offset=10, content_token=token)
+    assert stale["state"] == "stale"
+    assert stale["code"] == "E_CONTENT_STALE"
+    assert "restart from content_offset 0" in stale["reason"]
+    value = stale["value"]
+    assert "content_chunk" not in value
+    assert "content_token" not in value
+    assert value["message_id"] == mid
+    # Restarting from 0 with a fresh token sees the new revision only.
+    fresh = _call(tmp_path, cfg, message=mid)
+    assert fresh["state"] == "ok"
+    assert fresh["value"]["content_token"] != token
+    assert fresh["value"]["content_chunk"] == "d" * 120
+
+
+def test_msg05b_unchanged_content_keeps_the_same_token(
+    tmp_path, home: Home, cfg: SessionsCfg
+) -> None:
+    mid = _msg(home, "stable")
+    first = _call(tmp_path, cfg, message=mid)
+    second = _call(
+        tmp_path,
+        cfg,
+        message=mid,
+        content_offset=0,
+        content_token=first["value"]["content_token"],
+    )
+    assert second["state"] == "ok"
+    assert second["value"]["content_token"] == first["value"]["content_token"]
+
+
+# --- MSG-06/07: scoping and non-disclosure -------------------------------------------
+
+
+def test_msg06_denied_profile_never_leaks_a_token(tmp_path, home: Home) -> None:
+    cfg = SessionsCfg(allow_profiles=("alpha",))
+    denied = _call(tmp_path, cfg, profile="beta", session="s1", message=1)
+    assert denied["state"] == "unreachable"
+    assert denied["code"] == "E_NOT_FOUND"
+    assert "content_token" not in json.dumps(denied)
+    assert "content_chunk" not in json.dumps(denied)
+
+
+def test_msg06b_denied_and_unknown_profile_are_byte_identical(tmp_path, home: Home) -> None:
+    cfg = SessionsCfg(allow_profiles=("alpha",))
+    denied = _call(tmp_path, cfg, profile="beta", session="s1", message=1)
+    unknown = _call(tmp_path, cfg, profile="does-not-exist", session="s1", message=1)
+    assert denied == unknown
+
+
+def test_msg07_cross_session_and_missing_ids_are_the_same_not_found(
+    tmp_path, home: Home, cfg: SessionsCfg
+) -> None:
+    home.add_session(home.con, "s2", started=BASE + 20, last=BASE + 30)
+    other = _msg(home, "belongs to s2", session="s2")
+    cross = _call(tmp_path, cfg, message=other, session="s1")
+    missing = _call(tmp_path, cfg, message=10**6, session="s1")
+    assert cross["state"] == "unknown"
+    assert cross["code"] == "E_NOT_FOUND"
+    # Byte-equal apart from the echoed id the caller supplied: no existence signal.
+    assert {k: v for k, v in cross.items() if k != "reason"} == {
+        k: v for k, v in missing.items() if k != "reason"
+    }
+    assert cross["reason"] == f"message {other} does not exist in session 's1'"
+    assert missing["reason"] == "message 1000000 does not exist in session 's1'"
+    assert "content_token" not in json.dumps(cross)
+    # The same id reads fine in its own session: the id is real, the binding is not.
+    own = _call(tmp_path, cfg, message=other, session="s2")
+    assert own["state"] == "ok"
+    assert own["value"]["content_chunk"] == "belongs to s2"
+
+
+def test_msg07b_other_profile_message_id_is_indistinguishable(tmp_path) -> None:
+    alpha = Home(tmp_path / "cross")
+    con = alpha.build()
+    alpha.add_session(con, "s1", started=BASE, last=BASE + 10)
+    alpha.add_session(con, "b1", started=BASE, last=BASE + 10, profile="beta")
+    foreign = alpha.add_message(con, "b1", "user", "beta only", ts=BASE + 1)
+
+    cfg = SessionsCfg(allow_profiles=("alpha", "beta"))
+    cross = _call(tmp_path, cfg, home=alpha, message=foreign, session="s1")
+    missing = _call(tmp_path, cfg, home=alpha, message=10**6, session="s1")
+    assert cross["code"] == "E_NOT_FOUND"
+    assert {k: v for k, v in cross.items() if k != "reason"} == {
+        k: v for k, v in missing.items() if k != "reason"
+    }
+    assert "content_token" not in json.dumps(cross)
+
+
+def test_msg07c_inactive_message_needs_the_flag(tmp_path, home: Home, cfg: SessionsCfg) -> None:
+    mid = _msg(home, "compacted away", active=0)
+    hidden = _call(tmp_path, cfg, message=mid)
+    assert hidden["state"] == "unknown"
+    shown = _call(tmp_path, cfg, message=mid, include_inactive=True)
+    assert shown["state"] == "ok"
+    assert shown["value"]["content_chunk"] == "compacted away"
+
+
+# --- MSG-08: redact first, split second ----------------------------------------------
+
+
+def test_msg08_secret_straddling_a_chunk_boundary_is_masked_before_split(
+    tmp_path, home: Home, cfg: SessionsCfg
+) -> None:
+    secret = "sk-" + "A" * 24
+    # Boundary lands in the middle of the credential when split raw.
+    body = "x" * 26 + " " + secret + " TAIL"
+    assert body.index(secret) < 32 < body.index(secret) + len(secret)
+    mid = _msg(home, body)
+    joined, _ = _collect(tmp_path, cfg, mid, content_limit=32)
+    assert secret not in joined
+    assert "A" * 24 not in joined
+    assert REDACTED in joined
+    assert joined.endswith(" TAIL")
+
+
+def test_msg08b_secret_value_before_the_offset_is_still_redacted(
+    tmp_path, home: Home, cfg: SessionsCfg
+) -> None:
+    # The key/value context lives entirely in chunk 0; a raw-slice approach that started
+    # redacting at the offset would expose the value in chunk 1.
+    body = "api_key=" + "S" * 40 + " tail"
+    mid = _msg(home, body)
+    first = _call(tmp_path, cfg, message=mid, content_offset=0, content_limit=8)
+    assert first["value"]["content_chunk"] == "api_key="
+    second = _call(
+        tmp_path, cfg, message=mid, content_offset=8, content_token=first["value"]["content_token"]
+    )
+    assert second["value"]["content_chunk"] == "REDACTED tail"
+    assert "S" * 40 not in joined_all(tmp_path, cfg, mid, content_limit=8)
+
+
+def joined_all(tmp_path, cfg: SessionsCfg, mid: int, **kw) -> str:
+    joined, _ = _collect(tmp_path, cfg, mid, **kw)
+    return joined
+
+
+def test_msg08c_path_shaped_secret_value_straddling_a_chunk_boundary_is_masked(
+    tmp_path, home: Home, cfg: SessionsCfg
+) -> None:
+    body = "y" * 12 + " TOKEN=/Users/eleven/.ssh/deploy_key " + "z" * 30
+    boundary = 30
+    assert body.index("/Users") < boundary < body.index("/Users") + len("/Users/eleven")
+    mid = _msg(home, body)
+    joined, _ = _collect(tmp_path, cfg, mid, content_limit=boundary)
+    assert "/Users/eleven" not in joined
+    assert "deploy_key" not in joined
+    assert REDACTED in joined
+
+
+# --- MSG-09: tool bodies stay withheld ------------------------------------------------
+
+
+def test_msg09_tool_body_is_withheld_with_no_chunk_or_token(
+    tmp_path, home: Home, cfg: SessionsCfg
+) -> None:
+    mid = _msg(home, "TOOL OUTPUT sk-" + "B" * 24, role="tool", tool_name="terminal")
+    env = _call(tmp_path, cfg, message=mid)
+    assert env["state"] == "ok"
+    assert env["code"] == "E_CONTENT_WITHHELD"
+    value = env["value"]
+    assert value["content_withheld"] is True
+    assert "content_chunk" not in value
+    assert "content_token" not in value
+    assert "next_content_offset" not in value
+    assert value["message"]["content_withheld"] is True
+    assert value["message"]["content"] is None
+
+
+def test_msg09b_tool_body_is_released_with_the_results_selector(
+    tmp_path, home: Home, cfg: SessionsCfg
+) -> None:
+    mid = _msg(home, "TOOL OUTPUT", role="tool", tool_name="terminal")
+    env = _call(tmp_path, cfg, message=mid, tools="results")
+    assert env["state"] == "ok"
+    assert env["value"]["content_chunk"] == "TOOL OUTPUT"
+
+
+# --- MSG-10: validation happens before any database read ------------------------------
+
+
+def test_msg10_invalid_combinations_are_rejected_before_any_db_read(
+    tmp_path, home: Home, cfg: SessionsCfg, monkeypatch
+) -> None:
+    def bomb(*_args, **_kwargs):
+        raise AssertionError("database opened before schema validation")
+
+    monkeypatch.setattr(sessions, "_open_state", bomb)
+    cases = [
+        {"content_offset": 0},
+        {"content_limit": 10},
+        {"content_token": "abcdef12"},
+        {"message": 1, "content_offset": -1},
+        {"message": 1, "content_limit": 0},
+        {"message": 1, "content_limit": True},
+        {"message": 1, "content_offset": "0"},
+        {"message": 0},
+        {"message": "1"},
+        {"message": 1, "content_token": "NOT-HEX"},
+        {"message": 1, "cursor": "eyJ2IjoxfQ"},
+    ]
+    for kwargs in cases:
+        env = _call(tmp_path, cfg, **kwargs)
+        assert env["code"] == "E_PARSE", kwargs
+        assert env["state"] == "unknown", kwargs
+        assert env["value"] is None, kwargs
+
+
+def test_msg10b_huge_content_limit_clamps_instead_of_erroring(
+    tmp_path, home: Home, cfg: SessionsCfg
+) -> None:
+    mid = _msg(home, "e" * 5000)
+    env = _call(tmp_path, cfg, message=mid, content_limit=10**9)
+    assert env["state"] == "ok"
+    assert env["value"]["content_limit"] == 4000
+    assert len(env["value"]["content_chunk"]) == 4000
+    assert env["value"]["has_more_content"] is True
+
+
+def test_msg10c_lowered_max_message_chars_lowers_the_chunk_cap(tmp_path, home: Home) -> None:
+    cfg = SessionsCfg(allow_profiles=("alpha",), max_message_chars=100)
+    mid = _msg(home, "f" * 250)
+    env = _call(tmp_path, cfg, message=mid, content_limit=4000)
+    assert env["value"]["content_limit"] == 100
+    assert env["value"]["content_chars"] == 100
+    assert env["value"]["units"]["chunk_cap_chars"] == 100
+
+
+# --- MSG-11: stored range vs sent original -------------------------------------------
+
+
+def test_msg11_stored_range_is_not_the_original_sent_text(
+    tmp_path, home: Home, cfg: SessionsCfg
+) -> None:
+    mid = _msg(home, "g" * 400)
+    env = _call(tmp_path, cfg, message=mid)
+    units = env["value"]["units"]
+    assert units["retrieval_scope"] == (
+        "full stored message body, not the original Telegram-sent text"
+    )
+    # The schema description carries the same caveat for clients that never read units.
+    schema_path = Path(hermes_fleetwatch.__file__).parent / "schema/fleet_session_messages.json"
+    schema = json.loads(schema_path.read_text(encoding="utf-8"))
+    assert "not the original Telegram-sent text" in schema["description"]
+
+
+# --- MSG-12: the default listing is byte-identical -----------------------------------
+
+
+def test_msg12_default_listing_is_byte_for_byte_unchanged(
+    tmp_path, home: Home, cfg: SessionsCfg
+) -> None:
+    _msg(home, "one")
+    _msg(home, "two")
+    first = _call(tmp_path, cfg)
+    second = _call(tmp_path, cfg, message=None)
+    assert first["state"] == "ok"
+    value = first["value"]
+    assert set(value) == {
+        "profile",
+        "session",
+        "limit",
+        "limit_requested",
+        "order",
+        "revision",
+        "filters",
+        "count",
+        "has_more",
+        "truncated",
+        "next_cursor",
+        "messages",
+    }
+    assert value["messages"][0]["content"] == "one"
+    assert json.dumps(first, sort_keys=True) == json.dumps(second, sort_keys=True)
+    assert not any(key.startswith("content_") for key in value)
+
+
+# --- extras: empty, tail, byte budget, invariants ------------------------------------
+
+
+def test_empty_content_completes_immediately(tmp_path, home: Home, cfg: SessionsCfg) -> None:
+    mid = _msg(home, "")
+    env = _call(tmp_path, cfg, message=mid)
+    value = env["value"]
+    assert value["content_chunk"] == ""
+    assert value["content_total_chars"] == 0
+    assert value["content_complete"] is True
+    assert value["has_more_content"] is False
+    assert value["next_content_offset"] is None
+    assert value["content_token"] == _token("")
+
+
+def test_null_content_completes_immediately(tmp_path, home: Home, cfg: SessionsCfg) -> None:
+    mid = _msg(home, None, role="assistant", tool_calls="[]")
+    env = _call(tmp_path, cfg, message=mid)
+    assert env["state"] == "ok"
+    assert env["value"]["content_chunk"] == ""
+    assert env["value"]["content_total_chars"] == 0
+
+
+def test_offset_at_the_exact_tail_is_complete_with_null_next(
+    tmp_path, home: Home, cfg: SessionsCfg
+) -> None:
+    body = "h" * 50
+    mid = _msg(home, body)
+    for offset in (50, 51, 10**6):
+        env = _call(tmp_path, cfg, message=mid, content_offset=offset)
+        value = env["value"]
+        assert value["content_chunk"] == ""
+        assert value["content_complete"] is True
+        assert value["has_more_content"] is False
+        assert value["next_content_offset"] is None
+        assert value["content_offset"] == 50  # clamped to the tail
+
+
+def test_byte_budget_clamps_the_chunk_without_splitting_a_code_point(tmp_path, home: Home) -> None:
+    cfg = SessionsCfg(allow_profiles=("alpha",), response_budget_bytes=1024)
+    body = "😀" * 600  # 2400 UTF-8 bytes; a 4000-char chunk would blow the budget
+    mid = _msg(home, body)
+    env = _call(tmp_path, cfg, message=mid, content_limit=4000)
+    value = env["value"]
+    size = len(json.dumps(value, sort_keys=True, separators=(",", ":")).encode("utf-8"))
+    assert size <= 1024
+    assert 0 < value["content_chars"] < 600
+    assert value["has_more_content"] is True
+    assert value["next_content_offset"] == value["content_chars"]
+    chunk = value["content_chunk"]
+    assert chunk == "😀" * len(chunk)  # a whole number of code points, no mangling
+    joined, _ = _collect(tmp_path, cfg, mid, content_limit=4000)
+    assert joined == body
+
+
+def test_byte_budget_clamp_with_a_multibyte_tail_mixed_with_ascii(tmp_path, home: Home) -> None:
+    cfg = SessionsCfg(allow_profiles=("alpha",), response_budget_bytes=1024)
+    body = "a" * 300 + "あ" * 300
+    mid = _msg(home, body)
+    joined, last = _collect(tmp_path, cfg, mid, content_limit=4000)
+    assert joined == body
+    assert last["value"]["content_complete"] is True
+
+
+def test_token_is_independent_of_redaction(tmp_path, home: Home, cfg: SessionsCfg) -> None:
+    body = "prefix api_key=" + "T" * 30
+    mid = _msg(home, body)
+    env = _call(tmp_path, cfg, message=mid)
+    value = env["value"]
+    assert value["content_token"] == _token(body)  # raw row, before redaction
+    assert REDACTED in value["content_chunk"]
+    assert value["content_total_chars"] == len(value["content_chunk"])
+
+
+def test_mutation_between_chunks_never_mixes_revisions(
+    tmp_path, home: Home, cfg: SessionsCfg
+) -> None:
+    mid = _msg(home, "i" * 30)
+    first = _call(tmp_path, cfg, message=mid, content_limit=10)
+    token = first["value"]["content_token"]
+    home.con.execute("UPDATE messages SET content = ? WHERE id = ?", ("j" * 30, mid))
+    home.con.commit()
+    stale = _call(tmp_path, cfg, message=mid, content_offset=10, content_token=token)
+    assert stale["code"] == "E_CONTENT_STALE"
+    # Even an offset past the new tail is refused while the token is stale: the caller
+    # must restart, so no old-revision chunk can be spliced onto new-revision ones.
+    tail = _call(tmp_path, cfg, message=mid, content_offset=10**6, content_token=token)
+    assert tail["code"] == "E_CONTENT_STALE"
+
+
+def test_unknown_message_reports_the_session_not_a_generic_empty(
+    tmp_path, home: Home, cfg: SessionsCfg
+) -> None:
+    env = _call(tmp_path, cfg, session="nope", message=1)
+    assert env["state"] == "unknown"
+    assert env["code"] == "E_NOT_FOUND"
+    assert "does not exist in profile" in env["reason"]
+
+
+def test_continuation_does_not_page_rows(tmp_path, home: Home, cfg: SessionsCfg) -> None:
+    mid = _msg(home, "k" * 20)
+    env = _call(tmp_path, cfg, message=mid)
+    value = env["value"]
+    assert "messages" not in value
+    assert "next_cursor" not in value
+    assert "has_more" not in value
+    assert "truncated" not in value

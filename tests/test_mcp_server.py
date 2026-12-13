@@ -498,6 +498,163 @@ def test_tool_result_bodies_stay_withheld_by_default(cfg: Config, tmp_path: Path
     assert roles == ["user", "assistant", "tool"]
 
 
+def test_session_messages_continuation_pages_the_stored_body_over_the_wire(
+    home: Home, cfg: Config, tmp_path: Path
+) -> None:
+    body = "".join(f"{i:04d}" for i in range(0, 2375))  # 9500 chars
+    mid = home.add_message(home.con, "s1", "user", body, ts=BASE + 3)
+    first = _call(
+        cfg,
+        "fleet_session_messages",
+        {"profile": "alpha", "session": "s1", "message": mid},
+        tmp_path,
+    )
+    is_error, payload, text = first
+    assert is_error is False
+    value = payload["value"]
+    assert value["message"]["id"] == mid
+    assert "messages" not in value  # row paging and content paging stay separate
+    assert len(value["content_chunk"]) == 4000
+    assert value["has_more_content"] is True
+    assert value["next_content_offset"] == 4000
+    assert value["content_complete"] is False
+    assert re.fullmatch(r"[0-9a-f]{16}", value["content_token"])
+    assert value["units"]["chunk_cap_chars"] == 4000
+    assert body.startswith(value["content_chunk"])
+
+    pieces = [value["content_chunk"]]
+    offset, token = value["next_content_offset"], value["content_token"]
+    while True:
+        _, page, _ = _call(
+            cfg,
+            "fleet_session_messages",
+            {
+                "profile": "alpha",
+                "session": "s1",
+                "message": mid,
+                "content_offset": offset,
+                "content_token": token,
+            },
+            tmp_path,
+        )
+        assert page["state"] == "ok"
+        assert page["value"]["has_more_content"] is (
+            page["value"]["next_content_offset"] is not None
+        )
+        pieces.append(page["value"]["content_chunk"])
+        if not page["value"]["has_more_content"]:
+            break
+        offset, token = page["value"]["next_content_offset"], page["value"]["content_token"]
+    assert "".join(pieces) == body
+    assert len(pieces) >= 3
+    assert ALPHA_SECRET not in text and "TOOL BODY" not in text
+
+
+def test_session_messages_continuation_errors_keep_their_codes_over_the_wire(
+    home: Home, cfg: Config, tmp_path: Path
+) -> None:
+    mid = home.add_message(home.con, "s1", "user", "q" * 50, ts=BASE + 3)
+    is_error, payload, _ = _call(
+        cfg,
+        "fleet_session_messages",
+        {"profile": "alpha", "session": "s1", "content_offset": 10},
+        tmp_path,
+    )
+    assert is_error is False
+    assert payload["code"] == "E_PARSE"
+    assert payload["value"] is None
+
+    _, first, _ = _call(
+        cfg,
+        "fleet_session_messages",
+        {"profile": "alpha", "session": "s1", "message": mid},
+        tmp_path,
+    )
+    token = first["value"]["content_token"]
+    home.con.execute("UPDATE messages SET content = ? WHERE id = ?", ("r" * 60, mid))
+    home.con.commit()
+    is_error, stale, _ = _call(
+        cfg,
+        "fleet_session_messages",
+        {
+            "profile": "alpha",
+            "session": "s1",
+            "message": mid,
+            "content_offset": 10,
+            "content_token": token,
+        },
+        tmp_path,
+    )
+    assert is_error is False
+    assert stale["code"] == "E_CONTENT_STALE"
+    assert "restart from content_offset 0" in stale["reason"]
+    assert "content_chunk" not in json.dumps(stale)
+
+    # A tool-role body is withheld, with its own code, never a chunk or a token.
+    tool_mid = home.add_message(
+        home.con, "s1", "tool", f"TOOL BODY {GITHUB_SECRET}", ts=BASE + 4, tool_name="terminal"
+    )
+    _, withheld, withheld_text = _call(
+        cfg,
+        "fleet_session_messages",
+        {"profile": "alpha", "session": "s1", "message": tool_mid},
+        tmp_path,
+    )
+    assert withheld["state"] == "ok"
+    assert withheld["code"] == "E_CONTENT_WITHHELD"
+    assert "TOOL BODY" not in withheld_text
+    assert GITHUB_SECRET not in withheld_text
+    assert "content_token" not in json.dumps(withheld)
+
+
+def test_session_messages_continuation_matches_over_stdio_and_http(
+    home: Home, cfg: Config, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mid = home.add_message(home.con, "s1", "user", "s" * 4500, ts=BASE + 3)
+    # Both transports stamp ``read_at`` from the same clock reference; freeze it so the
+    # envelope equality below compares the response, not the wall clock.
+    monkeypatch.setattr(core_mod, "time", types.SimpleNamespace(time=lambda: 1_700_000_000.0))
+    args = {
+        "profile": "alpha",
+        "session": "s1",
+        "message": mid,
+        "content_offset": 4000,
+        "content_limit": 4000,
+    }
+
+    _, through_memory, _ = _call(cfg, "fleet_session_messages", args, tmp_path)
+
+    server = server_mod.build_server(
+        cfg, host="127.0.0.1", port=8765, tmp_root=tmp_path / "scratch"
+    )
+    app = server.streamable_http_app()
+    open_stream = streamable_http_mod.streamablehttp_client
+
+    def factory(*_args: Any, **_kwargs: Any) -> Any:
+        return httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:8765"
+        )
+
+    async def go() -> dict[str, Any]:
+        async with server.session_manager.run():
+            async with open_stream("http://127.0.0.1:8765/mcp", httpx_client_factory=factory) as (
+                read,
+                write,
+                _,
+            ):
+                async with ClientSession(read, write) as session:
+                    await session.initialize()
+                    result = await session.call_tool("fleet_session_messages", args)
+                    assert result.isError is False
+                    text = "".join(getattr(item, "text", "") or "" for item in result.content)
+                    return json.loads(text)
+
+    through_http = asyncio.run(go())
+    assert through_http == through_memory
+    assert through_http["value"]["content_chunk"] == "s" * 500
+    assert through_http["value"]["content_complete"] is True
+
+
 def test_limit_is_clamped_and_echoed(cfg: Config, tmp_path: Path) -> None:
     _, payload, _ = _call(
         cfg, "fleet_session_messages", {"profile": "alpha", "session": "s1", "limit": 500}, tmp_path

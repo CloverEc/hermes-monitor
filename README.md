@@ -186,7 +186,11 @@ Visibility is fixed by the module, not by options: `system_prompt`, `model_confi
 `origin_json`, `cwd` and `git_*` are never selected, tool-role bodies are withheld unless
 `--tools results` asks for them, tool calls are reduced to `name`/`id`/capped `args`, message
 text is capped at `sessions.max_message_chars`, and every emitted string goes through
-`core.redact`. Messages and search read **active rows only** (the transcript a user would see):
+`core.redact`. That cap is also the per-chunk cap for **content continuation**: pass
+`message` (plus optional `content_offset`/`content_limit`/`content_token`) to
+`fleet_session_messages` and the tool returns that one stored body in redacted,
+byte-budgeted chunks — the full stored range, not the original Telegram-sent text. Omit
+those arguments and the listing is unchanged. Messages and search read **active rows only** (the transcript a user would see):
 superseded/compacted rows are `active=0` and appear only with `--include-inactive`, which is
 the audit view. `messages`/`search` are bounded by a session or a query and never scan the
 whole table; only `sessions list` walks its index, keyset-first. `sessions list` hides

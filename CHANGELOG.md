@@ -14,6 +14,37 @@ belongs to the entry that changed it; earlier, still-correct counts stay as reco
 
 ### Added
 
+- **FM-44 — content continuation retrieval for `fleet_session_messages` (P1).** The
+  per-message cap no longer ends a read: `fleet_session_messages` takes four optional
+  arguments — `message` (the `messages.id` the listing already reports) plus
+  `content_offset`, `content_limit` and `content_token` — and returns that one stored body
+  in redacted chunks. Omit them and the response is the unchanged default listing, byte for
+  byte, so no existing client or contract moves. Enforced shape: the **whole** stored body
+  is redacted before the first slice, so a secret straddling a chunk boundary is masked in
+  the string that gets split; offsets are Python `str` code points into the redacted text
+  (astral-plane characters count once); the chunk cap is `sessions.max_message_chars`
+  (4000) and a request may only lower it; every serialized chunk fits
+  `sessions.response_budget_bytes` by clamping content on a code-point boundary, never by
+  dropping the row; `content_token` is a 16-hex sha256 prefix over the **raw stored** row,
+  and a mismatch on a later chunk returns `E_CONTENT_STALE` so old- and new-revision
+  chunks can never be spliced (restart at offset 0). A withheld tool-role body returns
+  `E_CONTENT_WITHHELD` with no chunk and no token. Scoping reuses the profile gate and the
+  `profile`+`session` join: a nonexistent id, another session's id and another profile's id
+  are one `E_NOT_FOUND` shape with no token and no existence signal, and invalid argument
+  combinations (`content_offset` without `message`, negative offset, non-positive limit,
+  malformed token, `cursor` combined with continuation) are rejected as `E_PARSE` before
+  any database is opened. Row paging (`has_more`/`next_cursor`) and content paging
+  (`has_more_content`/`next_content_offset`) stay separate fields. No new MCP tool: the
+  advertised inventory is still 18 and `EXPECTED_TOOLS` is untouched. This is full
+  **stored-range** retrieval, not "original Telegram message recovery" — sent-vs-stored
+  differences are out of scope (read-only length evidence on the live profile DB: longest
+  telegram body 75,086 chars, 488 rows ≥2000, 209 ≥4000, so storage is complete).
+  Tests: 1236 passed on both CPython 3.11.18 and 3.12.16 (`uv run -p 3.11/3.12 --extra dev
+  --extra mcp pytest -q -p no:cacheprovider`; 162.2 s and 162.7 s), including 31 new core
+  cases in `tests/test_session_continuation.py` (QA MSG-01..12 plus empty/tail/byte-budget
+  boundary/stale-token invariants) and 3 wire-level cases in `tests/test_mcp_server.py`
+  (in-memory + stdio/HTTP parity).
+
 - **FM-34a — profile scope is enforced at ingestion across every tool (QA-001, P0).**
   `sessions.allow_profiles` moves from an output filter on a few tools to a read-time gate
   over all seventeen MCP tools, identical over stdio and StreamableHTTP. The collectors build
