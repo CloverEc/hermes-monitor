@@ -239,6 +239,7 @@ def test_msg05b_unchanged_content_keeps_the_same_token(
 
 
 def test_msg06_denied_profile_never_leaks_a_token(tmp_path, home: Home) -> None:
+    """A denied profile is E_NOT_FOUND/state=unreachable: no token, no chunk, no body."""
     cfg = SessionsCfg(allow_profiles=("alpha",))
     denied = _call(tmp_path, cfg, profile="beta", session="s1", message=1)
     assert denied["state"] == "unreachable"
@@ -248,6 +249,11 @@ def test_msg06_denied_profile_never_leaks_a_token(tmp_path, home: Home) -> None:
 
 
 def test_msg06b_denied_and_unknown_profile_are_byte_identical(tmp_path, home: Home) -> None:
+    """QA-001: denial and absence are one shape (E_NOT_FOUND/state=unreachable).
+
+    Nothing beyond the caller's own allowlist knowledge is observable: a name that is
+    denied and a name that does not exist produce the same envelope, byte for byte.
+    """
     cfg = SessionsCfg(allow_profiles=("alpha",))
     denied = _call(tmp_path, cfg, profile="beta", session="s1", message=1)
     unknown = _call(tmp_path, cfg, profile="does-not-exist", session="s1", message=1)
@@ -257,6 +263,11 @@ def test_msg06b_denied_and_unknown_profile_are_byte_identical(tmp_path, home: Ho
 def test_msg07_cross_session_and_missing_ids_are_the_same_not_found(
     tmp_path, home: Home, cfg: SessionsCfg
 ) -> None:
+    """Inside an allowed profile, message absence is E_NOT_FOUND/state=unknown.
+
+    A message id from another session and an id that never existed share one shape, so
+    the message lookup adds no existence signal on top of the allowlist gate.
+    """
     home.add_session(home.con, "s2", started=BASE + 20, last=BASE + 30)
     other = _msg(home, "belongs to s2", session="s2")
     cross = _call(tmp_path, cfg, message=other, session="s1")
@@ -277,6 +288,7 @@ def test_msg07_cross_session_and_missing_ids_are_the_same_not_found(
 
 
 def test_msg07b_other_profile_message_id_is_indistinguishable(tmp_path) -> None:
+    """A message id owned by another profile matches a never-existing id exactly."""
     alpha = Home(tmp_path / "cross")
     con = alpha.build()
     alpha.add_session(con, "s1", started=BASE, last=BASE + 10)
@@ -294,6 +306,7 @@ def test_msg07b_other_profile_message_id_is_indistinguishable(tmp_path) -> None:
 
 
 def test_msg07c_inactive_message_needs_the_flag(tmp_path, home: Home, cfg: SessionsCfg) -> None:
+    """An inactive row stays E_NOT_FOUND/state=unknown until include_inactive is set."""
     mid = _msg(home, "compacted away", active=0)
     hidden = _call(tmp_path, cfg, message=mid)
     assert hidden["state"] == "unknown"
@@ -710,6 +723,7 @@ def test_mutation_between_chunks_never_mixes_revisions(
 def test_unknown_message_reports_the_session_not_a_generic_empty(
     tmp_path, home: Home, cfg: SessionsCfg
 ) -> None:
+    """A missing session is E_NOT_FOUND/state=unknown with the session in the reason."""
     env = _call(tmp_path, cfg, session="nope", message=1)
     assert env["state"] == "unknown"
     assert env["code"] == "E_NOT_FOUND"

@@ -230,10 +230,15 @@ story for a single message. `fleet_session_messages` accepts four optional argum
 a row page to chunked retrieval of **one** stored body. Omit them and the response is the
 unchanged default listing, byte for byte.
 
-- `message` is the `messages.id` the listing already reports. It must belong to the
-  requested `profile`+`session`; any other id — nonexistent, another session, another
-  profile, or a profile outside `sessions.allow_profiles` — returns the same
-  `E_NOT_FOUND` shape and never a `content_token`.
+- `message` is the `messages.id` the listing already reports. Inside an allow-listed
+  profile, any other id — nonexistent, another session, or another profile's session —
+  returns `E_NOT_FOUND` with state `unknown` (the ordinary message-level shape), never a
+  `content_token`. A profile outside `sessions.allow_profiles` is denied exactly like a
+  profile that does not exist: `E_NOT_FOUND` with state `unreachable` and an empty
+  `source` (QA-001), so denied and unknown profiles are indistinguishable. The only
+  existence signal any call leaks is the caller's own allowlist knowledge; the
+  message-level `E_NOT_FOUND` says nothing beyond "not in this session of this allowed
+  profile".
 - Continuation is **fail-closed on row-page arguments**: `role`, `since`, `until`,
   `limit` and `max_chars` cannot be combined with `message` and are rejected with
   `E_PARSE` before any database is opened — never silently ignored. Content paging uses
