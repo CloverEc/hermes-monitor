@@ -9,6 +9,11 @@ Two properties matter more than any field value:
 
 The subprocess tests below run a real interpreter against synthetic git repositories so the
 import-time capture is exercised exactly as a deployed server exercises it.
+
+Transport-dependent tests (stdio/HTTP parity, ``--check``) import ``mcp``/``httpx`` lazily and
+self-skip in the base CI matrix (no optional extra installed), mirroring the Q1b precedent in
+``tests/test_qa_q1b_residuals.py``; the dedicated ``mcp`` job and both local full runs execute
+them. All identity-capture tests are stdlib-only and run everywhere.
 """
 
 from __future__ import annotations
@@ -26,15 +31,10 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
-import httpx
 import pytest
-from mcp import ClientSession
-from mcp.client import streamable_http as streamable_http_mod
-from mcp.shared.memory import create_connected_server_and_client_session
 
 from hermes_fleetwatch.core import FleetwatchError, identity, proc
 from hermes_fleetwatch.core.config import Config
-from hermes_fleetwatch.mcp_server import server as server_mod
 from hermes_fleetwatch.mcp_server import tools as tools_mod
 from tests.qa_scope_fixtures import build_qa_home, qa_mapping, write_qa_config
 
@@ -391,6 +391,16 @@ def test_unborn_repository_reports_git_with_no_commit(tmp_path: Path) -> None:
 def test_fleet_info_is_advertised_and_answers_identically_over_stdio_and_http(
     tmp_path: Path,
 ) -> None:
+    pytest.importorskip("mcp", reason="transport parity drives the optional mcp extra")
+    httpx = pytest.importorskip(
+        "httpx", reason="transport parity drives the optional mcp extra (httpx client)"
+    )
+    from mcp import ClientSession
+    from mcp.client import streamable_http as streamable_http_mod
+    from mcp.shared.memory import create_connected_server_and_client_session
+
+    from hermes_fleetwatch.mcp_server import server as server_mod
+
     cfg = _cfg(tmp_path)
     server = server_mod.build_server(cfg, tmp_root=tmp_path / "scratch")
 
@@ -438,6 +448,10 @@ def test_fleet_info_is_advertised_and_answers_identically_over_stdio_and_http(
 
 def test_check_mode_lists_the_new_tool(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     """``--check`` on a synthetic config: rc 0 and all 18 tools, ``fleet_info`` last."""
+    pytest.importorskip("mcp", reason="--check builds the MCP server (optional mcp extra)")
+
+    from hermes_fleetwatch.mcp_server import server as server_mod
+
     home = build_qa_home(tmp_path / "qa")
     config_path = write_qa_config(tmp_path / "fleetwatch-check.json", qa_mapping(home))
     code = server_mod.main(

@@ -427,6 +427,12 @@ belongs to the entry that changed it; earlier, still-correct counts stay as reco
   - **Read-only plumbing, narrowly widened.** The subprocess allowlist gains exactly one pair,
     `git status --porcelain`, used at import for the dirty flag; `status` without `--porcelain`
     stays refused. No network call, no new dependency, nothing written.
+  - **Base CI matrix compatibility.** Identity-capture tests are stdlib-only and run in every job.
+    The two transport-dependent tests (`stdio/HTTP parity`, `--check` listing) import
+    `mcp`/`httpx` lazily behind `pytest.importorskip` and self-skip in the base matrix, which
+    installs no optional extra — mirroring the documented Q1b precedent
+    (`tests/test_qa_q1b_residuals.py`) rather than adding another workflow-level `--ignore`; the
+    dedicated `mcp` job and both full local runs execute them.
 
 - **FM-34b — Q1b residual channels closed (evidence paths, heartbeats, comment stats, shared-log ids).**
   Production QA of the FM-34a gate found four channels that still disclosed a hidden profile
