@@ -1,6 +1,6 @@
 {
   "name": "fleet_session_messages",
-  "description": "Bounded message page for one session; tool-role bodies and other sensitive columns stay withheld unless explicitly selected.",
+  "description": "Bounded message page for one session; tool-role bodies and other sensitive columns stay withheld unless explicitly selected. Supply message (with optional content_offset/content_limit/content_token) to retrieve that one stored message body as redacted, byte-budgeted chunks: the full stored range, not the original Telegram-sent text. Continuation is fail-closed: role, since, until, limit and max_chars are rejected as E_PARSE before any database is opened, never silently ignored.",
   "inputSchema": {
     "type": "object",
     "properties": {
@@ -25,7 +25,7 @@
       "order": {
         "type": "string",
         "enum": ["asc", "desc"],
-        "description": "Message-id order; default asc."
+        "description": "Message-id order; default asc. Vacuous for a single-message continuation body (one row; ordering cannot apply) — it changes nothing there."
       },
       "role": {
         "type": "string",
@@ -52,6 +52,27 @@
       "include_inactive": {
         "type": "boolean",
         "description": "Include rows compacted out of the active transcript (default false)."
+      },
+      "message": {
+        "type": "integer",
+        "minimum": 1,
+        "description": "Message id from this session's page. Switches the call to content continuation for that one stored message; omit for the unchanged default listing. With message, role/since/until/limit/max_chars are rejected as E_PARSE."
+      },
+      "content_offset": {
+        "type": "integer",
+        "minimum": 0,
+        "description": "Code-point offset into the redacted releasable text (default 0). Requires message; use next_content_offset from the previous chunk."
+      },
+      "content_limit": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 4000,
+        "description": "Per-chunk code-point cap. The effective cap is min(4000, sessions.max_message_chars): 4000 is the hard ceiling, and a value above a lowered config also clamps. Larger requests never raise the cap."
+      },
+      "content_token": {
+        "type": "string",
+        "pattern": "^[0-9a-f]{16}$",
+        "description": "Opaque token from a previous chunk; exactly 16 lowercase hex characters. A SHA-256 prefix over the domain-tagged (fm44-redacted-v1), fully-redacted publishable representation of the stored body, never the raw row: a visible edit or a redaction-policy change makes it stale, while a difference redaction erases does not. A mismatch answers E_CONTENT_STALE: restart from content_offset 0. Shorter or non-hex tokens are rejected as E_PARSE."
       }
     },
     "required": ["profile", "session"],
@@ -72,6 +93,19 @@
     "has_more",
     "truncated",
     "next_cursor",
-    "messages"
+    "messages",
+    "message",
+    "content_chunk",
+    "content_offset",
+    "content_limit",
+    "content_chars",
+    "content_total_chars",
+    "content_complete",
+    "has_more_content",
+    "next_content_offset",
+    "content_token",
+    "content_withheld",
+    "message_id",
+    "units"
   ]
 }

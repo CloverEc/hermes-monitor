@@ -813,6 +813,10 @@ def session_messages_document(
     tools: str | None = None,
     max_chars: int | None = None,
     include_inactive: bool = False,
+    message: int | None = None,
+    content_offset: int | None = None,
+    content_limit: int | None = None,
+    content_token: str | None = None,
 ) -> dict[str, Any]:
     api, reason = _sessions_api(cfg)
     if api is None:
@@ -830,6 +834,10 @@ def session_messages_document(
             tools=tools,
             max_chars=max_chars,
             include_inactive=include_inactive,
+            message=message,
+            content_offset=content_offset,
+            content_limit=content_limit,
+            content_token=content_token,
         )
     )
 

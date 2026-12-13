@@ -366,7 +366,7 @@
         },
         "max_message_chars": {
           "type": "integer",
-          "description": "Per-message body cap; longer bodies are cut and flagged.",
+          "description": "Per-message body cap for the default listing; longer bodies are cut and flagged. Also the configurable side of the effective content-continuation chunk cap min(4000, max_message_chars); 4000 is the hard ceiling, so raising this above 4000 has no effect on chunks.",
           "default": 4000,
           "minimum": 1,
           "maximum": 100000
