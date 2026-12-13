@@ -1,6 +1,6 @@
 {
   "name": "fleet_session_messages",
-  "description": "Bounded message page for one session; tool-role bodies and other sensitive columns stay withheld unless explicitly selected.",
+  "description": "Bounded message page for one session; tool-role bodies and other sensitive columns stay withheld unless explicitly selected. Supply message (with optional content_offset/content_limit/content_token) to retrieve that one stored message body as redacted, byte-budgeted chunks: the full stored range, not the original Telegram-sent text.",
   "inputSchema": {
     "type": "object",
     "properties": {
@@ -52,6 +52,27 @@
       "include_inactive": {
         "type": "boolean",
         "description": "Include rows compacted out of the active transcript (default false)."
+      },
+      "message": {
+        "type": "integer",
+        "minimum": 1,
+        "description": "Message id from this session's page. Switches the call to content continuation for that one stored message; omit for the unchanged default listing."
+      },
+      "content_offset": {
+        "type": "integer",
+        "minimum": 0,
+        "description": "Code-point offset into the redacted releasable text (default 0). Requires message; use next_content_offset from the previous chunk."
+      },
+      "content_limit": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 4000,
+        "description": "Per-chunk code-point cap (default and max 4000, or the lowered sessions.max_message_chars). Larger values clamp; they never raise the cap."
+      },
+      "content_token": {
+        "type": "string",
+        "pattern": "^[0-9a-f]{8,16}$",
+        "description": "Opaque token from a previous chunk. A mismatch answers E_CONTENT_STALE: restart from content_offset 0."
       }
     },
     "required": ["profile", "session"],
@@ -72,6 +93,19 @@
     "has_more",
     "truncated",
     "next_cursor",
-    "messages"
+    "messages",
+    "message",
+    "content_chunk",
+    "content_offset",
+    "content_limit",
+    "content_chars",
+    "content_total_chars",
+    "content_complete",
+    "has_more_content",
+    "next_content_offset",
+    "content_token",
+    "content_withheld",
+    "message_id",
+    "units"
   ]
 }

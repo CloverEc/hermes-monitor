@@ -82,6 +82,16 @@ MAX_RESPONSE_BUDGET: Final = 262_144
 #: Tool selectors accepted by ``tools?`` (DESIGN §6.3).
 TOOL_SELECTORS: Final = ("calls", "results", "errors")
 
+#: FM-44: hard per-chunk ceiling for ``content_limit`` on session-message continuation.
+#: This is the *per-chunk* cap that makes the stored range retrievable in pieces; the
+#: default listing is untouched and still shows ``sessions.max_message_chars`` per row.
+CONTENT_CHUNK_MAX: Final = 4000
+
+#: FM-44: length of the integrity token (a truncated SHA-256 hex prefix). The token is
+#: computed over the RAW stored row content, before redaction, so it detects a revision
+#: change rather than a change in the configured redaction patterns.
+CONTENT_TOKEN_CHARS: Final = 16
+
 #: Per-list cap for the recorded relation tables; oversized lists set ``truncated``.
 RELATION_LIMIT: Final = 100
 
@@ -355,10 +365,20 @@ def session_messages(
     include_tool_results: bool = False,
     include_inactive: bool = False,
     max_chars: int | None = None,
+    message: int | None = None,
+    content_offset: int | None = None,
+    content_limit: int | None = None,
+    content_token: str | None = None,
     tmp_root: str | os.PathLike[str] | None = None,
     read_at: int | None = None,
 ) -> dict[str, Any]:
-    """Bounded page of one session's messages (§5.9 rules 1-3, 5)."""
+    """Bounded page of one session's messages (§5.9 rules 1-3, 5, 7).
+
+    Supplying ``message`` switches to FM-44 content continuation for that single stored
+    message: the stored body is redacted in full and then sliced at code-point offsets,
+    so the whole stored range is retrievable in per-chunk pieces. Without ``message``
+    the response is the unchanged default listing, byte for byte.
+    """
     signal = SIGNALS["messages"]
     conf = cfg or SessionsCfg()
     now = float(read_at if read_at is not None else time.time())
@@ -370,6 +390,9 @@ def session_messages(
             raise _BadRequest("session is required")
         selectors = _tool_selectors(tools, include_tool_results)
         cap = _char_cap(conf, max_chars)
+        continuation = _content_request(conf, message, content_offset, content_limit, content_token)
+        if continuation is not None and cursor is not None:
+            raise _BadRequest("cursor pages rows; use content_offset to continue a message body")
         norm_role = _optional_role(role)
         filters = {
             "kind": "messages",
@@ -417,6 +440,26 @@ def session_messages(
                 return _schema_error(signal, db_path, {"messages": missing}, read_at)
             if not _session_exists(conn, profile, session):
                 return _not_found(signal, db_path, profile, session, read_at)
+            if continuation is not None:
+                target, offset, chunk_limit, expected_token = continuation
+                row = _content_row(conn, profile, session, target, include_inactive)
+                if row is None:
+                    return _message_not_found(signal, db_path, session, target, read_at)
+                return _content_document(
+                    signal,
+                    db_path,
+                    profile,
+                    session,
+                    row,
+                    offset,
+                    chunk_limit,
+                    expected_token,
+                    selectors,
+                    redact,
+                    conf,
+                    _messages_revision(conn, session),
+                    read_at,
+                )
             if anchor is not None and not _message_anchor_ok(
                 conn, profile, session, anchor, include_inactive
             ):
@@ -1193,6 +1236,30 @@ def _message_anchor_ok(
     return row is not None
 
 
+def _content_row(
+    conn: sqlite3.Connection,
+    profile: str,
+    session: str,
+    message_id: int,
+    include_inactive: bool,
+) -> Sequence[Any] | None:
+    """Fetch exactly one message row, scoped to the requested profile *and* session.
+
+    A message id that belongs to another session or another profile is simply "no row"
+    here, so it cannot be told apart from an id that never existed.
+    """
+    columns = ", ".join(f"m.{name}" for name in MESSAGE_COLUMNS)
+    where = "m.id = ? AND m.session_id = ? AND s.profile_name = ?"
+    params: list[Any] = [message_id, session, profile]
+    if not include_inactive:
+        where += " AND COALESCE(m.active, 1) = 1"
+    return conn.execute(
+        f"SELECT {columns} FROM messages AS m "
+        f"JOIN sessions AS s ON s.id = m.session_id WHERE {where}",
+        params,
+    ).fetchone()
+
+
 def _search_anchor_ok(
     conn: sqlite3.Connection, profile: str, session: str | None, anchor: Any
 ) -> bool:
@@ -1294,6 +1361,131 @@ def _message_row(
         "synthetic": _flag(data.get("_compressed_summary")),
         "has_absorbed": _has_absorbed(absorbed),
     }
+
+
+def _content_releasable(text: str, selectors: frozenset[str]) -> bool:
+    """Same release rule as ``_visible_content``, applied to the whole stored body."""
+    if "results" in selectors:
+        return True
+    return "errors" in selectors and _looks_like_error(text)
+
+
+def _content_document(
+    signal: str,
+    db_path: Path,
+    profile: str,
+    session: str,
+    row: Sequence[Any],
+    offset: int,
+    limit: int,
+    expected_token: str | None,
+    selectors: frozenset[str],
+    redact: _Redactor,
+    cfg: SessionsCfg,
+    revision: Any,
+    read_at: int | None,
+) -> dict[str, Any]:
+    """FM-44: one stored message body, redacted in full and sliced into a chunk.
+
+    Redaction runs over the *entire* stored content before any offset is applied, so a
+    secret straddling a chunk boundary is already masked in the string that gets split:
+    there is no per-chunk window that could skip the context a credential needs to match.
+    Offsets are Python ``str`` indices, i.e. UTF-8 code points, never UTF-16 units or
+    bytes; the chunk itself is then clamped to the value byte budget without splitting a
+    code point.
+    """
+    data = dict(zip(MESSAGE_COLUMNS, row, strict=False))
+    role = str(data.get("role") or "")
+    raw = data.get("content")
+    text = raw if isinstance(raw, str) else ("" if raw is None else str(raw))
+    #: Integrity token over the RAW stored row: a revision change invalidates old chunks
+    #: even when the redacted projection happens to look the same.
+    token = hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()[:CONTENT_TOKEN_CHARS]
+
+    metadata = _message_row(row, selectors, 1, redact)
+    if role == "tool" and not _content_releasable(text, selectors):
+        # A tool result that the selectors do not release has no chunk and no token; the
+        # code keeps "withheld" distinct from truncated, budget-clamped and denied.
+        return _error(
+            signal,
+            "ok",
+            "E_CONTENT_WITHHELD",
+            "tool-result bodies stay withheld unless the tools selector releases them",
+            str(db_path),
+            read_at,
+            {"profile": profile, "session": session, "message": metadata, "content_withheld": True},
+        )
+
+    if expected_token is not None and not token.startswith(expected_token):
+        return _error(
+            signal,
+            "stale",
+            "E_CONTENT_STALE",
+            "stored content changed since content_token was issued; "
+            "restart from content_offset 0 for a fresh token",
+            str(db_path),
+            read_at,
+            {
+                "profile": profile,
+                "session": session,
+                "message_id": data.get("id"),
+                "content_offset": 0,
+            },
+        )
+
+    releasable = redact(text)
+    total = len(releasable)
+    start = min(offset, total)
+    budget = min(cfg.response_budget_bytes, MAX_RESPONSE_BUDGET)
+    chunk_cap = min(CONTENT_CHUNK_MAX, cfg.max_message_chars)
+    units = {
+        "offset_unit": "utf-8-codepoint",
+        "offsets_into": "redacted_releasable_text",
+        "chunk_cap_chars": chunk_cap,
+        "response_budget_bytes": budget,
+        "retrieval_scope": "full stored message body, not the original Telegram-sent text",
+    }
+
+    def build(chunk: str) -> dict[str, Any]:
+        end = start + len(chunk)
+        more = end < total
+        body = dict(metadata)
+        #: The body lives in ``content_chunk`` exactly once: the row stays metadata, so a
+        #: large chunk is never serialized twice inside the same byte budget.
+        body["content"] = None
+        body["content_truncated"] = more
+        body["content_withheld"] = False
+        return {
+            "profile": profile,
+            "session": session,
+            "message": body,
+            "content_chunk": chunk,
+            "content_offset": start,
+            "content_limit": limit,
+            "content_chars": len(chunk),
+            "content_total_chars": total,
+            "content_complete": not more,
+            "has_more_content": more,
+            "next_content_offset": end if more else None,
+            "content_token": token,
+            "revision": revision,
+            "units": units,
+        }
+
+    window = releasable[start : start + limit]
+    value = build(window)
+    if _payload_size(value) > budget and window:
+        # Largest code-point prefix that fits the byte budget: the clamp is byte-driven
+        # but always lands on a code-point boundary, never inside a multi-byte character.
+        low, high = 0, len(window)
+        while low < high:
+            middle = (low + high + 1) // 2
+            if _payload_size(build(window[:middle])) <= budget:
+                low = middle
+            else:
+                high = middle - 1
+        value = build(window[:low])
+    return _ok(signal, db_path, value, read_at=read_at)
 
 
 def _has_absorbed(value: Any) -> bool:
@@ -1434,6 +1626,64 @@ def _char_cap(cfg: SessionsCfg, max_chars: Any) -> int:
         raise _BadRequest("max_chars must be >= 1")
     #: §5.9 rule 5 fixes the per-message cap; a request may lower it, never raise it.
     return min(max_chars, cfg.max_message_chars)
+
+
+#: A token is always a lowercase hex prefix of the SHA-256 of the raw stored content.
+_CONTENT_TOKEN_RE: Final = re.compile(r"\A[0-9a-f]{8,16}\Z")
+
+
+def _content_request(
+    cfg: SessionsCfg,
+    message: Any,
+    content_offset: Any,
+    content_limit: Any,
+    content_token: Any,
+) -> tuple[int, int, int, str | None] | None:
+    """Validate the FM-44 continuation arguments before any database is opened.
+
+    Returns ``(message_id, offset, limit, expected_token)`` or ``None`` when the caller
+    asked for the unchanged default listing. Every rejection here is a schema-level
+    ``_BadRequest`` (``E_PARSE``) raised before the profile database is touched, so an
+    invalid combination can never probe row existence, size or timing.
+    """
+    if message is None:
+        if content_offset is not None or content_limit is not None or content_token is not None:
+            raise _BadRequest("content_offset/content_limit/content_token require a message id")
+        return None
+    if isinstance(message, bool) or not isinstance(message, int):
+        raise _BadRequest("message must be an integer message id")
+    if message < 1:
+        raise _BadRequest("message must be >= 1")
+
+    if content_offset is None:
+        offset = 0
+    else:
+        if isinstance(content_offset, bool) or not isinstance(content_offset, int):
+            raise _BadRequest("content_offset must be an integer")
+        if content_offset < 0:
+            raise _BadRequest("content_offset must be >= 0")
+        offset = content_offset
+
+    #: FM-44 keeps the per-chunk ceiling independent of the listing cap, but never lets a
+    #: continuation chunk exceed a deliberately lowered ``sessions.max_message_chars``:
+    #: lowering the configured cap keeps working, raising it is still impossible.
+    chunk_cap = min(CONTENT_CHUNK_MAX, cfg.max_message_chars)
+    if content_limit is None:
+        limit = chunk_cap
+    else:
+        if isinstance(content_limit, bool) or not isinstance(content_limit, int):
+            raise _BadRequest("content_limit must be an integer")
+        if content_limit < 1:
+            raise _BadRequest("content_limit must be >= 1")
+        #: Mirror ``max_chars``: beyond the cap is clamped, never an error.
+        limit = min(content_limit, chunk_cap)
+
+    token: str | None = None
+    if content_token is not None:
+        if not isinstance(content_token, str) or not _CONTENT_TOKEN_RE.match(content_token):
+            raise _BadRequest("content_token must be a lowercase hex digest prefix")
+        token = content_token
+    return message, offset, limit, token
 
 
 def _tool_selectors(
@@ -1756,6 +2006,20 @@ def _not_found(
         "unknown",
         "E_NOT_FOUND",
         f"session {session!r} does not exist in profile {profile!r}",
+        str(db_path),
+        read_at,
+    )
+
+
+def _message_not_found(
+    signal: str, db_path: Path, session: str, message_id: int, read_at: int | None
+) -> dict[str, Any]:
+    """One shape for "no such message id" and "that id is in another session/profile"."""
+    return _error(
+        signal,
+        "unknown",
+        "E_NOT_FOUND",
+        f"message {message_id} does not exist in session {session!r}",
         str(db_path),
         read_at,
     )

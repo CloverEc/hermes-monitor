@@ -110,6 +110,12 @@ ERROR_STATES: Final[dict[str, tuple[str, ...]]] = {
     # states, not ``empty``.
     "E_FORBIDDEN": ("unreachable",),
     "E_CURSOR_INVALID": ("unknown",),
+    # FM-44 (DESIGN §5.9 rule 7): content continuation for one stored message. A stale
+    # token is a defect of the caller's snapshot (restart from offset 0), and a withheld
+    # tool body is a successful read that deliberately releases no body — the same
+    # "more exists / nothing releasable here" disclosure as ``E_AGENT_LIMIT_TRUNCATED``.
+    "E_CONTENT_STALE": ("stale",),
+    "E_CONTENT_WITHHELD": ("ok",),
     # M3.1b (DESIGN §6.5.4): codes the derived host/gateway/agent layer can attach to a
     # signal. Row-only verdict codes (e.g. ``E_WAIT_UNBACKED`` on a ``stalled`` row) are
     # not envelope codes and live in ``core.ops_view.AGENT_REASON_CODES`` instead.

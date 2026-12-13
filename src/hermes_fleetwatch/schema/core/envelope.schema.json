@@ -72,6 +72,8 @@
         "E_PARTIAL_NODE",
         "E_FORBIDDEN",
         "E_CURSOR_INVALID",
+        "E_CONTENT_STALE",
+        "E_CONTENT_WITHHELD",
         "E_HOST_UNREACHABLE",
         "E_GATEWAY_UNKNOWN",
         "E_GATEWAY_PID_AMBIGUOUS",
