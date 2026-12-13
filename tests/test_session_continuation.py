@@ -484,16 +484,20 @@ def test_msg13_row_page_arguments_are_rejected_with_message(
 
 
 def test_msg13b_order_is_vacuous_for_continuation(tmp_path, home: Home, cfg: SessionsCfg) -> None:
-    """N4: a single-body continuation has one row, so ``order`` cannot change the outcome.
+    """N4/F2R-1: a single-body continuation has one row, so ``order`` cannot change the outcome.
 
     Unlike role/since/until/limit/max_chars (rejected fail-closed because they would
     silently drop a filter the caller believed applied), ordering is provably vacuous
-    here: the three calls below must be structurally identical apart from read clocks.
+    here. Seeded over a REAL row (not the not-found path) and compared in full: the
+    continuation value is a pure function of the row and arguments, so every key —
+    chunk, token, offsets, revision — must be byte-identical across order variants.
     """
+    mid = _msg(home, "x" * 9000)
 
-    plain = _call(tmp_path, cfg, message=1)
-    asc = _call(tmp_path, cfg, message=1, order="asc")
-    desc = _call(tmp_path, cfg, message=1, order="desc")
+    plain = _call(tmp_path, cfg, message=mid)
+    asc = _call(tmp_path, cfg, message=mid, order="asc")
+    desc = _call(tmp_path, cfg, message=mid, order="desc")
+    assert plain["state"] == "ok" and plain["value"] is not None
     for other in (asc, desc):
         assert other["code"] == plain["code"]
         assert other["state"] == plain["state"]

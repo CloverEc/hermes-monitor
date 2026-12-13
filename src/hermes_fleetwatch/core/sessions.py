@@ -1725,9 +1725,10 @@ def _char_cap(cfg: SessionsCfg, max_chars: Any) -> int:
     return min(max_chars, cfg.max_message_chars)
 
 
-#: A token is exactly a 16-character lowercase hex prefix of the SHA-256 of the raw
-#: stored content. Short prefixes are rejected at parse time: accepting them would let a
-#: caller weaken the stale/revision check by guessing only the first bytes (review F3).
+#: A token is exactly a 16-character lowercase hex prefix of the SHA-256 over the
+#: domain-tagged, publishable fully-redacted body (see ``_content_token``) — never over
+#: the raw stored row. Short prefixes are rejected at parse time: accepting them would
+#: let a caller weaken the stale/revision check by guessing only the first bytes (review F3).
 _CONTENT_TOKEN_RE: Final = re.compile(r"\A[0-9a-f]{16}\Z")
 
 
