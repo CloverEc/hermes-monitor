@@ -1393,6 +1393,32 @@ def _message_row(
     }
 
 
+def _continuation_metadata(
+    row: Sequence[Any], selectors: frozenset[str], redact: _Redactor
+) -> dict[str, Any]:
+    """Row metadata for a continuation response: no tool-call argument previews.
+
+    A continuation response already carries the body once, in ``content_chunk``. Argument
+    previews (and the raw ``unparsed`` fallback) belong to the default listing, which is
+    the single metadata source; repeating them here would add a second, differently
+    capped view of the same calls and eat the byte budget the body needs (review F10).
+    """
+    metadata = _message_row(row, selectors, 1, redact)
+    calls = metadata.get("tool_calls")
+    if isinstance(calls, Mapping):
+        summary = dict(calls)
+        entries = summary.get("calls")
+        if isinstance(entries, list):
+            summary["calls"] = [
+                {"name": entry.get("name"), "id": entry.get("id")}
+                for entry in entries
+                if isinstance(entry, Mapping)
+            ]
+        summary.pop("unparsed", None)
+        metadata["tool_calls"] = summary
+    return metadata
+
+
 def _content_releasable(text: str, selectors: frozenset[str]) -> bool:
     """Same release rule as ``_visible_content``, applied to the whole stored body."""
     if "results" in selectors:
@@ -1432,7 +1458,7 @@ def _content_document(
     #: even when the redacted projection happens to look the same.
     token = hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()[:CONTENT_TOKEN_CHARS]
 
-    metadata = _message_row(row, selectors, 1, redact)
+    metadata = _continuation_metadata(row, selectors, redact)
     if role == "tool" and not _content_releasable(text, selectors):
         # A tool result that the selectors do not release has no chunk and no token; the
         # code keeps "withheld" distinct from truncated, budget-clamped and denied.

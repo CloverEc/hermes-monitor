@@ -455,6 +455,38 @@ def test_msg13_row_page_arguments_are_rejected_with_message(
     assert param in env["reason"], param
 
 
+def test_msg14_continuation_metadata_omits_tool_call_argument_previews(
+    tmp_path, home: Home, cfg: SessionsCfg
+) -> None:
+    """F10: continuation keeps call identities but never previews their arguments."""
+    calls = json.dumps(
+        [
+            {
+                "id": "call-1",
+                "type": "function",
+                "function": {"name": "lookup", "arguments": '{"q": "' + "x" * 50 + '"}'},
+            }
+        ]
+    )
+    mid = _msg(home, "body", role="assistant", tool_calls=calls)
+    env = _call(tmp_path, cfg, message=mid)
+    metadata = env["value"]["message"]
+    assert metadata["tool_calls"] == {"count": 1, "calls": [{"name": "lookup", "id": "call-1"}]}
+    for key in ("id", "session_id", "role", "timestamp", "tool_calls"):
+        assert key in metadata
+
+    # The listing stays the metadata source, with its own capped argument preview.
+    listing = _call(tmp_path, cfg)
+    row = next(item for item in listing["value"]["messages"] if item["id"] == mid)
+    assert "args" in row["tool_calls"]["calls"][0]
+    assert row["tool_calls"]["calls"][0]["args"].startswith('{"q":')
+
+    # An unparsable call blob has no args preview either, not even the raw fallback.
+    broken = _msg(home, "body", role="assistant", tool_calls="not-json")
+    fallback = _call(tmp_path, cfg, message=broken)["value"]["message"]["tool_calls"]
+    assert fallback == {"count": None, "calls": []}
+
+
 def test_msg10b_huge_content_limit_clamps_instead_of_erroring(
     tmp_path, home: Home, cfg: SessionsCfg
 ) -> None:

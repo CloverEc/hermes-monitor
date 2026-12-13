@@ -246,10 +246,16 @@ unchanged default listing, byte for byte.
   4000); larger values clamp. The serialized response always fits
   `sessions.response_budget_bytes` — a chunk that would not fit is clamped by bytes on a
   code-point boundary and the remainder is served from `next_content_offset`.
-- `content_token` is a short sha256 prefix over the **raw stored** row content (before
+- `content_token` is a 16-hex sha256 prefix over the **raw stored** row content (before
   redaction). Echo it back on the next chunk: if the row changed in between the call
   returns `E_CONTENT_STALE` and the client must restart at offset 0 with a fresh token.
-  A withheld tool-role body returns `E_CONTENT_WITHHELD` with no chunk and no token.
+  Any other 16-hex value is a mismatch, and a shorter or non-hex token is rejected as
+  `E_PARSE`. A withheld tool-role body returns `E_CONTENT_WITHHELD` with no chunk and no
+  token.
+- `message` metadata keeps the ids, role, timestamp and tool-call **name/id**; it omits
+  `tool_calls[].args` previews entirely. The default listing is the metadata source for
+  tool-call arguments, so a continuation response never carries a second, differently
+  capped view of them.
 
 Continuation returns the full **stored** range. It is not "original Telegram message
 recovery": whatever Telegram sent but did not persist (and whatever compaction rewrote)
