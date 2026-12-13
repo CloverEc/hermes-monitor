@@ -657,9 +657,7 @@ def test_session_messages_continuation_matches_over_memory_stdio_and_http(
                     ):
                         result = await session.call_tool("fleet_session_messages", arguments)
                         assert result.isError is False, name
-                        text = "".join(
-                            getattr(item, "text", "") or "" for item in result.content
-                        )
+                        text = "".join(getattr(item, "text", "") or "" for item in result.content)
                         seen[name] = json.loads(text)
         return seen
 

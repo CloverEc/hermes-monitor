@@ -633,9 +633,7 @@ def test_byte_budget_clamp_with_a_multibyte_tail_mixed_with_ascii(tmp_path, home
     assert last["value"]["content_complete"] is True
 
 
-def test_budget_exhaustion_returns_an_explicit_outcome_not_a_livelock(
-    tmp_path, home: Home
-) -> None:
+def test_budget_exhaustion_returns_an_explicit_outcome_not_a_livelock(tmp_path, home: Home) -> None:
     """F1: metadata that alone exceeds the budget must not look like progress.
 
     Twenty calls with maximum-length ids/names keep the metadata far above 2 KiB while
