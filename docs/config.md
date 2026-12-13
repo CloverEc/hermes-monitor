@@ -219,8 +219,66 @@ accepted-then-closed shared-attribution channel from Q1b (FM-34b), not a new per
 | `sessions.allow_profiles` | array of names | `[]` | **Allowlist for the whole tool surface.** A profile not named here is never resolved to a path, never opened, never enumerated and never aggregated. Empty means no profile is readable and every profile-scoped call denies. Literal names only — no wildcards, no prefix matching. The host-level `state.db` and `cron/` rows the host attributes to no profile participate under the literal name `"default"`. See [Profile scope](#profile-scope-fm-34a) below. |
 | `sessions.default_limit` | integer | `30` | Page size when the caller omits `limit`. Must be ≥ 1 and ≤ `max_limit`. |
 | `sessions.max_limit` | integer | `100` | Hard ceiling on page size (1–100; a config cannot raise it above the §5.9 ceiling). A larger `limit` is clamped and the effective value echoed. |
-| `sessions.max_message_chars` | integer | `4000` | Per-message body cap; longer bodies are cut and flagged. |
-| `sessions.response_budget_bytes` | integer | `65536` | Per-response payload budget (1024–262144). Items are trimmed until the page fits; the trailing keys and envelope are added on top of the budget (documented deviation, m3a-m4). |
+| `sessions.max_message_chars` | integer | `4000` | Per-message body cap for the default listing; longer bodies are cut and flagged. The **effective per-chunk cap** for `fleet_session_messages` content continuation is `min(4000, sessions.max_message_chars)`: 4000 is the hard ceiling, so lowering this value below 4000 lowers chunks and raising it above 4000 changes nothing. |
+| `sessions.response_budget_bytes` | integer | `65536` | Per-response payload budget (1024–262144). Items are trimmed until the page fits; FM-44 continuation chunks are clamped to this same budget (zero-deliverable case answers `E_CONTENT_BUDGET_TRUNCATED`); the trailing keys and envelope are added on top of the budget (documented deviation, m3a-m4). |
+
+### Content continuation (FM-44)
+
+`sessions.max_message_chars` still caps the default listing, but it no longer ends the
+story for a single message. `fleet_session_messages` accepts four optional arguments —
+`message`, `content_offset`, `content_limit`, `content_token` — that switch the call from
+a row page to chunked retrieval of **one** stored body. Omit them and the response is the
+unchanged default listing, byte for byte.
+
+- `message` is the `messages.id` the listing already reports. Inside an allow-listed
+  profile, any other id — nonexistent, another session, or another profile's session —
+  returns `E_NOT_FOUND` with state `unknown` (the ordinary message-level shape), never a
+  `content_token`. A profile outside `sessions.allow_profiles` is denied exactly like a
+  profile that does not exist: `E_NOT_FOUND` with state `unreachable` and an empty
+  `source` (QA-001), so denied and unknown profiles are indistinguishable. The only
+  existence signal any call leaks is the caller's own allowlist knowledge; the
+  message-level `E_NOT_FOUND` says nothing beyond "not in this session of this allowed
+  profile".
+- Continuation is **fail-closed on row-page arguments**: `role`, `since`, `until`,
+  `limit` and `max_chars` cannot be combined with `message` and are rejected with
+  `E_PARSE` before any database is opened — never silently ignored. Content paging uses
+  `content_offset`/`content_limit`, not `limit`; the only per-request size knob is
+  `content_limit`. `order` alone is accepted-but-vacuous with `message`: a continuation
+  response is exactly one row, so message-id ordering cannot change it.
+- `content_offset` is a **code-point** offset into the *redacted* text, not the raw row:
+  the whole stored body is redacted before the first slice, so a credential or path that
+  straddles a chunk boundary is masked in the string that gets split. `content_limit`
+  defaults to and can never exceed the effective per-chunk cap
+  `min(4000, sessions.max_message_chars)`; larger values clamp and the echoed
+  `content_limit` is the effective value. The **payload** (the `value` object) is
+  byte-clamped to `sessions.response_budget_bytes`: a chunk that would not fit is
+  clamped by bytes on a code-point boundary and the remainder is served from
+  `next_content_offset`. The fully serialized response is that payload plus the envelope
+  and trailing protocol keys, so it may exceed the nominal payload budget by that
+  bounded overhead (well under 1 KiB for this response shape) — still far below the
+  256 KiB hard cap. If the row's metadata alone leaves room for no code point at all,
+  the response is `E_CONTENT_BUDGET_TRUNCATED` with an empty chunk and a non-null
+  `next_content_offset`: raise `sessions.response_budget_bytes` instead of re-requesting
+  the same offset (lowering `content_limit` cannot help here — the row's metadata alone
+  already exhausts the budget).
+- `content_token` is a 16-hex sha256 prefix over the **publishable, fully-redacted**
+  representation — the same domain-tagged (`fm44-redacted-v1`) string the chunks are
+  sliced from, never the raw row. Two bodies that differ only inside a masked secret
+  publish the same token and the same chunk; a visible edit or a change to the redaction
+  patterns publishes a different one. Echo it back on the next chunk: a mismatch returns
+  `E_CONTENT_STALE` and the client must restart at offset 0 with a fresh token. Any other
+  16-hex value — including a token from the old raw-row basis — is a mismatch, and a
+  shorter or non-hex token is rejected as `E_PARSE`. A withheld tool-role body returns
+  `E_CONTENT_WITHHELD` with no chunk and no token.
+- `message` metadata keeps the ids, role, timestamp and tool-call **name/id**; it omits
+  `tool_calls[].args` previews entirely. The default listing is the metadata source for
+  tool-call arguments, so a continuation response never carries a second, differently
+  capped view of them.
+
+Continuation returns the full **stored** range. It is not "original Telegram message
+recovery": whatever Telegram sent but did not persist (and whatever compaction rewrote)
+is out of scope. Row pagination (`has_more`/`next_cursor`) and content pagination
+(`has_more_content`/`next_content_offset`) are separate fields and are never conflated.
 
 Profile names must match the directory grammar: start alphanumeric, then letters,
 digits, `.`, `_` or `-`, at most 64 characters. A name that cannot be a single
