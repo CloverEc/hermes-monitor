@@ -105,6 +105,7 @@ EXPECTED_TOOLS: Final[tuple[str, ...]] = (
     "fleet_task_comments",
     "fleet_task_events",
     "fleet_workers",
+    "fleet_info",
 )
 
 #: Ordered plan. ``--run`` executes exactly these names in this order.

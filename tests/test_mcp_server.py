@@ -118,7 +118,7 @@ def _list_tools(cfg: Config) -> list[Any]:
 
 
 def test_advertises_exactly_the_published_tools(cfg: Config) -> None:
-    assert len(TOOL_NAMES) == 17
+    assert len(TOOL_NAMES) == 18
     assert [tool.name for tool in _list_tools(cfg)] == list(TOOL_NAMES)
 
 
@@ -1334,7 +1334,7 @@ def _kanban_cfg(home: Home, include: list[str], **kanban: Any) -> Config:
 
 
 def test_kanban_tools_are_advertised_over_stdio_and_http(cfg: Config) -> None:
-    """One registry, two transports: the HTTP handshake must advertise the same 17 tools."""
+    """One registry, two transports: the HTTP handshake must advertise the same 18 tools."""
     server = server_mod.build_server(cfg, host="127.0.0.1", port=8765)
     app = server.streamable_http_app()
 

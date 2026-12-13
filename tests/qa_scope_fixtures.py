@@ -21,7 +21,7 @@ Vocabulary (fixed by the QA-001 brief):
 The forbidden profile deliberately gets a goal, a cron job, a log line, a
 session with a message, a gateway lock, a heartbeat row, a served/parked entry,
 a platform row, a board task, a comment, an event and a run — so one forgotten
-collector shows up as a sentinel in one of the 17 tool responses.
+collector shows up as a sentinel in one of the 18 tool responses.
 """
 
 from __future__ import annotations

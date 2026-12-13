@@ -1,0 +1,26 @@
+{
+ "name": "fleet_info",
+ "description": "The running FleetWatch process's own identity, kept separate from the Hermes gateway version/commit that fleet_status reports from gateway_state.json: the installed hermes-fleetwatch distribution version (with which source answered), the build kind (git/wheel/frozen/unknown), the commit the running package was imported from — captured once at import, so a post-startup checkout never changes the answer — the dirty flag as it stood at import, the process start instant in UTC, and a minimal tool fingerprint (count, SHA-256 of the sorted tool names, envelope schema version). Unobservable facts are null with a short path-free build_reason; a non-git tree never reports a guessed commit; the document stays well under 2 KB and carries no absolute path, user name, profile/board name or credential.",
+ "inputSchema": {
+  "type": "object",
+  "properties": {},
+  "required": [],
+  "additionalProperties": false
+ },
+ "outputSchema": {
+  "$ref": "core/envelope.schema.json"
+ },
+ "x-payload-keys": [
+  "fleetwatch_version",
+  "version_source",
+  "build_kind",
+  "commit_sha",
+  "dirty",
+  "build_reason",
+  "started_at_epoch",
+  "started_at_iso",
+  "tool_count",
+  "tools_sha256",
+  "tools_schema_version"
+ ]
+}

@@ -50,7 +50,7 @@ asserted here. Codex stdio is the shortest path regardless; §4.2 has the exact 
 
 ## 1. What the connector gets
 
-Seventeen read-only tools, each answering with one DESIGN §3.2 envelope:
+Eighteen read-only tools, each answering with one DESIGN §3.2 envelope:
 
 | tool | what it reads |
 | --- | --- |
@@ -65,6 +65,7 @@ Seventeen read-only tools, each answering with one DESIGN §3.2 envelope:
 | `fleet_agents` | agent inventory from durable session columns, with usage and delegation roll-ups ([contract](fleet-usage.md)) |
 | `fleet_providers` | configured providers and delegation role routes per allow-listed profile, read from local config: model names, `host[:port]`, and whether the ledger saw the provider ([contract](fleet-providers.md)) |
 | `fleet_provider_limits` | one row per profile/provider whose limit, quota, reset and plan fields are all `null` with a closed `NA_*` reason ([contract](fleet-providers.md)) |
+| `fleet_info` | the running FleetWatch process's own identity: distribution version, build kind, the commit captured once at import (no re-read, never a guessed SHA), the import instant, and a minimal tool fingerprint. Server-scoped, so it sits outside the profile/board permission gate, and it never reports the gateway's `code_version`/`code_sha` — those stay in `fleet_status` ([contract](config.md#fleet_info-server-self-identification-fm-35)) |
 | `fleet_boards` | the boards named in `boards.include`, each with host identity, counts by status and last activity; an unreadable board keeps a coded row instead of vanishing ([contract](kanban.md)) |
 | `fleet_tasks` | one allowed board's task rows, offset-paged with `has_more` / `next_offset`, titles redacted and the page bounded by a byte budget ([contract](kanban.md)) |
 | `fleet_task_detail` | one task by id, with a redacted body excerpt, parent/child links and comment/event **counts** only; an unknown id is `E_NOT_FOUND` ([contract](kanban.md)) |
@@ -78,7 +79,7 @@ detection: We respect the `readOnlyHint` tool annotation… Tools without this h
 write actions", and write actions require confirmation (the approval can be remembered for a
 conversation)
 ([custom MCP server docs](https://developers.openai.com/api/docs/guides/custom-mcp-server.md)).
-So the seventeen tools are not treated as writes at all; a tool that lacked the hint would be.
+So the eighteen tools are not treated as writes at all; a tool that lacked the hint would be.
 
 ## 2. The authentication reality check (read this before anything else)
 
@@ -240,7 +241,7 @@ your build ships.
    first or every call returns `401`.
 6. Review the risk warning, tick **I understand and want to continue**, then select
    **Create as a plugin**.
-7. Review the discovered tools and metadata (all seventeen, each flagged read-only). Only
+7. Review the discovered tools and metadata (all eighteen, each flagged read-only). Only
    admins/owners can **Publish** the plugin for the workspace — Admin Console → **Plugins** →
    **Drafts** → **Publish**; Enterprise/Edu testers can use it before it is published.
 

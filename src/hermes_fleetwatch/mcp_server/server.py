@@ -526,6 +526,14 @@ def build_server(
             tmp_root=tmp_root,
         )
 
+    @server.tool(
+        name="fleet_info",
+        description=documents["fleet_info"]["description"],
+        annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False),
+    )
+    def fleet_info() -> dict[str, Any]:
+        return tool_impl.fleet_info_document(cfg)
+
     _bind_published_descriptors(server)
     for bound in _declared_tools(server):
         bound.fn = tool_impl.guard_internal_errors(bound.fn, cfg)

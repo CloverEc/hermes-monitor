@@ -77,6 +77,7 @@ TOOL_CALLS: dict[str, dict[str, Any]] = {
     "fleet_task_comments": {"board": ALPHA, "task_id": "qaT1", "include_body": True},
     "fleet_task_events": {"board": ALPHA, "task_id": "qaT1"},
     "fleet_workers": {"board": ALPHA, "profile": NX},
+    "fleet_info": {},
 }
 
 #: Substrings that must never appear in a response while the allowlist hides them.
@@ -133,11 +134,12 @@ def _walk_paths(value: Any, path: str = "$") -> list[tuple[str, str]]:
 
 
 def test_every_tool_hides_the_denied_profile_in_process(qa_cfg: Config, tmp_path: Path) -> None:
-    """All 17 tools, the in-memory transport: no name, id, sentinel or board id escapes."""
+    """All 18 tools, the in-memory transport: no name, id, sentinel or board id escapes."""
     assert set(TOOL_CALLS) == {
         "fleet_snapshot",
         "fleet_findings",
         "fleet_status",
+        "fleet_info",
         "fleet_sessions",
         "fleet_session_messages",
         "fleet_session_search",
@@ -162,7 +164,7 @@ def test_every_tool_hides_the_denied_profile_in_process(qa_cfg: Config, tmp_path
 
 
 def test_every_tool_hides_the_denied_profile_over_http(qa_cfg: Config) -> None:
-    """Same 17 tools through the StreamableHTTP app — the transport must not change the answer."""
+    """Same 18 tools through the StreamableHTTP app — the transport must not change the answer."""
     server = server_mod.build_server(qa_cfg, host="127.0.0.1", port=8765)
     app = server.streamable_http_app()
     open_stream = streamable_http_mod.streamablehttp_client

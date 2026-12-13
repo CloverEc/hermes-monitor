@@ -400,6 +400,69 @@ belongs to the entry that changed it; earlier, still-correct counts stay as reco
     `schema/fleetwatch-config.schema.json` document every config section, validated by a
     stdlib-only test.
 
+- **FM-35 — FleetWatch's own identity is a first-class tool (`fleet_info`).** Operators could see
+  each node's Hermes gateway version and commit, but nothing could answer "which FleetWatch build
+  is running, and from which commit?" without a shell on the host. A new server-scoped read tool
+  reports exactly that. It is deliberately **not** merged into the gateway fields: `fleet_status`
+  and `fleet_snapshot` describe the *monitored* gateway from `gateway_state.json`, while
+  `fleet_info` describes the *observer* process, so a drifted monitor can never be mistaken for a
+  drifted gateway.
+  - **One new tool, not extra fields elsewhere** (18 advertised tools on the same single registry
+    for stdio and StreamableHTTP; the other seventeen contracts are untouched). Profile- and
+    board-scoped tools answer under a permission gate where "denied" and "absent" must stay
+    indistinguishable; a server-wide identity query belongs outside that surface, so its empty
+    argument list, allow-gating and redaction are unchanged and it never widens what the existing
+    tools disclose. Published in a new `schema/fleet_info.json`.
+  - **What it reports, fail-safe.** `fleetwatch_version` from `importlib.metadata` on the imported
+    distribution (falling back to the static attribute, then `null` plus a path-free reason);
+    `build_kind` `git` / `wheel` / `frozen` (a `sys._MEIPASS` bundle) / `unknown`; `commit_sha`
+    and a `dirty` flag **captured once at import** from the git tree the package actually lives
+    in — never re-read, so a `git checkout` after start-up cannot change a running server's
+    answer; `started_at_epoch` / `started_at_iso` from the import instant (not the call time),
+    always at or before the envelope's `read_at`; and a minimal tool fingerprint (`tool_count`, a
+    SHA-256 over the sorted tool names, the envelope schema version) with no schemas. Unobservable
+    facts are `null`: a wheel or frozen bundle reports no commit rather than a plausible-but-wrong
+    SHA, and detached and unborn checkouts are handled explicitly. The document stays under 2 KB
+    and carries no absolute path, user name, profile/board name or credential (asserted in tests).
+  - **Read-only plumbing, narrowly widened.** The subprocess allowlist gains exactly one pair,
+    `git status --porcelain`, used at import for the dirty flag; `status` without `--porcelain`
+    stays refused. No network call, no new dependency, nothing written.
+  - **Review round 1 hardening.** Three defects found by the independent review and fixed with
+    failing tests written first:
+    - *Ambient git environment*: `git` prefers an inherited `GIT_DIR`/`GIT_WORK_TREE` over its
+      `-C` argument, so a server started from a hook or build shell could have donated an
+      unrelated repository's HEAD. Every allowlisted probe now runs with all `GIT_*` variables
+      scrubbed from the child environment (`proc.child_env`); FleetWatch pins its targets with
+      `-C` and needs no GIT_* pass-through.
+    - *Installed layouts classify from location*: a package copy under `site-packages`/
+      `dist-packages` — with matching metadata (`wheel`) or without it (`unknown`, reason
+      recorded) — is no longer examined through a repository that merely happens to surround
+      the venv; the git probe runs only for trees that genuinely are the checkout.
+    - *Version follows the loaded copy*: distribution metadata answers for the first installed
+      distribution matching the name, not necessarily the imported copy (`PYTHONPATH` shadows).
+      Metadata is trusted only when it describes the loaded package (wheel layout or editable
+      root above it); otherwise the loaded module's static `__version__` is reported, with a
+      short path-free reason.
+    - Documentation count: `docs/chatgpt-connect.md` §1 now says eighteen tools, matching the
+      table that already listed `fleet_info`.
+  - **Review round 2 hardening.** The version-trust rule itself had a false-negative: PEP 610
+    writes `direct_url.json` for *every* direct-origin install (local wheel file, local
+    directory, VCS), not only PEP 660 editables, and treating any sidecar as an editable root
+    made ordinary installs report `static`/`unknown` with a wrong "different copy" reason.
+    Only `dir_info.editable` now switches to the ancestor check — everything else is decided
+    by the layout test, with `file:` URLs percent-decoded (`urllib.request.url2pathname`), so
+    an editable checkout containing spaces vouches for itself. The 160-character reason budget
+    clips at a word boundary instead of mid-word. Covered by direct-unit tests for
+    `archive_info`/plain `dir_info`/`vcs_info`/editable-mismatch/percent-escape shapes.
+    Round 3 additionally routed the envelope-level `reason` through the same word-boundary
+    clip, so it never disagrees with `build_reason`.
+  - **Base CI matrix compatibility.** Identity-capture tests are stdlib-only and run in every job.
+    The two transport-dependent tests (`stdio/HTTP parity`, `--check` listing) import
+    `mcp`/`httpx` lazily behind `pytest.importorskip` and self-skip in the base matrix, which
+    installs no optional extra — mirroring the documented Q1b precedent
+    (`tests/test_qa_q1b_residuals.py`) rather than adding another workflow-level `--ignore`; the
+    dedicated `mcp` job and both full local runs execute them.
+
 - **FM-34b — Q1b residual channels closed (evidence paths, heartbeats, comment stats, shared-log ids).**
   Production QA of the FM-34a gate found four channels that still disclosed a hidden profile
   by identity or by derived value; each is closed here as a tightening only (no new permission,

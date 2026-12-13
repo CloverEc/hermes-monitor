@@ -23,6 +23,7 @@ Design notes:
 from __future__ import annotations
 
 import functools
+import hashlib
 import json
 import re
 import time
@@ -30,7 +31,7 @@ from collections.abc import Callable, Iterable, Sequence
 from pathlib import Path
 from typing import Any, Final
 
-from hermes_fleetwatch.core import envelope, is_platform_skip
+from hermes_fleetwatch.core import SCHEMA_VERSION, envelope, identity, is_platform_skip
 from hermes_fleetwatch.core.config import Config
 from hermes_fleetwatch.core.kanban_ro import (
     KANBAN_SIGNAL_BOARDS,
@@ -74,6 +75,7 @@ __all__ = [
     "TOOL_NAMES",
     "guard_internal_errors",
     "findings_document",
+    "fleet_info_document",
     "kanban_boards_document",
     "kanban_task_comments_document",
     "kanban_task_detail_document",
@@ -112,6 +114,7 @@ TOOL_NAMES: Final[tuple[str, ...]] = (
     "fleet_task_comments",
     "fleet_task_events",
     "fleet_workers",
+    "fleet_info",
 )
 
 #: States that make a whole-document read "not clean" even when the document is returned.
@@ -508,6 +511,86 @@ def status_document(
         source=_source_label(snapshot),
         read_at=int(snapshot.read_at),
     )
+
+
+# --- self-identity (FM-35) -----------------------------------------------------------
+
+#: Byte ceiling for one ``fleet_info`` document; identity is a handful of scalars and must
+#: never grow with the fleet. The guard below trims only the free-text reason.
+_FLEET_INFO_BUDGET_BYTES: Final = 2048
+
+_FLEET_INFO_REASON_CHARS: Final = 160
+
+
+def _clip_reason(reason: str) -> str:
+    """Trim free text to the budget at a word boundary, never mid-word (round-2 review)."""
+    if len(reason) <= _FLEET_INFO_REASON_CHARS:
+        return reason
+    clipped = reason[:_FLEET_INFO_REASON_CHARS]
+    cut = clipped.rfind(" ")
+    return clipped if cut <= 0 else clipped[:cut]
+
+
+def _tools_fingerprint() -> dict[str, Any]:
+    """``tool_count`` plus a SHA-256 over the sorted advertised names (no schemas)."""
+    names = sorted(TOOL_NAMES)
+    return {
+        "tool_count": len(names),
+        "tools_sha256": hashlib.sha256("\n".join(names).encode("utf-8")).hexdigest(),
+        "tools_schema_version": SCHEMA_VERSION,
+    }
+
+
+def fleet_info_document(cfg: Config, *, read_at: int | None = None) -> dict[str, Any]:
+    """The running FleetWatch process's own version, build commit and start instant (FM-35).
+
+    Deliberately **not** a projection of ``fleet_status``: the Hermes gateway version/commit
+    there comes from ``gateway_state.json`` and describes the thing being monitored. This is
+    the observer's identity — the FleetWatch distribution version, the commit the *running*
+    package was imported from (captured once at import, never re-read per call), and the
+    process start instant. Merging the two would make a drifted monitor look like a drifted
+    gateway.
+
+    Every unobservable fact is ``None`` with a short path-free ``build_reason``; a non-git
+    tree never gets a plausible SHA, and no absolute path, user, profile, board or credential
+    is included. The value is re-redacted at the boundary like every other tool.
+    """
+    ident = identity.identity()
+    fingerprint = _tools_fingerprint()
+    value: dict[str, Any] = {
+        "fleetwatch_version": ident.version,
+        "version_source": ident.version_source,
+        "build_kind": ident.build_kind,
+        "commit_sha": ident.commit_sha,
+        "dirty": ident.dirty,
+        "build_reason": _clip_reason(ident.reason),
+        "started_at_epoch": ident.started_at_epoch,
+        "started_at_iso": identity.started_at_iso(ident.started_at_epoch),
+        **fingerprint,
+    }
+    state = "ok"
+    code: str | None = None
+    reason = ""
+    if ident.version is None or ident.build_kind == "unknown":
+        state = "unknown"
+        code = "E_VERSION_UNAVAILABLE"
+        reason = _clip_reason(ident.reason) or "self-identity is unavailable"
+    document = envelope(
+        "fleetwatch.info",
+        value=_redactor(cfg)(value),
+        state=state,
+        code=code,
+        reason=reason,
+        source="process",
+        read_at=read_at,
+    )
+    # Defensive: the payload is fixed-size, but a pathological extra redaction pattern must
+    # not push the document over budget. Trim only the free-text reason; never a fact.
+    while len(json.dumps(document, ensure_ascii=False)) > _FLEET_INFO_BUDGET_BYTES:
+        if not document["value"]["build_reason"]:
+            break
+        document["value"]["build_reason"] = document["value"]["build_reason"][:-40]
+    return document
 
 
 def _value_of(section: Any, key: str, default: Any) -> Any:
