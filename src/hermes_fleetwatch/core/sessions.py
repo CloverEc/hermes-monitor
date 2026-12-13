@@ -1423,7 +1423,7 @@ def _content_document(
             {"profile": profile, "session": session, "message": metadata, "content_withheld": True},
         )
 
-    if expected_token is not None and not token.startswith(expected_token):
+    if expected_token is not None and token != expected_token:
         return _error(
             signal,
             "stale",
@@ -1653,8 +1653,10 @@ def _char_cap(cfg: SessionsCfg, max_chars: Any) -> int:
     return min(max_chars, cfg.max_message_chars)
 
 
-#: A token is always a lowercase hex prefix of the SHA-256 of the raw stored content.
-_CONTENT_TOKEN_RE: Final = re.compile(r"\A[0-9a-f]{8,16}\Z")
+#: A token is exactly a 16-character lowercase hex prefix of the SHA-256 of the raw
+#: stored content. Short prefixes are rejected at parse time: accepting them would let a
+#: caller weaken the stale/revision check by guessing only the first bytes (review F3).
+_CONTENT_TOKEN_RE: Final = re.compile(r"\A[0-9a-f]{16}\Z")
 
 
 def _content_request(
@@ -1706,7 +1708,7 @@ def _content_request(
     token: str | None = None
     if content_token is not None:
         if not isinstance(content_token, str) or not _CONTENT_TOKEN_RE.match(content_token):
-            raise _BadRequest("content_token must be a lowercase hex digest prefix")
+            raise _BadRequest("content_token must be exactly 16 lowercase hex characters")
         token = content_token
     return message, offset, limit, token
 

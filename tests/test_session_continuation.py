@@ -401,6 +401,10 @@ def test_msg10_invalid_combinations_are_rejected_before_any_db_read(
         {"message": 1, "content_offset": "0"},
         {"message": 0},
         {"message": "1"},
+        {"message": 1, "content_token": "abcdef12"},
+        {"message": 1, "content_token": "a" * 15},
+        {"message": 1, "content_token": "a" * 17},
+        {"message": 1, "content_token": "A" * 16},
         {"message": 1, "content_token": "NOT-HEX"},
         {"message": 1, "cursor": "eyJ2IjoxfQ"},
     ]
@@ -409,6 +413,25 @@ def test_msg10_invalid_combinations_are_rejected_before_any_db_read(
         assert env["code"] == "E_PARSE", kwargs
         assert env["state"] == "unknown", kwargs
         assert env["value"] is None, kwargs
+
+
+def test_msg10d_short_token_prefix_is_rejected_and_full_mismatch_is_stale(
+    tmp_path, home: Home, cfg: SessionsCfg
+) -> None:
+    """F3: only the exact 16-hex token is accepted; a real prefix is still E_PARSE."""
+    body = "g" * 40
+    mid = _msg(home, body)
+    full = _token(body)
+    assert len(full) == 16
+    for short in (full[:8], full[:12], full[:15]):
+        env = _call(tmp_path, cfg, message=mid, content_token=short)
+        assert env["code"] == "E_PARSE", short
+        assert env["state"] == "unknown", short
+    stale = _call(tmp_path, cfg, message=mid, content_token="0" * 16)
+    assert stale["code"] == "E_CONTENT_STALE"
+    assert stale["state"] == "stale"
+    fresh = _call(tmp_path, cfg, message=mid, content_token=full)
+    assert fresh["code"] is None
 
 
 def test_msg10b_huge_content_limit_clamps_instead_of_erroring(

@@ -71,8 +71,8 @@
       },
       "content_token": {
         "type": "string",
-        "pattern": "^[0-9a-f]{8,16}$",
-        "description": "Opaque token from a previous chunk. A mismatch answers E_CONTENT_STALE: restart from content_offset 0."
+        "pattern": "^[0-9a-f]{16}$",
+        "description": "Opaque token from a previous chunk; exactly 16 lowercase hex characters. A mismatch answers E_CONTENT_STALE: restart from content_offset 0. Shorter tokens are rejected as E_PARSE."
       }
     },
     "required": ["profile", "session"],
