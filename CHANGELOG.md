@@ -14,6 +14,23 @@ belongs to the entry that changed it; earlier, still-correct counts stay as reco
 
 ### Added
 
+- **FM-39 A2 — identity matrix fixtures + Phase A documentation (design §6; stacked on #32).**
+  Adds `tests/test_node_key_matrix.py`, a synthetic-home matrix over the identity axes: an
+  upgrade (new gateway `code_sha`) churns only the legacy `node_id` version segment while
+  `node_key`/`node_key_scope` stay fixed on snapshot/findings/status — and boards/workers,
+  which keep their documented Phase A `noversion` tail, are byte-identical across it; a
+  clone (same install id, differing hostname) is `ambiguous=true` on all five publishers
+  and never merged; two homes with the **same basename** under one install are pinned as
+  publishing identical scopes with the `--node` prefix join failing closed (review F4) and
+  the limitation is now named in the published `x-identity-schema` annotation, identically
+  in all five schema files, with the Phase B intent; two homes with distinct basenames stay
+  two scopes, unambiguously; a missing `install_id` is provisional/null on every publisher
+  and unreachable by any prefix; a string that is both a board slug and a home basename
+  stays two separate axes with no cross-join; and `--node` precedence is pinned as
+  configured name → home basename → durable `node_key` prefix. `DESIGN.md` §3.1 and
+  `docs/kanban.md` now describe `node_key` as the permanent contract and `node_id` as the
+  transitional legacy string. No behavior change: `node_id` values, the 18 tool names and
+  every `ERROR_STATES` code are untouched, and Phase B remains unauthorized.
 - **FM-39 A-core — additive `node_key` identity contract (design §3/§4).** Every
   identity-publishing surface (`fleet_snapshot`'s `value.node`, the per-row `identity` block
   of `fleet_findings`/`fleet_status`, and the `host` block of `fleet_boards`/`fleet_workers`)

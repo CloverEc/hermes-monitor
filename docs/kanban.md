@@ -71,7 +71,7 @@ No arguments. One row per allowlisted board:
 
 | field | meaning |
 | --- | --- |
-| `host` | `node_id`, `install_id`, `hostname` and `durable` for the home that owns the board |
+| `host` | identity block for the home that owns the board: `node_id` (the legacy string — boards keep its pre-existing `noversion` tail until Phase B), `install_id`, `hostname`, `node_key`, `node_key_scope` (`node_key` + the `home` basename), `home_rel`, `version_segment`, `durable`, `provisional` and `ambiguous` (FM-39 Phase A) |
 | `home` | the Hermes home the board was found under |
 | `profile` | the home directory's name (how a profile home is usually labelled) |
 | `board` | the board slug |
