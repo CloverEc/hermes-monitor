@@ -94,10 +94,15 @@ CONTENT_CHUNK_MAX: Final = 4000
 #: explicit budget outcome that tells it to change the budget instead (review F1).
 CONTENT_BUDGET_EXHAUSTED_CODE: Final = "E_CONTENT_BUDGET_TRUNCATED"
 
-#: FM-44: length of the integrity token (a truncated SHA-256 hex prefix). The token is
-#: computed over the RAW stored row content, before redaction, so it detects a revision
-#: change rather than a change in the configured redaction patterns.
+#: FM-44: length of the integrity token (a truncated SHA-256 hex prefix).
 CONTENT_TOKEN_CHARS: Final = 16
+
+#: FM-44: domain-separation tag hashed in front of the token basis. The basis is the
+#: publishable representation — the fully-redacted, post-authorization string the chunks
+#: are sliced from — never the raw stored row. Two rows whose only difference is hidden
+#: by redaction therefore share one token, and a future representation/format change can
+#: move to a new tag instead of silently colliding with the old domain.
+CONTENT_TOKEN_DOMAIN: Final = "fm44-redacted-v1"
 
 #: Per-list cap for the recorded relation tables; oversized lists set ``truncated``.
 RELATION_LIMIT: Final = 100
@@ -1426,6 +1431,20 @@ def _content_releasable(text: str, selectors: frozenset[str]) -> bool:
     return "errors" in selectors and _looks_like_error(text)
 
 
+def _content_token(releasable: str) -> str:
+    """FM-44 integrity token over the publishable, fully-redacted body.
+
+    Domain separation: ``CONTENT_TOKEN_DOMAIN`` is hashed in front of the redacted string
+    with a NUL separator, so a future representation change can pick a new tag instead of
+    colliding with this token domain. The result is exactly ``CONTENT_TOKEN_CHARS``
+    lowercase hex characters; the raw row never enters the hash.
+    """
+    material = (
+        CONTENT_TOKEN_DOMAIN.encode("ascii") + b"\x00" + releasable.encode("utf-8", "surrogatepass")
+    )
+    return hashlib.sha256(material).hexdigest()[:CONTENT_TOKEN_CHARS]
+
+
 def _content_document(
     signal: str,
     db_path: Path,
@@ -1454,9 +1473,6 @@ def _content_document(
     role = str(data.get("role") or "")
     raw = data.get("content")
     text = raw if isinstance(raw, str) else ("" if raw is None else str(raw))
-    #: Integrity token over the RAW stored row: a revision change invalidates old chunks
-    #: even when the redacted projection happens to look the same.
-    token = hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()[:CONTENT_TOKEN_CHARS]
 
     metadata = _continuation_metadata(row, selectors, redact)
     if role == "tool" and not _content_releasable(text, selectors):
@@ -1471,6 +1487,14 @@ def _content_document(
             read_at,
             {"profile": profile, "session": session, "message": metadata, "content_withheld": True},
         )
+
+    #: Integrity token over the publishable representation: the fully-redacted body the
+    #: chunks are sliced from, with a domain tag in front. Raw length, raw hash and any
+    #: secret-only delta are deliberately absent, so two rows that differ only inside a
+    #: masked span publish the same token; a visible edit or a redaction-policy change
+    #: moves it. The tag keeps a future representation change out of this token domain.
+    releasable = redact(text)
+    token = _content_token(releasable)
 
     if expected_token is not None and token != expected_token:
         return _error(
@@ -1489,7 +1513,6 @@ def _content_document(
             },
         )
 
-    releasable = redact(text)
     total = len(releasable)
     start = min(offset, total)
     budget = min(cfg.response_budget_bytes, MAX_RESPONSE_BUDGET)

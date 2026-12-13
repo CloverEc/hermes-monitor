@@ -20,8 +20,8 @@ import pytest
 
 import hermes_fleetwatch
 from hermes_fleetwatch.core import sessions
-from hermes_fleetwatch.core.config import SessionsCfg
-from hermes_fleetwatch.core.redact import REDACTED
+from hermes_fleetwatch.core.config import RedactionCfg, SessionsCfg
+from hermes_fleetwatch.core.redact import REDACTED, redact_text
 from hermes_fleetwatch.core.sessions import session_messages
 from tests.test_sessions import BASE, Home
 
@@ -70,8 +70,17 @@ def _call(tmp_path, cfg: SessionsCfg, *, home: Home | None = None, **kw):
     return session_messages(**base)
 
 
-def _token(raw: str) -> str:
-    return hashlib.sha256(raw.encode("utf-8", "surrogatepass")).hexdigest()[:16]
+#: The public token domain, pinned as a contract: the implementation may not silently
+#: change the tag (that would redefine the token basis without a version bump).
+_TOKEN_DOMAIN = "fm44-redacted-v1"
+
+
+def _token(public_body: str) -> str:
+    """Expected token over the publishable (fully-redacted) body, per the contract."""
+    material = (
+        _TOKEN_DOMAIN.encode("ascii") + b"\x00" + public_body.encode("utf-8", "surrogatepass")
+    )
+    return hashlib.sha256(material).hexdigest()[:16]
 
 
 def _collect(tmp_path, cfg: SessionsCfg, message: int, **kw) -> tuple[str, dict]:
@@ -384,6 +393,12 @@ def test_msg09_tool_body_is_withheld_with_no_chunk_or_token(
     assert "next_content_offset" not in value
     assert value["message"]["content_withheld"] is True
     assert value["message"]["content"] is None
+    # Withheld precedes any token comparison: a caller-supplied token never gets the
+    # chance to be judged (no stale oracle over a body it may not read).
+    guarded = _call(tmp_path, cfg, message=mid, content_offset=4, content_token="0" * 16)
+    assert guarded["code"] == "E_CONTENT_WITHHELD"
+    assert guarded["state"] == "ok"
+    assert "content_token" not in json.dumps(guarded)
 
 
 def test_msg09b_tool_body_is_released_with_the_results_selector(
@@ -709,14 +724,147 @@ def test_budget_exhaustion_returns_an_explicit_outcome_not_a_livelock(tmp_path, 
     assert env["code"] not in {stale["code"], complete["code"]}
 
 
-def test_token_is_independent_of_redaction(tmp_path, home: Home, cfg: SessionsCfg) -> None:
+def test_token_tracks_the_redacted_representation(tmp_path, home: Home, cfg: SessionsCfg) -> None:
+    """F2: the token covers the publishable body, never the raw stored row."""
     body = "prefix api_key=" + "T" * 30
     mid = _msg(home, body)
     env = _call(tmp_path, cfg, message=mid)
     value = env["value"]
-    assert value["content_token"] == _token(body)  # raw row, before redaction
+    assert value["content_token"] == _token(value["content_chunk"])
+    assert value["content_token"] != _token(body)  # raw row would be a different domain
     assert REDACTED in value["content_chunk"]
     assert value["content_total_chars"] == len(value["content_chunk"])
+
+
+# --- F2: the token basis is the publishable representation ---------------------------
+
+
+def test_f2_token_domain_tag_is_pinned_to_the_public_contract() -> None:
+    assert sessions.CONTENT_TOKEN_DOMAIN == _TOKEN_DOMAIN
+
+
+def test_f2_secret_only_change_publishes_identical_token_and_chunk(
+    tmp_path, home: Home, cfg: SessionsCfg
+) -> None:
+    """R1: a difference redaction erases never reaches the token or public metadata."""
+    shorter = _msg(home, "hello sk-" + "A" * 24 + " world")
+    longer = _msg(home, "hello sk-" + "B" * 40 + " world")
+    first = _call(tmp_path, cfg, message=shorter)
+    second = _call(tmp_path, cfg, message=longer)
+    assert first["state"] == second["state"] == "ok"
+    assert first["value"]["content_token"] == second["value"]["content_token"]
+    assert first["value"]["content_chunk"] == second["value"]["content_chunk"]
+    assert first["value"]["content_total_chars"] == second["value"]["content_total_chars"]
+    assert first["value"]["units"] == second["value"]["units"]
+    # The only legitimately different metadata is row identity (two distinct rows).
+    identity = {"id", "display_order", "message_uid"}
+    assert {
+        key: value for key, value in first["value"]["message"].items() if key not in identity
+    } == {key: value for key, value in second["value"]["message"].items() if key not in identity}
+    assert first["value"]["content_token"] == _token(first["value"]["content_chunk"])
+
+
+def test_f2_visible_word_change_is_stale_at_a_later_offset(
+    tmp_path, home: Home, cfg: SessionsCfg
+) -> None:
+    mid = _msg(home, "alpha beta gamma delta epsilon")
+    first = _call(tmp_path, cfg, message=mid, content_offset=0, content_limit=6)
+    token = first["value"]["content_token"]
+    assert first["value"]["content_chunk"] == "alpha "
+    home.con.execute(
+        "UPDATE messages SET content = ? WHERE id = ?",
+        ("alpha omega gamma delta epsilon", mid),
+    )
+    home.con.commit()
+    # The first six characters are unchanged, but the publishable body is not: stale.
+    stale = _call(tmp_path, cfg, message=mid, content_offset=6, content_token=token)
+    assert stale["state"] == "stale"
+    assert stale["code"] == "E_CONTENT_STALE"
+    assert stale["value"]["content_offset"] == 0
+    assert "content_chunk" not in stale["value"]
+    assert "content_token" not in stale["value"]
+    fresh = _call(tmp_path, cfg, message=mid)
+    assert fresh["value"]["content_token"] != token
+    assert fresh["value"]["content_chunk"].startswith("alpha omega")
+
+
+def test_f2_redaction_policy_change_is_stale_at_a_later_offset(
+    tmp_path, home: Home, cfg: SessionsCfg
+) -> None:
+    """R3: tightening redaction changes the public body, so the old token is stale."""
+    body = "public hunter2 value stays readable here"
+    mid = _msg(home, body)
+    unmasked = _call(tmp_path, cfg, message=mid)
+    token = unmasked["value"]["content_token"]
+    assert "hunter2" in unmasked["value"]["content_chunk"]
+    stricter = RedactionCfg(extra_patterns=(r"hunter2",))
+    stale = _call(
+        tmp_path,
+        cfg,
+        message=mid,
+        content_offset=4,
+        content_token=token,
+        redaction=stricter,
+    )
+    assert stale["state"] == "stale"
+    assert stale["code"] == "E_CONTENT_STALE"
+    fresh = _call(tmp_path, cfg, message=mid, redaction=stricter)
+    assert fresh["value"]["content_token"] != token
+    assert "hunter2" not in fresh["value"]["content_chunk"]
+    assert REDACTED in fresh["value"]["content_chunk"]
+
+
+def test_f2_straddling_secret_concatenates_to_the_redacted_whole(
+    tmp_path, home: Home, cfg: SessionsCfg
+) -> None:
+    secret = "sk-" + "Q" * 24
+    body = "head " + secret + " tail"
+    boundary = body.index(secret) + 5  # the split lands inside the credential
+    mid = _msg(home, body)
+    first = _call(tmp_path, cfg, message=mid, content_offset=0, content_limit=boundary)
+    assert secret not in first["value"]["content_chunk"]
+    assert "Q" * 24 not in first["value"]["content_chunk"]
+    offset = first["value"]["next_content_offset"]
+    assert offset == boundary
+    second = _call(
+        tmp_path,
+        cfg,
+        message=mid,
+        content_offset=offset,
+        content_token=first["value"]["content_token"],
+    )
+    joined = first["value"]["content_chunk"] + second["value"]["content_chunk"]
+    assert joined == redact_text(body)
+    assert secret not in joined
+    # A different boundary must not change the bytes: the token/chunks cover one
+    # redacted string, sliced only after masking.
+    again, _ = _collect(tmp_path, cfg, mid, content_limit=7)
+    assert again == joined
+
+
+def test_f2_old_raw_basis_token_is_not_accepted_for_compatibility(
+    tmp_path, home: Home, cfg: SessionsCfg
+) -> None:
+    body = "prefix api_key=" + "T" * 30
+    mid = _msg(home, body)
+    raw_basis = hashlib.sha256(body.encode("utf-8", "surrogatepass")).hexdigest()[:16]
+    first = _call(tmp_path, cfg, message=mid, content_offset=0, content_limit=8)
+    assert first["value"]["content_token"] != raw_basis
+    stale = _call(tmp_path, cfg, message=mid, content_offset=8, content_token=raw_basis)
+    assert stale["state"] == "stale"
+    assert stale["code"] == "E_CONTENT_STALE"
+    assert "content_chunk" not in stale["value"]
+    assert "content_token" not in stale["value"]
+
+
+def test_f2_empty_body_has_one_deterministic_token(tmp_path, home: Home, cfg: SessionsCfg) -> None:
+    empty = _msg(home, "")
+    null = _msg(home, None, role="assistant", tool_calls="[]")
+    first = _call(tmp_path, cfg, message=empty)["value"]
+    second = _call(tmp_path, cfg, message=null)["value"]
+    assert first["content_token"] == second["content_token"] == _token("")
+    assert len(first["content_token"]) == 16
+    assert first["content_chunk"] == second["content_chunk"] == ""
 
 
 def test_mutation_between_chunks_never_mixes_revisions(
