@@ -29,7 +29,8 @@ belongs to the entry that changed it; earlier, still-correct counts stay as reco
   dropping the row, and the fully serialized response adds only the bounded envelope
   (well under 1 KiB) on top — far below the 256 KiB hard cap; when the metadata alone
   fills the budget, the answer is `E_CONTENT_BUDGET_TRUNCATED` with an empty chunk and a
-  non-null `next_content_offset`, not a zero-progress loop; `content_token` is a 16-hex
+  non-null `next_content_offset`: an explicit, labelled zero-progress outcome
+  (`E_CONTENT_BUDGET_TRUNCATED`), never a silent one; `content_token` is a 16-hex
   sha256 prefix over the **raw stored** row,
   and a mismatch on a later chunk returns `E_CONTENT_STALE` so old- and new-revision
   chunks can never be spliced (restart at offset 0). A withheld tool-role body returns

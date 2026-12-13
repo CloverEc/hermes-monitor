@@ -220,7 +220,7 @@ accepted-then-closed shared-attribution channel from Q1b (FM-34b), not a new per
 | `sessions.default_limit` | integer | `30` | Page size when the caller omits `limit`. Must be ≥ 1 and ≤ `max_limit`. |
 | `sessions.max_limit` | integer | `100` | Hard ceiling on page size (1–100; a config cannot raise it above the §5.9 ceiling). A larger `limit` is clamped and the effective value echoed. |
 | `sessions.max_message_chars` | integer | `4000` | Per-message body cap for the default listing; longer bodies are cut and flagged. The **effective per-chunk cap** for `fleet_session_messages` content continuation is `min(4000, sessions.max_message_chars)`: 4000 is the hard ceiling, so lowering this value below 4000 lowers chunks and raising it above 4000 changes nothing. |
-| `sessions.response_budget_bytes` | integer | `65536` | Per-response payload budget (1024–262144). Items are trimmed until the page fits; the trailing keys and envelope are added on top of the budget (documented deviation, m3a-m4). |
+| `sessions.response_budget_bytes` | integer | `65536` | Per-response payload budget (1024–262144). Items are trimmed until the page fits; FM-44 continuation chunks are clamped to this same budget (zero-deliverable case answers `E_CONTENT_BUDGET_TRUNCATED`); the trailing keys and envelope are added on top of the budget (documented deviation, m3a-m4). |
 
 ### Content continuation (FM-44)
 
@@ -243,7 +243,8 @@ unchanged default listing, byte for byte.
   `limit` and `max_chars` cannot be combined with `message` and are rejected with
   `E_PARSE` before any database is opened — never silently ignored. Content paging uses
   `content_offset`/`content_limit`, not `limit`; the only per-request size knob is
-  `content_limit`.
+  `content_limit`. `order` alone is accepted-but-vacuous with `message`: a continuation
+  response is exactly one row, so message-id ordering cannot change it.
 - `content_offset` is a **code-point** offset into the *redacted* text, not the raw row:
   the whole stored body is redacted before the first slice, so a credential or path that
   straddles a chunk boundary is masked in the string that gets split. `content_limit`
@@ -257,8 +258,9 @@ unchanged default listing, byte for byte.
   bounded overhead (well under 1 KiB for this response shape) — still far below the
   256 KiB hard cap. If the row's metadata alone leaves room for no code point at all,
   the response is `E_CONTENT_BUDGET_TRUNCATED` with an empty chunk and a non-null
-  `next_content_offset`: raise `sessions.response_budget_bytes` (or lower
-  `content_limit`, where that can help) instead of re-requesting the same offset.
+  `next_content_offset`: raise `sessions.response_budget_bytes` instead of re-requesting
+  the same offset (lowering `content_limit` cannot help here — the row's metadata alone
+  already exhausts the budget).
 - `content_token` is a 16-hex sha256 prefix over the **raw stored** row content (before
   redaction). Echo it back on the next chunk: if the row changed in between the call
   returns `E_CONTENT_STALE` and the client must restart at offset 0 with a fresh token.

@@ -25,7 +25,7 @@
       "order": {
         "type": "string",
         "enum": ["asc", "desc"],
-        "description": "Message-id order; default asc."
+        "description": "Message-id order; default asc. Vacuous for a single-message continuation body (one row; ordering cannot apply) — it changes nothing there."
       },
       "role": {
         "type": "string",
