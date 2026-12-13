@@ -14,6 +14,22 @@ belongs to the entry that changed it; earlier, still-correct counts stay as reco
 
 ### Added
 
+- **FM-39 A-core — additive `node_key` identity contract (design §3/§4).** Every
+  identity-publishing surface (`fleet_snapshot`'s `value.node`, the per-row `identity` block
+  of `fleet_findings`/`fleet_status`, and the `host` block of `fleet_boards`/`fleet_workers`)
+  now also publishes `node_key` (the permanent `install_id`, `null` when absent),
+  `node_key_scope` (`node_key` + normalized home, so two homes under one install stay two
+  scopes), the redaction-safe `home_rel` label, and the attributes `version_segment`,
+  `durable`, `provisional` (= `node_key` null) and `ambiguous`. A copied install id seen
+  with a differing host attribute is flagged `ambiguous=true` on **every** colliding entry
+  and is never merged (mirrors the `E_KANBAN_SCOPE_AMBIGUOUS` fail-closed style);
+  provisional identities are excluded from stable `--node` matching, and an unknown or
+  multi-home collision at a join site is refused rather than guessed. `--node` keeps the
+  existing config-name/home-basename matching and adds a durable `node_key` prefix match.
+  Phase A is non-destructive on the wire: every legacy `node_id` string is byte-identical
+  (including the pre-existing `|noversion` tails on boards/workers — Phase B changes those),
+  the eighteen tool names are unchanged, and the change is read-side only. Suite: 1233
+  passed on CPython 3.11 and 3.12 (`tests/test_node_key_contract.py` adds 12 cases).
 - **FM-34a — profile scope is enforced at ingestion across every tool (QA-001, P0).**
   `sessions.allow_profiles` moves from an output filter on a few tools to a read-time gate
   over all seventeen MCP tools, identical over stdio and StreamableHTTP. The collectors build

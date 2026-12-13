@@ -28,7 +28,7 @@ from .gateway import collect_gateway
 from .kanban import enumerate_boards, read_board, read_current_slug
 from .lastgood import LAST_GOOD, LastGoodStore
 from .logs import collect_logs
-from .nodes import node_id
+from .nodes import mark_collisions, node_id
 from .profile_scope import ProfileGate
 from .profiles import collect_profiles
 from .resources import collect_resources
@@ -236,6 +236,16 @@ def collect_local(
     finally:
         if scratch_owner is not None:
             scratch_owner.cleanup()
+
+    # FM-39 §3: a copied install id seen with differing host attributes on distinct
+    # homes is ambiguous; flag every member so no consumer can join across it silently.
+    node_values: list[dict[str, Any]] = []
+    for collected in nodes:
+        if isinstance(collected.node, dict):
+            value = collected.node.get("value")
+            if isinstance(value, dict):
+                node_values.append(value)
+    mark_collisions(node_values)
 
     if len(nodes) == 1:
         return nodes[0]

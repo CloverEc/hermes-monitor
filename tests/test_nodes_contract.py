@@ -257,16 +257,30 @@ def test_version_argument_divergence_is_pinned(tmp_path: Path) -> None:
 
 
 def test_identity_value_component_set(tmp_path: Path) -> None:
-    """The published value carries exactly these attributes; node_id uses 3 segments."""
+    """The published value carries exactly these attributes; node_id uses 3 segments.
+
+    FM-39 Phase A is additive: the six legacy components keep their values, and the
+    identity contract adds ``node_key``/``node_key_scope``/``home_rel`` plus the
+    ``version_segment``/``provisional``/``ambiguous`` attributes.
+    """
     home = _home(tmp_path, "hermes", INSTALL_ID)
     value = node_id(home, hostname=HOST, version=VERSION)["value"]
-    assert set(value) == {
+    legacy = {
         "install_id",
         "hostname",
         "version",
         "node_id",
         "durable",
         "reason",
+    }
+    assert legacy <= set(value)
+    assert set(value) == legacy | {
+        "node_key",
+        "node_key_scope",
+        "home_rel",
+        "version_segment",
+        "provisional",
+        "ambiguous",
     }
     assert value["install_id"] == INSTALL_ID
     assert value["hostname"] == HOST
