@@ -99,15 +99,24 @@ def _make_repo(tmp_path: Path) -> Path:
     return repo
 
 
-def _spawn(repo: Path, home: Path, cwd: Path) -> subprocess.Popen[str]:
+def _spawn(
+    repo: Path,
+    home: Path,
+    cwd: Path,
+    *,
+    extra_env: dict[str, str] | None = None,
+    pythonpath: Path | None = None,
+) -> subprocess.Popen[str]:
     home.mkdir(parents=True, exist_ok=True)
     env = {
         **os.environ,
-        "PYTHONPATH": str(repo / "src"),
+        "PYTHONPATH": str(pythonpath if pythonpath is not None else repo / "src"),
         "FW_HOME": str(home),
         "PYTHONNOUSERSITE": "1",
         "PYTHONDONTWRITEBYTECODE": "1",  # bytecode caches must not dirty the test checkout
     }
+    if extra_env:
+        env.update(extra_env)
     return subprocess.Popen(
         [sys.executable, "-c", _DRIVER],
         cwd=str(cwd),
@@ -463,3 +472,93 @@ def test_check_mode_lists_the_new_tool(tmp_path: Path, capsys: pytest.CaptureFix
     assert summary["tools"] == list(tools_mod.TOOL_NAMES)
     assert len(summary["tools"]) == 18
     assert summary["tools"][-1] == "fleet_info"
+
+
+# --- hostile environments (review round 1) ---------------------------------------------
+
+
+def test_inherited_git_dir_env_cannot_donate_a_commit(tmp_path: Path) -> None:
+    """Review F35-1: ``git`` honours inherited ``GIT_DIR``/``GIT_WORK_TREE`` over ``-C``.
+
+    A server launched from a git hook or build shell must still report the commit of
+    the tree its own code was imported from — never the environment's repository.
+    """
+    repo = _make_repo(tmp_path)
+    own = _git(repo, "rev-parse", "HEAD")
+
+    hostile = tmp_path / "hostile"
+    hostile.mkdir()
+    _git(hostile, "init", "-q", "-b", "main")
+    _git(hostile, "config", "user.email", "fm35@example.invalid")
+    _git(hostile, "config", "user.name", "fm35 test")
+    _git(hostile, "commit", "-q", "--allow-empty", "-m", "hostile")
+    hostile_sha = _git(hostile, "rev-parse", "HEAD")
+    assert hostile_sha != own
+
+    child = _spawn(
+        repo,
+        tmp_path / "home-env",
+        repo,
+        extra_env={"GIT_DIR": str(hostile / ".git"), "GIT_WORK_TREE": str(hostile)},
+    )
+    try:
+        document = _read(child)
+    finally:
+        _stop(child)
+
+    assert document["value"]["build_kind"] == "git"
+    assert document["value"]["commit_sha"] == own
+    assert document["value"]["commit_sha"] != hostile_sha
+
+
+def test_site_packages_copy_without_metadata_never_consults_surrounding_repo(
+    tmp_path: Path,
+) -> None:
+    """Review F35-2: an installed-layout copy is classified from its *location*.
+
+    A hand-copied package under ``site-packages`` (no dist-info) inside an unrelated
+    git checkout must report ``unknown``/``wheel`` with a null commit — the enclosing
+    repository's HEAD says nothing about the code that was loaded.
+    """
+    outer = tmp_path / "outer"
+    outer.mkdir()
+    _git(outer, "init", "-q", "-b", "main")
+    _git(outer, "config", "user.email", "fm35@example.invalid")
+    _git(outer, "config", "user.name", "fm35 test")
+    (outer / "README.md").write_text("outer\n", encoding="utf-8")
+    _git(outer, "add", "README.md")
+    _git(outer, "commit", "-q", "-m", "outer")
+    outer_sha = _git(outer, "rev-parse", "HEAD")
+
+    site = outer / ".venv" / "lib" / "python3.12" / "site-packages"
+    site.mkdir(parents=True)
+    _copy_package(site / "hermes_fleetwatch")
+
+    child = _spawn(outer, tmp_path / "home-sp", outer, pythonpath=site)
+    try:
+        document = _read(child)
+    finally:
+        _stop(child)
+
+    assert document["value"]["build_kind"] in {"unknown", "wheel"}
+    assert document["value"]["commit_sha"] is None
+    assert document["value"]["commit_sha"] != outer_sha
+
+
+def test_version_reports_the_loaded_copy_not_a_shadowed_distribution(tmp_path: Path) -> None:
+    """Review F35-3: metadata of a *different* install must not override the loaded code."""
+    shadow = tmp_path / "shadow"
+    package_dir = _copy_package(shadow / "hermes_fleetwatch")
+    init = package_dir / "__init__.py"
+    text = init.read_text(encoding="utf-8")
+    assert '"0.0.1"' in text
+    init.write_text(text.replace("0.0.1", "9.9.9"), encoding="utf-8")
+
+    child = _spawn(tmp_path, tmp_path / "home-shadow", tmp_path, pythonpath=shadow)
+    try:
+        document = _read(child)
+    finally:
+        _stop(child)
+
+    assert document["value"]["fleetwatch_version"] == "9.9.9"
+    assert document["value"]["version_source"] == "static"

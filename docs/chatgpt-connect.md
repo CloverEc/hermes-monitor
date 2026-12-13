@@ -50,7 +50,7 @@ asserted here. Codex stdio is the shortest path regardless; §4.2 has the exact 
 
 ## 1. What the connector gets
 
-Seventeen read-only tools, each answering with one DESIGN §3.2 envelope:
+Eighteen read-only tools, each answering with one DESIGN §3.2 envelope:
 
 | tool | what it reads |
 | --- | --- |

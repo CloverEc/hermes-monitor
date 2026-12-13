@@ -45,6 +45,24 @@ DEFAULT_TIMEOUT_S: Final = 5.0
 #: ``LC_ALL=C`` but month/day names (or ``12/ 9``) under other locales.
 DETERMINISTIC_ENV: Final = {"LC_ALL": "C", "LANG": "C"}
 
+
+def child_env() -> dict[str, str]:
+    """Environment for every allowlisted probe: the parent environment plus the
+    determinism overrides, with **all** ``GIT_*`` variables removed (FM-35 review F35-1).
+
+    ``git`` prefers inherited ``GIT_DIR``/``GIT_WORK_TREE``/``GIT_INDEX_FILE`` over its
+    ``-C`` argument, so a server started from inside a hook or a build shell would
+    otherwise report an unrelated repository's HEAD as its own. FleetWatch pins every
+    git probe with ``-C`` and has no use for GIT_* pass-through, so the scrub is safe
+    for all callers, not just identity.
+    """
+    clean = {
+        name: value for name, value in os.environ.items() if not name.upper().startswith("GIT_")
+    }
+    clean.update(DETERMINISTIC_ENV)
+    return clean
+
+
 #: Runtime allowlist (DESIGN §9.2 invariant 1). The AST test proves ``subprocess`` lives
 #: only here; this tuple proves *what* may be spawned, evaluated on every call.
 ALLOWED_EXECUTABLES: Final[frozenset[str]] = frozenset({"ps", "git", "sysctl"})
@@ -128,7 +146,7 @@ def run_argv(argv: Sequence[str], *, timeout_s: float = DEFAULT_TIMEOUT_S) -> tu
             text=True,
             timeout=timeout_s,
             check=False,
-            env={**os.environ, **DETERMINISTIC_ENV},
+            env=child_env(),
         )
     except (OSError, subprocess.SubprocessError, ValueError):
         return 127, ""

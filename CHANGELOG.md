@@ -427,6 +427,24 @@ belongs to the entry that changed it; earlier, still-correct counts stay as reco
   - **Read-only plumbing, narrowly widened.** The subprocess allowlist gains exactly one pair,
     `git status --porcelain`, used at import for the dirty flag; `status` without `--porcelain`
     stays refused. No network call, no new dependency, nothing written.
+  - **Review round 1 hardening.** Three defects found by the independent review and fixed with
+    failing tests written first:
+    - *Ambient git environment*: `git` prefers an inherited `GIT_DIR`/`GIT_WORK_TREE` over its
+      `-C` argument, so a server started from a hook or build shell could have donated an
+      unrelated repository's HEAD. Every allowlisted probe now runs with all `GIT_*` variables
+      scrubbed from the child environment (`proc.child_env`); FleetWatch pins its targets with
+      `-C` and needs no GIT_* pass-through.
+    - *Installed layouts classify from location*: a package copy under `site-packages`/
+      `dist-packages` — with matching metadata (`wheel`) or without it (`unknown`, reason
+      recorded) — is no longer examined through a repository that merely happens to surround
+      the venv; the git probe runs only for trees that genuinely are the checkout.
+    - *Version follows the loaded copy*: distribution metadata answers for the first installed
+      distribution matching the name, not necessarily the imported copy (`PYTHONPATH` shadows).
+      Metadata is trusted only when it describes the loaded package (wheel layout or editable
+      root above it); otherwise the loaded module's static `__version__` is reported, with a
+      short path-free reason.
+    - Documentation count: `docs/chatgpt-connect.md` §1 now says eighteen tools, matching the
+      table that already listed `fleet_info`.
   - **Base CI matrix compatibility.** Identity-capture tests are stdlib-only and run in every job.
     The two transport-dependent tests (`stdio/HTTP parity`, `--check` listing) import
     `mcp`/`httpx` lazily behind `pytest.importorskip` and self-skip in the base matrix, which

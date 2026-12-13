@@ -11,9 +11,12 @@ Fail-safe rules (owner acceptance criteria):
 * every value that cannot be observed is ``None`` (or the closed kind ``"unknown"``) plus a
   short, **path-free** reason — never a guess;
 * the build commit is read exactly once, at import, from the git tree the running package
-  actually lives in (``git -C <package dir> …``), so a ``git checkout`` after start-up never
-  changes the running server's answer, and a non-git tree (wheel, frozen bundle) reports
-  ``commit_sha: null`` instead of a plausible-but-wrong SHA;
+  actually lives in (``git -C <package dir> …``, with every inherited ``GIT_*`` variable
+  scrubbed because git would otherwise prefer an ambient ``GIT_DIR`` over ``-C``), so a
+  ``git checkout`` after start-up never changes the running server's answer, and any
+  non-checkout build (wheel, site-packages copy, frozen bundle) reports ``commit_sha:
+  null`` — classified from its own location, never from a repository merely surrounding
+  it — instead of a plausible-but-wrong SHA;
 * no absolute path, user name, profile/board name or credential is ever emitted.
 
 The import-time capture is the reason this lives in its own module: importing
@@ -24,6 +27,7 @@ so both transports observe the same snapshot for the lifetime of the process.
 from __future__ import annotations
 
 import importlib.metadata
+import json
 import re
 import sys
 import time
@@ -67,40 +71,101 @@ class BuildIdentity:
     started_at_epoch: int
 
 
-def capture_version() -> tuple[str | None, str | None, str]:
-    """Installed distribution version, else the static ``__version__``, else ``None`` + reason.
+def _metadata_describes(loaded_dir: Path) -> bool:
+    """Whether the installed ``hermes-fleetwatch`` metadata covers ``loaded_dir``.
 
-    ``importlib.metadata`` reads the *imported* distribution (an editable install included) and
-    makes no network call. Only when the package is not installed at all does the static
-    attribute stand in; the returned source says which one answered.
+    A wheel lays the package out directly under the dist-info location; an editable
+    install (PEP 660 ``direct_url.json``) points at a project root that must be an
+    ancestor of the loaded package. Anything else — a ``PYTHONPATH`` shadow, a copied
+    tree — is a different copy (review F35-3).
     """
     try:
-        return importlib.metadata.version(_DISTRIBUTION), "metadata", ""
+        dist = importlib.metadata.distribution(_DISTRIBUTION)
+    except Exception:  # noqa: BLE001 - absent metadata simply means "not described"
+        return False
+    try:
+        raw = dist.read_text("direct_url.json")
+    except Exception:  # noqa: BLE001 - unreadable sidecar: fall back to the layout test
+        raw = None
+    if raw:
+        try:
+            url = str(json.loads(raw)["url"])
+            root = Path(url[len("file://") :] if url.startswith("file://") else url).resolve()
+        except Exception:  # noqa: BLE001 - a malformed sidecar cannot vouch for anything
+            return False
+        try:
+            loaded_dir.relative_to(root)
+        except ValueError:
+            return False
+        return True
+    try:
+        return Path(str(dist.locate_file("hermes_fleetwatch"))).resolve() == loaded_dir
+    except Exception:  # noqa: BLE001 - broken metadata cannot vouch for anything
+        return False
+
+
+def capture_version() -> tuple[str | None, str | None, str]:
+    """Version of the package this process *loaded* (review F35-3).
+
+    ``importlib.metadata`` answers for the first distribution matching the name, not
+    necessarily the copy that was imported: a ``PYTHONPATH`` shadow or a copied tree
+    can pair with metadata from an unrelated install. Metadata is therefore trusted
+    only when it describes the loaded package (wheel layout, or an editable root above
+    it); otherwise the loaded module's own static ``__version__`` stands in, with a
+    short path-free reason. On genuine installs the two agree, so the common source
+    stays ``metadata``; no network call is ever made.
+    """
+    import hermes_fleetwatch as package  # local import: the parent is already initialised
+
+    loaded_dir = Path(str(getattr(package, "__file__", ""))).resolve().parent
+    raw_static = getattr(package, "__version__", None)
+    static = raw_static.strip() if isinstance(raw_static, str) and raw_static.strip() else None
+    meta: str | None = None
+    try:
+        raw_meta = importlib.metadata.version(_DISTRIBUTION)
+        meta = raw_meta.strip() if isinstance(raw_meta, str) and raw_meta.strip() else None
     except importlib.metadata.PackageNotFoundError:
         pass
     except Exception:  # noqa: BLE001 - corrupt metadata must degrade, not crash the server
         pass
-    import hermes_fleetwatch as package  # local import: the parent is already initialised
-
-    static = getattr(package, "__version__", None)
-    if isinstance(static, str) and static.strip():
-        return static.strip(), "static", ""
+    if meta is not None and _metadata_describes(loaded_dir):
+        if static is not None and static != meta:
+            return (
+                meta,
+                "metadata",
+                "distribution metadata disagrees with the loaded package's static version",
+            )
+        return meta, "metadata", ""
+    if static is not None:
+        if meta is not None:
+            return (
+                static,
+                "static",
+                "installed metadata describes a different copy than the loaded package",
+            )
+        return static, "static", ""
+    if meta is not None:
+        # Metadata exists but does not describe the loaded copy, and the copy carries no
+        # static version: honest null beats a version belonging to some other install.
+        return None, None, "installed metadata describes a different copy than the loaded package"
     return None, None, "neither distribution metadata nor a static version is available"
 
 
 def _installed_kind(package_dir: Path) -> str:
-    """``"wheel"`` only when the imported package resolves to an installed ``site-packages`` dir."""
-    try:
-        dist = importlib.metadata.distribution(_DISTRIBUTION)
-        located = Path(str(dist.locate_file("hermes_fleetwatch"))).resolve()
-        if located != package_dir.resolve():
-            return "unknown"
-        parts = {part.lower() for part in located.parts}
-    except Exception:  # noqa: BLE001 - absent/broken metadata is just "unknown"
-        return "unknown"
-    if "site-packages" in parts or "dist-packages" in parts:
-        return "wheel"
-    return "unknown"
+    """Classify from *where the package was imported from*, before consulting any repo.
+
+    ``"wheel"`` when metadata lands on this very directory under a site-packages layout;
+    ``"installed"`` for a copy under a site-packages/dists-packages directory whose
+    metadata is absent or points elsewhere (a hand-copied tree is still an installed
+    layout, and the enclosing repository — if any — says nothing about it); ``""`` when
+    this is not an installed layout at all, the only case where a git probe legitimately
+    describes the running code (review F35-2).
+    """
+    resolved = package_dir.resolve()
+    parts = {part.lower() for part in resolved.parts}
+    if "site-packages" not in parts and "dist-packages" not in parts:
+        return ""
+    return "wheel" if _metadata_describes(resolved) else "installed"
 
 
 def capture_build(
@@ -122,11 +187,23 @@ def capture_build(
         return "frozen", None, None, "frozen bundle: no git metadata to read"
 
     root = package_dir if package_dir is not None else _PACKAGE_DIR
-    if _installed_kind(root) == "wheel":
+    installed = _installed_kind(root)
+    if installed == "wheel":
         # A wheel-installed package is a wheel build even when the venv happens to sit inside
         # some unrelated git checkout: reporting that checkout's HEAD would be a plausible but
         # wrong SHA, which is worse than reporting none.
         return "wheel", None, None, "installed distribution: no git metadata"
+    if installed == "installed":
+        # A copy under a site-packages layout without matching metadata (review F35-2): an
+        # enclosing repository — typically a venv's parent project — describes neither the
+        # copy nor its provenance, so git is not consulted at all.
+        return (
+            "unknown",
+            None,
+            None,
+            "package found in an installed layout without matching metadata: "
+            "no surrounding git tree was consulted",
+        )
     returncode, toplevel = run(["git", "-C", str(root), "rev-parse", "--show-toplevel"])
     if returncode != 0 or not toplevel.strip():
         return "unknown", None, None, "no git metadata and not a recognised installation"
