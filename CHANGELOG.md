@@ -454,6 +454,8 @@ belongs to the entry that changed it; earlier, still-correct counts stay as reco
     an editable checkout containing spaces vouches for itself. The 160-character reason budget
     clips at a word boundary instead of mid-word. Covered by direct-unit tests for
     `archive_info`/plain `dir_info`/`vcs_info`/editable-mismatch/percent-escape shapes.
+    Round 3 additionally routed the envelope-level `reason` through the same word-boundary
+    clip, so it never disagrees with `build_reason`.
   - **Base CI matrix compatibility.** Identity-capture tests are stdlib-only and run in every job.
     The two transport-dependent tests (`stdio/HTTP parity`, `--check` listing) import
     `mcp`/`httpx` lazily behind `pytest.importorskip` and self-skip in the base matrix, which

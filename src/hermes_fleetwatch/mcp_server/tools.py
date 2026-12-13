@@ -574,7 +574,7 @@ def fleet_info_document(cfg: Config, *, read_at: int | None = None) -> dict[str,
     if ident.version is None or ident.build_kind == "unknown":
         state = "unknown"
         code = "E_VERSION_UNAVAILABLE"
-        reason = ident.reason[:_FLEET_INFO_REASON_CHARS] or "self-identity is unavailable"
+        reason = _clip_reason(ident.reason) or "self-identity is unavailable"
     document = envelope(
         "fleetwatch.info",
         value=_redactor(cfg)(value),

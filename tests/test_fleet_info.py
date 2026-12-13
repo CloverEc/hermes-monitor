@@ -675,3 +675,7 @@ def test_reason_is_clipped_at_a_word_boundary(tmp_path: Path, monkeypatch) -> No
     assert 0 < len(clipped) <= tools_mod._FLEET_INFO_REASON_CHARS
     assert clipped != long_reason
     assert long_reason[len(clipped)] == " "  # cut landed on whitespace, not inside a word
+    # F35R3-1: the envelope reason shares the same budget — it must clip identically, not mid-word.
+    envelope_reason = document["reason"]
+    assert envelope_reason == clipped
+    assert long_reason[len(envelope_reason)] == " "
