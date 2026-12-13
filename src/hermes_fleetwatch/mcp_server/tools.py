@@ -522,6 +522,15 @@ _FLEET_INFO_BUDGET_BYTES: Final = 2048
 _FLEET_INFO_REASON_CHARS: Final = 160
 
 
+def _clip_reason(reason: str) -> str:
+    """Trim free text to the budget at a word boundary, never mid-word (round-2 review)."""
+    if len(reason) <= _FLEET_INFO_REASON_CHARS:
+        return reason
+    clipped = reason[:_FLEET_INFO_REASON_CHARS]
+    cut = clipped.rfind(" ")
+    return clipped if cut <= 0 else clipped[:cut]
+
+
 def _tools_fingerprint() -> dict[str, Any]:
     """``tool_count`` plus a SHA-256 over the sorted advertised names (no schemas)."""
     names = sorted(TOOL_NAMES)
@@ -554,7 +563,7 @@ def fleet_info_document(cfg: Config, *, read_at: int | None = None) -> dict[str,
         "build_kind": ident.build_kind,
         "commit_sha": ident.commit_sha,
         "dirty": ident.dirty,
-        "build_reason": ident.reason[:_FLEET_INFO_REASON_CHARS],
+        "build_reason": _clip_reason(ident.reason),
         "started_at_epoch": ident.started_at_epoch,
         "started_at_iso": identity.started_at_iso(ident.started_at_epoch),
         **fingerprint,

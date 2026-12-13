@@ -33,7 +33,9 @@ import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Final
+from typing import Any, Final
+from urllib.parse import urlparse
+from urllib.request import url2pathname
 
 from .proc import RunFn, run_argv
 
@@ -71,37 +73,66 @@ class BuildIdentity:
     started_at_epoch: int
 
 
-def _metadata_describes(loaded_dir: Path) -> bool:
-    """Whether the installed ``hermes-fleetwatch`` metadata covers ``loaded_dir``.
-
-    A wheel lays the package out directly under the dist-info location; an editable
-    install (PEP 660 ``direct_url.json``) points at a project root that must be an
-    ancestor of the loaded package. Anything else — a ``PYTHONPATH`` shadow, a copied
-    tree — is a different copy (review F35-3).
-    """
+def _file_url_root(url: str) -> Path | None:
+    """Decode a ``file:`` URL to a resolved path, or ``None`` for any other scheme."""
     try:
-        dist = importlib.metadata.distribution(_DISTRIBUTION)
-    except Exception:  # noqa: BLE001 - absent metadata simply means "not described"
-        return False
+        parsed = urlparse(url)
+        if parsed.scheme != "file":
+            return None
+        return Path(url2pathname(parsed.path)).resolve()
+    except Exception:  # noqa: BLE001 - an undecodable URL vouches for nothing
+        return None
+
+
+def _dist_describes(dist: Any, loaded_dir: Path) -> bool:
+    """Whether one distribution's metadata covers the package directory that was loaded.
+
+    PEP 610 writes ``direct_url.json`` for *every* direct-origin install — ``archive_info``
+    (a local wheel file), plain ``dir_info`` (a local directory), ``vcs_info`` — not only
+    PEP 660 editables. Only ``dir_info.editable`` may vouch through the recorded root (an
+    ancestor check); everything else is decided by the layout test alone, with the URL
+    percent-decoded (review round 2, P1/P2).
+    """
     try:
         raw = dist.read_text("direct_url.json")
     except Exception:  # noqa: BLE001 - unreadable sidecar: fall back to the layout test
         raw = None
     if raw:
         try:
-            url = str(json.loads(raw)["url"])
-            root = Path(url[len("file://") :] if url.startswith("file://") else url).resolve()
-        except Exception:  # noqa: BLE001 - a malformed sidecar cannot vouch for anything
-            return False
-        try:
-            loaded_dir.relative_to(root)
-        except ValueError:
-            return False
-        return True
+            info = json.loads(raw)
+        except Exception:  # noqa: BLE001 - malformed sidecar cannot vouch for anything either
+            info = None
+        if isinstance(info, dict):
+            dir_info = info.get("dir_info")
+            if isinstance(dir_info, dict) and dir_info.get("editable") is True:
+                root = _file_url_root(str(info.get("url", "")))
+                if root is not None:
+                    # An editable checkout vouches for trees under its own root — and for
+                    # nothing outside it, wherever they live.
+                    try:
+                        loaded_dir.relative_to(root)
+                    except ValueError:
+                        return False
+                    return True
     try:
         return Path(str(dist.locate_file("hermes_fleetwatch"))).resolve() == loaded_dir
     except Exception:  # noqa: BLE001 - broken metadata cannot vouch for anything
         return False
+
+
+def _metadata_describes(loaded_dir: Path) -> bool:
+    """Whether the installed ``hermes-fleetwatch`` metadata covers ``loaded_dir``.
+
+    A wheel lays the package out directly under the dist-info location; an editable
+    install (PEP 660) points at a project root that must be an ancestor of the loaded
+    package. Anything else — a ``PYTHONPATH`` shadow, a copied tree — is a different
+    copy (review F35-3).
+    """
+    try:
+        dist = importlib.metadata.distribution(_DISTRIBUTION)
+    except Exception:  # noqa: BLE001 - absent metadata simply means "not described"
+        return False
+    return _dist_describes(dist, loaded_dir)
 
 
 def capture_version() -> tuple[str | None, str | None, str]:

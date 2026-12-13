@@ -543,6 +543,9 @@ def test_site_packages_copy_without_metadata_never_consults_surrounding_repo(
     assert document["value"]["build_kind"] in {"unknown", "wheel"}
     assert document["value"]["commit_sha"] is None
     assert document["value"]["commit_sha"] != outer_sha
+    # The interpreter's own distribution (editable or wheel of the repo) never covers
+    # this tmp_path copy, so the loaded copy's static version must answer (round 2 INFO).
+    assert document["value"]["version_source"] == "static"
 
 
 def test_version_reports_the_loaded_copy_not_a_shadowed_distribution(tmp_path: Path) -> None:
@@ -562,3 +565,113 @@ def test_version_reports_the_loaded_copy_not_a_shadowed_distribution(tmp_path: P
 
     assert document["value"]["fleetwatch_version"] == "9.9.9"
     assert document["value"]["version_source"] == "static"
+
+
+# --- direct_url.json variants (review round 2, P1/P2) ----------------------------------
+
+
+class _FakeDist:
+    """Minimal stand-in for importlib.metadata.Distribution for the layout test."""
+
+    def __init__(self, raw: str | None, located: Path) -> None:
+        self._raw = raw
+        self._located = located
+
+    def read_text(self, name: str) -> str | None:
+        assert name == "direct_url.json"
+        return self._raw
+
+    def locate_file(self, rel: str) -> str:
+        assert rel == "hermes_fleetwatch"
+        return str(self._located)
+
+
+def _site_dir(tmp_path: Path) -> Path:
+    return tmp_path / "env" / "lib" / "python3.12" / "site-packages" / "hermes_fleetwatch"
+
+
+def test_local_wheel_install_direct_url_still_describes_the_loaded_copy(tmp_path: Path) -> None:
+    """Review P1: ``archive_info``/plain ``dir_info`` are NOT editables (PEP 610).
+
+    ``pip install dist/x.whl`` or ``pip install .`` write ``direct_url.json`` for the
+    provenance record even though the package was *laid out* under site-packages. The
+    layout test must vouch for those copies; only ``dir_info.editable`` may switch to
+    the ancestor check.
+    """
+    loaded = _site_dir(tmp_path)
+    archive = _FakeDist(
+        json.dumps(
+            {
+                "url": "file:///tmp/host/dist/hermes_fleetwatch-0.0.1-py3-none-any.whl",
+                "archive_info": {"hashes": {"sha256": "0" * 64}},
+            }
+        ),
+        loaded,
+    )
+    assert identity._dist_describes(archive, loaded) is True
+
+    plain_dir = _FakeDist(
+        json.dumps({"url": "file:///tmp/host/proj", "dir_info": {}}),
+        loaded,
+    )
+    assert identity._dist_describes(plain_dir, loaded) is True
+
+    vcs = _FakeDist(
+        json.dumps(
+            {
+                "url": "git+https://example.invalid/fw.git@v1",
+                "vcs_info": {"commit_id": "0" * 40, "requested": "main"},
+            }
+        ),
+        loaded,
+    )
+    assert identity._dist_describes(vcs, loaded) is True
+
+
+def test_editable_direct_url_vouches_only_within_its_root(tmp_path: Path) -> None:
+    """``dir_info.editable`` vouches for trees under the recorded root — and nothing else."""
+    project = tmp_path / "proj"
+    loaded = project / "src" / "hermes_fleetwatch"
+    editable = _FakeDist(
+        json.dumps({"url": (project).as_uri(), "dir_info": {"editable": True}}),
+        tmp_path / "env" / "lib" / "python3.12" / "site-packages" / "hermes_fleetwatch",
+    )
+    assert identity._dist_describes(editable, loaded) is True
+
+    shadow = _FakeDist(
+        json.dumps({"url": (tmp_path / "elsewhere").as_uri(), "dir_info": {"editable": True}}),
+        tmp_path / "env" / "lib" / "python3.12" / "site-packages" / "hermes_fleetwatch",
+    )
+    assert identity._dist_describes(shadow, loaded) is False
+
+
+def test_editable_file_url_with_percent_escapes_is_decoded(tmp_path: Path) -> None:
+    """Review P2: ``file:///…/My%20Project/`` must vouch for ``…/My Project/…``."""
+    project = tmp_path / "My Project"
+    project.mkdir()
+    loaded = project / "src" / "hermes_fleetwatch"
+    editable = _FakeDist(
+        json.dumps({"url": project.as_uri(), "dir_info": {"editable": True}}),
+        loaded,  # locate_file of an editable points at a non-existent venv path normally
+    )
+    assert identity._dist_describes(editable, loaded) is True
+
+
+def test_reason_is_clipped_at_a_word_boundary(tmp_path: Path, monkeypatch) -> None:
+    """Review P2: the 160-char budget must not cut the free-text reason mid-word."""
+    long_reason = "git metadata unavailable because the tree failed inspection " * 5
+    fake = replace(
+        identity.identity(),
+        version="0.0.1",
+        version_source="metadata",
+        build_kind="unknown",
+        commit_sha=None,
+        dirty=False,
+        reason=long_reason,
+    )
+    monkeypatch.setattr(identity, "identity", lambda: fake)
+    document = tools_mod.fleet_info_document(_cfg(tmp_path))
+    clipped = document["value"]["build_reason"]
+    assert 0 < len(clipped) <= tools_mod._FLEET_INFO_REASON_CHARS
+    assert clipped != long_reason
+    assert long_reason[len(clipped)] == " "  # cut landed on whitespace, not inside a word

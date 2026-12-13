@@ -445,6 +445,15 @@ belongs to the entry that changed it; earlier, still-correct counts stay as reco
       short path-free reason.
     - Documentation count: `docs/chatgpt-connect.md` §1 now says eighteen tools, matching the
       table that already listed `fleet_info`.
+  - **Review round 2 hardening.** The version-trust rule itself had a false-negative: PEP 610
+    writes `direct_url.json` for *every* direct-origin install (local wheel file, local
+    directory, VCS), not only PEP 660 editables, and treating any sidecar as an editable root
+    made ordinary installs report `static`/`unknown` with a wrong "different copy" reason.
+    Only `dir_info.editable` now switches to the ancestor check — everything else is decided
+    by the layout test, with `file:` URLs percent-decoded (`urllib.request.url2pathname`), so
+    an editable checkout containing spaces vouches for itself. The 160-character reason budget
+    clips at a word boundary instead of mid-word. Covered by direct-unit tests for
+    `archive_info`/plain `dir_info`/`vcs_info`/editable-mismatch/percent-escape shapes.
   - **Base CI matrix compatibility.** Identity-capture tests are stdlib-only and run in every job.
     The two transport-dependent tests (`stdio/HTTP parity`, `--check` listing) import
     `mcp`/`httpx` lazily behind `pytest.importorskip` and self-skip in the base matrix, which
