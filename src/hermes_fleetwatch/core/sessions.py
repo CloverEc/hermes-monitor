@@ -87,6 +87,13 @@ TOOL_SELECTORS: Final = ("calls", "results", "errors")
 #: default listing is untouched and still shows ``sessions.max_message_chars`` per row.
 CONTENT_CHUNK_MAX: Final = 4000
 
+#: FM-44: outcome when a continuation row's own metadata leaves no room for even one
+#: code point inside ``response_budget_bytes``. The read succeeded and the row is real,
+#: but returning an empty chunk with ``has_more_content=True`` would make a client that
+#: follows ``next_content_offset`` re-request the same offset forever; this code is the
+#: explicit budget outcome that tells it to change the budget instead (review F1).
+CONTENT_BUDGET_EXHAUSTED_CODE: Final = "E_CONTENT_BUDGET_TRUNCATED"
+
 #: FM-44: length of the integrity token (a truncated SHA-256 hex prefix). The token is
 #: computed over the RAW stored row content, before redaction, so it detects a revision
 #: change rather than a change in the configured redaction patterns.
@@ -1484,6 +1491,24 @@ def _content_document(
                 low = middle
             else:
                 high = middle - 1
+        if low == 0:
+            # The row's metadata alone already fills the budget, so not even one code
+            # point fits. Return a distinct budget outcome instead of an empty chunk with
+            # ``has_more_content=True``: the latter would send a client that follows
+            # ``next_content_offset`` back to the same offset forever (review F1). The
+            # progress invariant still holds (next offset is non-null and has_more is
+            # true); the explicit code is what stops the loop.
+            return _error(
+                signal,
+                "ok",
+                CONTENT_BUDGET_EXHAUSTED_CODE,
+                "message metadata alone exceeds sessions.response_budget_bytes; lower "
+                "content_limit cannot fit any characters here — raise "
+                "sessions.response_budget_bytes to continue at this offset",
+                str(db_path),
+                read_at,
+                build(""),
+            )
         value = build(window[:low])
     return _ok(signal, db_path, value, read_at=read_at)
 

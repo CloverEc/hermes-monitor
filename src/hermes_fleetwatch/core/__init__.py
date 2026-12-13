@@ -114,8 +114,13 @@ ERROR_STATES: Final[dict[str, tuple[str, ...]]] = {
     # token is a defect of the caller's snapshot (restart from offset 0), and a withheld
     # tool body is a successful read that deliberately releases no body — the same
     # "more exists / nothing releasable here" disclosure as ``E_AGENT_LIMIT_TRUNCATED``.
+    # ``E_CONTENT_BUDGET_TRUNCATED`` is the analogous budget annotation: the row exists and
+    # the read succeeded, but its metadata alone fills ``response_budget_bytes``, so no
+    # chunk can be served at this offset. It is deliberately distinct from stale, withheld,
+    # denied and complete so a client stops instead of re-requesting the same offset (F1).
     "E_CONTENT_STALE": ("stale",),
     "E_CONTENT_WITHHELD": ("ok",),
+    "E_CONTENT_BUDGET_TRUNCATED": ("ok",),
     # M3.1b (DESIGN §6.5.4): codes the derived host/gateway/agent layer can attach to a
     # signal. Row-only verdict codes (e.g. ``E_WAIT_UNBACKED`` on a ``stalled`` row) are
     # not envelope codes and live in ``core.ops_view.AGENT_REASON_CODES`` instead.

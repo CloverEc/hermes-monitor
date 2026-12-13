@@ -544,6 +544,67 @@ def test_byte_budget_clamp_with_a_multibyte_tail_mixed_with_ascii(tmp_path, home
     assert last["value"]["content_complete"] is True
 
 
+def test_budget_exhaustion_returns_an_explicit_outcome_not_a_livelock(
+    tmp_path, home: Home
+) -> None:
+    """F1: metadata that alone exceeds the budget must not look like progress.
+
+    Twenty calls with maximum-length ids/names keep the metadata far above 2 KiB while
+    staying inside ``_summarize_calls``'s bound. At ``response_budget_bytes=2048`` not one
+    body code point fits, so the response must carry the distinct budget code and a
+    non-null ``next_content_offset``; the default 65536 budget is unaffected.
+    """
+    calls = json.dumps(
+        [
+            {
+                "id": "c" * 120,
+                "type": "function",
+                "function": {"name": "n" * 80, "arguments": "{}"},
+            }
+            for _ in range(20)
+        ]
+    )
+    body = "z" * 5000
+    mid = _msg(home, body, role="assistant", tool_calls=calls)
+
+    tight = SessionsCfg(allow_profiles=("alpha",), response_budget_bytes=2048)
+    env = _call(tmp_path, tight, message=mid)
+    value = env["value"]
+    assert env["code"] == sessions.CONTENT_BUDGET_EXHAUSTED_CODE
+    assert env["state"] == "ok"
+    assert value["content_chunk"] == ""
+    assert value["content_chars"] == 0
+    assert value["has_more_content"] is True
+    assert value["next_content_offset"] == value["content_offset"] == 0
+    assert value["content_complete"] is False
+    assert value["has_more_content"] is (value["next_content_offset"] is not None)
+    assert "raise sessions.response_budget_bytes" in env["reason"]
+
+    # The same row is fully servable at the shipped default budget.
+    default = _call(tmp_path, SessionsCfg(allow_profiles=("alpha",)), message=mid)
+    assert default["code"] is None
+    assert default["state"] == "ok"
+    assert default["value"]["content_chars"] == 4000
+    assert default["value"]["has_more_content"] is True
+
+    # Client-visible distinction: budget exhaustion is neither stale nor completion.
+    stale = _call(tmp_path, tight, message=mid, content_token="0" * 16)
+    assert stale["state"] == "stale"
+    assert stale["code"] == "E_CONTENT_STALE"
+    assert stale["value"] == {
+        "profile": "alpha",
+        "session": "s1",
+        "message_id": mid,
+        "content_offset": 0,
+    }
+    short = _msg(home, "done")
+    complete = _call(tmp_path, tight, message=short)
+    assert complete["code"] is None
+    assert complete["value"]["content_complete"] is True
+    assert complete["value"]["next_content_offset"] is None
+    assert env["code"] not in {stale["code"], complete["code"]}
+
+
 def test_token_is_independent_of_redaction(tmp_path, home: Home, cfg: SessionsCfg) -> None:
     body = "prefix api_key=" + "T" * 30
     mid = _msg(home, body)
