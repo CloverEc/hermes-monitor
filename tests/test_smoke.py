@@ -61,6 +61,9 @@ EXPECTED_ERROR_CODES = (
     # body are different answers from truncated, budget-clamped and denied.
     "E_CONTENT_STALE",
     "E_CONTENT_WITHHELD",
+    # F1 review fix: metadata alone fills the payload budget, so no chunk fits. Distinct
+    # from stale (restart), withheld (nothing releasable) and completion (nothing left).
+    "E_CONTENT_BUDGET_TRUNCATED",
     # M3.1b additions (DESIGN §6.5.4): envelope-legal codes for the derived layer.
     "E_HOST_UNREACHABLE",
     "E_GATEWAY_UNKNOWN",

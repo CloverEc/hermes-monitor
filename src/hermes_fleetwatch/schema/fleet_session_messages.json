@@ -67,7 +67,7 @@
         "type": "integer",
         "minimum": 1,
         "maximum": 4000,
-        "description": "Per-chunk code-point cap (default and max 4000, or the lowered sessions.max_message_chars). Larger values clamp; they never raise the cap."
+        "description": "Per-chunk code-point cap. The effective cap is min(4000, sessions.max_message_chars): 4000 is the hard ceiling, and a value above a lowered config also clamps. Larger requests never raise the cap."
       },
       "content_token": {
         "type": "string",

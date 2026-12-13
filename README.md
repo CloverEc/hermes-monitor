@@ -186,7 +186,9 @@ Visibility is fixed by the module, not by options: `system_prompt`, `model_confi
 `origin_json`, `cwd` and `git_*` are never selected, tool-role bodies are withheld unless
 `--tools results` asks for them, tool calls are reduced to `name`/`id`/capped `args`, message
 text is capped at `sessions.max_message_chars`, and every emitted string goes through
-`core.redact`. That cap is also the per-chunk cap for **content continuation**: pass
+`core.redact`. The effective per-chunk cap for **content continuation** is
+`min(4000, sessions.max_message_chars)`: 4000 is a hard ceiling, so lowering the config
+lowers chunks and raising it above 4000 does nothing. Pass
 `message` (plus optional `content_offset`/`content_limit`/`content_token`) to
 `fleet_session_messages` and the tool returns that one stored body in redacted,
 byte-budgeted chunks — the full stored range, not the original Telegram-sent text. Omit
