@@ -72,7 +72,7 @@
       "content_token": {
         "type": "string",
         "pattern": "^[0-9a-f]{16}$",
-        "description": "Opaque token from a previous chunk; exactly 16 lowercase hex characters. A mismatch answers E_CONTENT_STALE: restart from content_offset 0. Shorter tokens are rejected as E_PARSE."
+        "description": "Opaque token from a previous chunk; exactly 16 lowercase hex characters. A SHA-256 prefix over the domain-tagged (fm44-redacted-v1), fully-redacted publishable representation of the stored body, never the raw row: a visible edit or a redaction-policy change makes it stale, while a difference redaction erases does not. A mismatch answers E_CONTENT_STALE: restart from content_offset 0. Shorter or non-hex tokens are rejected as E_PARSE."
       }
     },
     "required": ["profile", "session"],

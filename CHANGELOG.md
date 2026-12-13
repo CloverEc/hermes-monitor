@@ -31,9 +31,13 @@ belongs to the entry that changed it; earlier, still-correct counts stay as reco
   fills the budget, the answer is `E_CONTENT_BUDGET_TRUNCATED` with an empty chunk and a
   non-null `next_content_offset`: an explicit, labelled zero-progress outcome
   (`E_CONTENT_BUDGET_TRUNCATED`), never a silent one; `content_token` is a 16-hex
-  sha256 prefix over the **raw stored** row,
-  and a mismatch on a later chunk returns `E_CONTENT_STALE` so old- and new-revision
-  chunks can never be spliced (restart at offset 0). A withheld tool-role body returns
+  sha256 prefix over the **publishable, fully-redacted** representation — the same
+  domain-tagged (`fm44-redacted-v1`) string the chunks are sliced from, never the raw row,
+  so a secret-only edit that redaction erases keeps the token while a visible edit or a
+  redaction-pattern change moves it — and a mismatch on a later chunk returns
+  `E_CONTENT_STALE` so old- and new-revision chunks can never be spliced (restart at
+  offset 0; an old raw-basis token is not accepted and mismatches like any other 16-hex
+  value). A withheld tool-role body returns
   `E_CONTENT_WITHHELD` with no chunk and no token. Scoping reuses the profile gate and the
   `profile`+`session` join: a nonexistent id, another session's id and another profile's id
   are one `E_NOT_FOUND` shape with no token and no existence signal, and invalid argument
@@ -47,11 +51,11 @@ belongs to the entry that changed it; earlier, still-correct counts stay as reco
   **stored-range** retrieval, not "original Telegram message recovery" — sent-vs-stored
   differences are out of scope (read-only length evidence on the live profile DB: longest
   telegram body 75,086 chars, 488 rows ≥2000, 209 ≥4000, so storage is complete).
-  Tests: 1245 passed on both CPython 3.11.18 and 3.12.16 (`uv run --python 3.11/3.12
-  --extra dev --extra mcp pytest -q -p no:cacheprovider`), including 39 core
+  Tests: 1253 passed on both CPython 3.11.18 and 3.12.16 (`uv run --python 3.11/3.12
+  --extra dev --extra mcp pytest -q -p no:cacheprovider`), including 47 core
   cases in `tests/test_session_continuation.py` (QA MSG-01..12 plus empty/tail/byte-budget
-  boundary/stale-token/invalid-argument invariants) and 3 wire-level cases in
-  `tests/test_mcp_server.py` (in-memory + stdio + HTTP parity).
+  boundary/stale-token/publishable-representation-token/invalid-argument invariants) and 3
+  wire-level cases in `tests/test_mcp_server.py` (in-memory + stdio + HTTP parity).
 
 - **FM-34a — profile scope is enforced at ingestion across every tool (QA-001, P0).**
   `sessions.allow_profiles` moves from an output filter on a few tools to a read-time gate

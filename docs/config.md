@@ -261,12 +261,15 @@ unchanged default listing, byte for byte.
   `next_content_offset`: raise `sessions.response_budget_bytes` instead of re-requesting
   the same offset (lowering `content_limit` cannot help here — the row's metadata alone
   already exhausts the budget).
-- `content_token` is a 16-hex sha256 prefix over the **raw stored** row content (before
-  redaction). Echo it back on the next chunk: if the row changed in between the call
-  returns `E_CONTENT_STALE` and the client must restart at offset 0 with a fresh token.
-  Any other 16-hex value is a mismatch, and a shorter or non-hex token is rejected as
-  `E_PARSE`. A withheld tool-role body returns `E_CONTENT_WITHHELD` with no chunk and no
-  token.
+- `content_token` is a 16-hex sha256 prefix over the **publishable, fully-redacted**
+  representation — the same domain-tagged (`fm44-redacted-v1`) string the chunks are
+  sliced from, never the raw row. Two bodies that differ only inside a masked secret
+  publish the same token and the same chunk; a visible edit or a change to the redaction
+  patterns publishes a different one. Echo it back on the next chunk: a mismatch returns
+  `E_CONTENT_STALE` and the client must restart at offset 0 with a fresh token. Any other
+  16-hex value — including a token from the old raw-row basis — is a mismatch, and a
+  shorter or non-hex token is rejected as `E_PARSE`. A withheld tool-role body returns
+  `E_CONTENT_WITHHELD` with no chunk and no token.
 - `message` metadata keeps the ids, role, timestamp and tool-call **name/id**; it omits
   `tool_calls[].args` previews entirely. The default listing is the metadata source for
   tool-call arguments, so a continuation response never carries a second, differently

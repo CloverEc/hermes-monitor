@@ -191,8 +191,11 @@ text is capped at `sessions.max_message_chars`, and every emitted string goes th
 lowers chunks and raising it above 4000 does nothing. Pass
 `message` (plus optional `content_offset`/`content_limit`/`content_token`) to
 `fleet_session_messages` and the tool returns that one stored body in redacted,
-byte-budgeted chunks — the full stored range, not the original Telegram-sent text. Omit
-those arguments and the listing is unchanged. Messages and search read **active rows only** (the transcript a user would see):
+byte-budgeted chunks — the full stored range, not the original Telegram-sent text. Each
+chunk carries a 16-hex `content_token` over the domain-tagged (`fm44-redacted-v1`),
+fully-redacted representation: an edit the caller can see, or a redaction-policy change,
+makes a later chunk `E_CONTENT_STALE` (restart at offset 0), while a difference redaction
+erases does not move the token. Omit those arguments and the listing is unchanged. Messages and search read **active rows only** (the transcript a user would see):
 superseded/compacted rows are `active=0` and appear only with `--include-inactive`, which is
 the audit view. `messages`/`search` are bounded by a session or a query and never scan the
 whole table; only `sessions list` walks its index, keyset-first. `sessions list` hides
