@@ -26,6 +26,9 @@ belongs to the entry that changed it; earlier, still-correct counts stay as reco
   provisional identities are excluded from stable `--node` matching, and an unknown or
   multi-home collision at a join site is refused rather than guessed. `--node` keeps the
   existing config-name/home-basename matching and adds a durable `node_key` prefix match.
+  An empty or whitespace-only `--node` value matches nothing (legacy unknown-node behavior
+  preserved — A-core review F2), and clone ambiguity is pinned on every publisher surface
+  including findings rows and worker host blocks (A-core review F1).
   Phase A is non-destructive on the wire: every legacy `node_id` string is byte-identical
   (including the pre-existing `|noversion` tails on boards/workers — Phase B changes those),
   the eighteen tool names are unchanged, and the change is read-side only. Suite: 1233

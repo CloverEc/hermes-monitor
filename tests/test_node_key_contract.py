@@ -179,6 +179,39 @@ def test_copied_install_with_differing_host_marks_both_ambiguous(
     assert len({row["identity"]["node_key_scope"]["home"] for row in rows}) == 2
 
 
+def test_clone_ambiguity_reaches_findings_rows_and_worker_hosts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F1 regression: the flag must land on findings rows and worker host blocks too.
+
+    Review found only snapshot/status exercised it; boards and workers resolve identity
+    through their own module bindings, so this pins the full publisher set.
+    """
+    first = _home(tmp_path, "first")
+    second = _home(tmp_path, "second")
+    real = snapshot_mod.node_id
+
+    def fake_node_id(home: Path, **kwargs: Any) -> dict[str, Any]:
+        hostname = "clone-b" if Path(home) == second else "clone-a"
+        return real(home, hostname=hostname, version=kwargs.get("version"))
+
+    monkeypatch.setattr(snapshot_mod, "node_id", fake_node_id)
+    monkeypatch.setattr(tools_mod, "node_id", fake_node_id)
+    cfg = _kanban_cfg(first, second)
+
+    findings = tools_mod.findings_document(cfg)["value"]["findings"]
+    assert findings
+    assert all(row["identity"]["ambiguous"] is True for row in findings)
+
+    boards = tools_mod.kanban_workers_document(cfg)["value"]["boards"]
+    assert boards
+    host_blocks = [row["host"] for row in boards]
+    assert all(block["ambiguous"] is True for block in host_blocks)
+    # Flagged, never merged: distinct scopes stay distinct rows.
+    scopes = {block["node_key_scope"]["home"] for block in host_blocks}
+    assert scopes == {"first", "second"}
+
+
 def test_mark_collisions_flags_every_member_and_never_merges() -> None:
     """The fail-closed primitive: same key, differing host ⇒ every member is ambiguous."""
     first = {"node_key": "a" * 32, "hostname": "one", "ambiguous": False}
@@ -220,9 +253,17 @@ def test_node_filter_adds_node_key_prefix_and_keeps_legacy_matchers(tmp_path: Pa
     second = _home(tmp_path, "second", OTHER_INSTALL_ID)
     cfg = _cfg(first, second)
 
-    # Legacy: a home basename still narrows to that home.
+    # Legacy (F3): a home basename is accepted by the matcher but keeps the FULL scope —
+    # it never narrowed to that single home pre-PR either (assert 2 proves it; unchanged
+    # in Phase A).
     by_name = tools_mod.status_document(cfg, node="first")
     assert len(by_name["value"]["nodes"]) == 2
+
+    # F2: an empty/whitespace-only filter must not match via the empty-string prefix —
+    # legacy unknown-node behavior is preserved.
+    for blank in ("", "   "):
+        empty = tools_mod.status_document(cfg, node=blank)
+        assert empty["state"] == "unknown"
 
     # New: an install-id prefix selects the one matching home.
     by_key = tools_mod.status_document(cfg, node=INSTALL_ID[:8])

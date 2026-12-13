@@ -667,8 +667,10 @@ def _scope_home(cfg: Config, node: str | None) -> tuple[Config | None, str | Non
 
     Matching keeps the legacy order: configured node name, then home basename. FM-39
     adds a durable ``node_key`` (install id) *prefix* match; provisional identities are
-    excluded, and a prefix that resolves to more than one home fails closed rather than
-    picking one (coded ``unknown``, like every other unresolvable ``node`` filter).
+    excluded, an empty or whitespace-only filter matches nothing (legacy unknown-node
+    behavior preserved), and a prefix that resolves to more than one home fails closed
+    rather than picking one (coded ``unknown``, like every other unresolvable ``node``
+    filter).
     """
     homes = list(cfg.homes)
     if node is not None:
@@ -683,7 +685,7 @@ def _scope_home(cfg: Config, node: str | None) -> tuple[Config | None, str | Non
             return None, f"node {wanted!r} names a remote node; only local homes are readable"
         if wanted in {path.expanduser().name for path in homes}:
             return cfg, None
-        matches = _homes_matching_node_key(homes, wanted)
+        matches = _homes_matching_node_key(homes, wanted) if wanted else []
         if len(matches) == 1:
             return replace(cfg, homes=(matches[0],)), None
         if len(matches) > 1:
