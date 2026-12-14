@@ -28,6 +28,7 @@ import json
 import re
 import time
 from collections.abc import Callable, Iterable, Sequence
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Final
 
@@ -56,7 +57,7 @@ from hermes_fleetwatch.core.kanban_ro import (
     read_task_events,
     read_workers,
 )
-from hermes_fleetwatch.core.nodes import node_id
+from hermes_fleetwatch.core.nodes import mark_collisions, node_id, read_install_id
 from hermes_fleetwatch.core.ops_view import build_ops_view
 from hermes_fleetwatch.core.profile_scope import ProfileGate
 from hermes_fleetwatch.core.providers import ProvidersApi
@@ -360,12 +361,20 @@ def findings_document(
         return _refused("fleet.findings", reason or "no home selected")
     snapshot = _collect(scoped, tmp_root=tmp_root, now=now)
     records: list[dict[str, Any]] = []
+    identity_blocks: list[dict[str, Any]] = []
     for item in _nodes(snapshot):
         # Keep every lifecycle status: ``ongoing`` is a live problem, ``indeterminate`` is a
         # blind spot (an ``ok`` verdict computed over partial coverage), ``resolved`` is
         # evidence that was cleared. Dropping any of them would hide a signal, so
         # ``all_findings`` is a compatibility echo rather than a filter.
-        records.extend(dict(finding) for finding in item.findings)
+        # FM-39: each row carries the same identity block as ``value.node`` in snapshot.
+        identity = _identity_block(item.node.get("value") if isinstance(item.node, dict) else None)
+        identity_blocks.append(identity)
+        for finding in item.findings:
+            record = dict(finding)
+            record["identity"] = identity
+            records.append(record)
+    mark_collisions(identity_blocks)
     # Live problems first, cleared history last: a ``limit`` cap reaches resolved rows first,
     # and a cap smaller than the live rows is visible as counts > total plus ``truncated``.
     order = {"ongoing": 0, "indeterminate": 1, "resolved": 2}
@@ -440,6 +449,8 @@ def status_document(
         node_id = str(item.node.get("value", {}).get("node_id") or item.home)
         row: dict[str, Any] = {
             "node": node_id,
+            # FM-39: the same identity block snapshot publishes at ``value.node``.
+            "identity": _identity_block(item.node.get("value")),
             "home": item.home,
             "state": _worst(states),
             "signals": len(states),
@@ -652,7 +663,15 @@ def _worst(states: Sequence[str]) -> str:
 
 
 def _scope_home(cfg: Config, node: str | None) -> tuple[Config | None, str | None]:
-    """Resolve the node filter to a single-home config, or explain why we cannot."""
+    """Resolve the node filter to a single-home config, or explain why we cannot.
+
+    Matching keeps the legacy order: configured node name, then home basename. FM-39
+    adds a durable ``node_key`` (install id) *prefix* match; provisional identities are
+    excluded, an empty or whitespace-only filter matches nothing (legacy unknown-node
+    behavior preserved), and a prefix that resolves to more than one home fails closed
+    rather than picking one (coded ``unknown``, like every other unresolvable ``node``
+    filter).
+    """
     homes = list(cfg.homes)
     if node is not None:
         wanted = node.strip()
@@ -664,9 +683,56 @@ def _scope_home(cfg: Config, node: str | None) -> tuple[Config | None, str | Non
             if len(homes) == 1:
                 return cfg, None
             return None, f"node {wanted!r} names a remote node; only local homes are readable"
-        if wanted not in {path.expanduser().name for path in homes}:
-            return None, f"unknown node {wanted!r}; local homes are {sorted(p.name for p in homes)}"
+        if wanted in {path.expanduser().name for path in homes}:
+            return cfg, None
+        matches = _homes_matching_node_key(homes, wanted) if wanted else []
+        if len(matches) == 1:
+            return replace(cfg, homes=(matches[0],)), None
+        if len(matches) > 1:
+            return None, f"node {wanted!r} names more than one node_key; refusing to guess"
+        return None, f"unknown node {wanted!r}; local homes are {sorted(p.name for p in homes)}"
     return cfg, None
+
+
+def _homes_matching_node_key(homes: Sequence[Path], wanted: str) -> list[Path]:
+    """Local homes whose durable install id starts with ``wanted`` (FM-39 §4)."""
+    matches: list[Path] = []
+    seen: set[Path] = set()
+    for home in homes:
+        root = Path(home).expanduser()
+        install_id = read_install_id(root)
+        if install_id is None or not install_id.startswith(wanted):
+            continue
+        resolved = root.resolve()
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        matches.append(root)
+    return matches
+
+
+def _identity_block(identity: object) -> dict[str, Any]:
+    """The shared FM-39 identity block, with every additive field explicitly present.
+
+    §3 mandates ``node_key: null`` when the install id is absent (and the provisional id
+    never joins), so keys are emitted rather than omitted. ``node_id`` and friends are the
+    legacy components, copied byte-for-byte; this helper only adds fields.
+    """
+    source = identity if isinstance(identity, dict) else {}
+    return {
+        "install_id": source.get("install_id"),
+        "hostname": source.get("hostname"),
+        "version": source.get("version"),
+        "node_id": source.get("node_id"),
+        "durable": bool(source.get("durable")),
+        "reason": source.get("reason"),
+        "node_key": source.get("node_key"),
+        "node_key_scope": source.get("node_key_scope"),
+        "home_rel": source.get("home_rel"),
+        "version_segment": source.get("version_segment"),
+        "provisional": bool(source.get("provisional")),
+        "ambiguous": bool(source.get("ambiguous")),
+    }
 
 
 def _refused(signal: str, reason: str) -> dict[str, Any]:
@@ -1089,12 +1155,7 @@ def kanban_boards_document(
             row_code = "E_UNAVAILABLE"
         rows.append(
             {
-                "host": {
-                    "node_id": identity.get("node_id"),
-                    "install_id": identity.get("install_id"),
-                    "hostname": identity.get("hostname"),
-                    "durable": bool(identity.get("durable")),
-                },
+                "host": _identity_block(identity),
                 "home": ref.home,
                 "profile": Path(ref.home).name,
                 "board": ref.slug,
@@ -1111,6 +1172,9 @@ def kanban_boards_document(
             }
         )
 
+    # FM-39 §3: mark every row of a colliding node_key group before the byte budget can
+    # hide one of the partners.
+    mark_collisions([row["host"] for row in rows])
     kept, dropped = _budget_rows(rows, _KANBAN_BOARDS_BUDGET_BYTES)
     states = [str(row.get("state")) for row in kept]
     state = _worst_state(states)
@@ -2237,12 +2301,7 @@ def kanban_workers_document(
     claims: list[dict[str, Any]] = []
     for ref in refs:
         identity = node_id(ref.home).get("value") or {}
-        host = {
-            "node_id": identity.get("node_id"),
-            "install_id": identity.get("install_id"),
-            "hostname": identity.get("hostname"),
-            "durable": bool(identity.get("durable")),
-        }
+        host = _identity_block(identity)
         entry: dict[str, Any] = {
             "host": host,
             "home": ref.home,
@@ -2330,6 +2389,12 @@ def kanban_workers_document(
             claims.append(claim_row)
         entries.append(entry)
 
+    # FM-39 §3: entries and the claim rows that share their identity are marked together,
+    # so a claim can never look like a clean join while its board entry is ambiguous.
+    mark_collisions(
+        [entry["host"] for entry in entries]
+        + [claim["host"] for claim in claims if isinstance(claim.get("host"), dict)]
+    )
     states = [str(entry.get("state")) for entry in entries]
     state = _worst_state(states)
     code: str | None = None

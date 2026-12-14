@@ -17,7 +17,7 @@
             "type": "null"
           }
         ],
-        "description": "Node name from config; omitted means every enabled node."
+        "description": "Node name from config or a durable node_key (install id) prefix; omitted means every enabled node."
       },
       "limit": {
         "anyOf": [
@@ -34,6 +34,65 @@
     },
     "required": [],
     "additionalProperties": false
+  },
+  "x-identity-schema":   {
+    "description": "FM-39 Phase A additive identity block (design §3). Published as value.node (fleet_snapshot), as each fleet_status / fleet_findings row's identity, and as each fleet_boards / fleet_workers row's host block. node_id and the other legacy fields keep their exact previous values; every field documented here is optional/additive.",
+    "type": "object",
+    "properties": {
+      "node_key": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "description": "Permanent join key: the install id (32 lowercase hex). null when no valid install_id exists; provisional identities never join."
+      },
+      "node_key_scope": {
+        "type": [
+          "object",
+          "null"
+        ],
+        "description": "(node_key, normalized home) as an object. null exactly when node_key is null. A join uses node_key plus this scope; hostname and version_segment never join.",
+        "properties": {
+          "node_key": {
+            "type": "string"
+          },
+          "home": {
+            "type": "string",
+            "description": "home_rel only; an absolute path is never published."
+          }
+        },
+        "required": [
+          "node_key",
+          "home"
+        ]
+      },
+      "home_rel": {
+        "type": "string",
+        "description": "Basename of the configured home: the same label the --node name matcher uses. Never an absolute path (FM-41 redaction)."
+      },
+      "version_segment": {
+        "type": "string",
+        "description": "Third node_id segment exactly as published (code_sha or \"noversion\"). An attribute; never a join key."
+      },
+      "hostname": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "description": "Host attribute; never a join key."
+      },
+      "durable": {
+        "type": "boolean"
+      },
+      "provisional": {
+        "type": "boolean",
+        "description": "true exactly when node_key is null."
+      },
+      "ambiguous": {
+        "type": "boolean",
+        "description": "true on every entry that shares a node_key with a differing host attribute; such entries must not be silently merged or joined."
+      }
+    }
   },
   "outputSchema": {
     "$ref": "core/envelope.schema.json"
