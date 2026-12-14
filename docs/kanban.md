@@ -71,7 +71,7 @@ No arguments. One row per allowlisted board:
 
 | field | meaning |
 | --- | --- |
-| `host` | `node_id`, `install_id`, `hostname` and `durable` for the home that owns the board |
+| `host` | identity block for the home that owns the board: `node_id` (the legacy string — boards keep its pre-existing `noversion` tail until Phase B), `install_id`, `hostname`, `node_key`, `node_key_scope` (`node_key` + the `home` basename), `home_rel`, `version_segment`, `durable`, `provisional` and `ambiguous` (FM-39 Phase A) |
 | `home` | the Hermes home the board was found under |
 | `profile` | the home directory's name (how a profile home is usually labelled) |
 | `board` | the board slug |
@@ -385,6 +385,11 @@ reported as applied:
   listed", and the reason says so — the two are never conflated.
 - A duplicated slug lists **one entry per home**, each read separately, each tagged
   `duplicate_homes: true`; claims are never merged across homes or boards.
+
+Note: `install_id` and `node_key` identify **Hermes installation units** (one per profile home),
+never physical machines — a single host can publish several node identities, and an installation
+copied to another machine surfaces as `ambiguous`, not as a merged identity; neither value is a
+physical-host key.
 
 Each claim row carries `host` (node/install/hostname identity), `home`, `home_profile`, `board`,
 `task_id`, `task_status`, `task_assignee`, `profile` with `profile_known`, `run_id`, `run_status`,

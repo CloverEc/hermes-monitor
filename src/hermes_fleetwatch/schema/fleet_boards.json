@@ -29,7 +29,7 @@
           },
           "home": {
             "type": "string",
-            "description": "home_rel only; an absolute path is never published."
+            "description": "home_rel only; an absolute path is never published. Two homes that share a basename under one install publish the same node_key_scope and cannot be told apart by node_key; an --node prefix that matches both fails closed, and disambiguating them without publishing an absolute path is Phase B work."
           }
         },
         "required": [
