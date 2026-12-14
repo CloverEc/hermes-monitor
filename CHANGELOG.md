@@ -74,7 +74,9 @@ belongs to the entry that changed it; earlier, still-correct counts stay as reco
   stays two separate axes with no cross-join; and `--node` precedence is pinned as
   configured name → home basename → durable `node_key` prefix. `DESIGN.md` §3.1 and
   `docs/kanban.md` now describe `node_key` as the permanent contract and `node_id` as the
-  transitional legacy string. No behavior change: `node_id` values, the 18 tool names and
+  transitional legacy string. `docs/kanban.md` now states explicitly that `install_id` and
+  `node_key` identify Hermes installation units, never physical machines (QA MINOR 2026-12-14).
+  No behavior change: `node_id` values, the 18 tool names and
   every `ERROR_STATES` code are untouched, and Phase B remains unauthorized.
 - **FM-39 A-core — additive `node_key` identity contract (design §3/§4).** Every
   identity-publishing surface (`fleet_snapshot`'s `value.node`, the per-row `identity` block

@@ -386,6 +386,11 @@ reported as applied:
 - A duplicated slug lists **one entry per home**, each read separately, each tagged
   `duplicate_homes: true`; claims are never merged across homes or boards.
 
+Note: `install_id` and `node_key` identify **Hermes installation units** (one per profile home),
+never physical machines — a single host can publish several node identities, and an installation
+copied to another machine surfaces as `ambiguous`, not as a merged identity; neither value is a
+physical-host key.
+
 Each claim row carries `host` (node/install/hostname identity), `home`, `home_profile`, `board`,
 `task_id`, `task_status`, `task_assignee`, `profile` with `profile_known`, `run_id`, `run_status`,
 `run_outcome`, `step_key`, `claimed_at` (with `claimed_at_source`, always
