@@ -190,7 +190,9 @@ class _CollectorRuntime:
                 data_dir = _data_dir()
                 data_dir.mkdir(parents=True, exist_ok=True)
                 lock_path = data_dir / LOCK_NAME
-                fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT, 0o600)
+                fd = os.open(
+                    str(lock_path), os.O_RDWR | os.O_CREAT | getattr(os, "O_CLOEXEC", 0), 0o600
+                )
             except Exception as exc:  # noqa: BLE001 - degrade every data-dir failure
                 self._role = "error"
                 self._error = f"plugin data directory unavailable: {_short_error(exc)}"
@@ -615,7 +617,9 @@ def _purge_data() -> tuple[bool, str]:
         return True, f"nothing to purge ({data_dir} does not exist)"
     try:
         data_dir.mkdir(parents=True, exist_ok=True)
-        fd = os.open(str(data_dir / LOCK_NAME), os.O_RDWR | os.O_CREAT, 0o600)
+        fd = os.open(
+            str(data_dir / LOCK_NAME), os.O_RDWR | os.O_CREAT | getattr(os, "O_CLOEXEC", 0), 0o600
+        )
     except Exception as exc:  # noqa: BLE001
         return False, f"cannot open collector lock: {_short_error(exc)}"
     try:

@@ -138,6 +138,10 @@ creates `<HERMES_HOME>/plugin-data/hermes-fleetwatch/` via the public
 The plugin does not create a service unit, does not spawn background collectors and does
 not auto-register hosts.
 
+The collector lock is an OS advisory lock (`flock`, or `msvcrt.locking` on Windows, whose
+1-byte range-lock semantics differ). Advisory locks are unreliable on network filesystems
+(NFS/SMB): keep `HERMES_HOME` on a local disk, otherwise two processes may both act as leader.
+
 ## Standalone collector boundary
 
 The core snapshot path is deliberately usable with **no Hermes Gateway running**:
