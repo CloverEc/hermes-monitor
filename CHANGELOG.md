@@ -885,6 +885,36 @@ belongs to the entry that changed it; earlier, still-correct counts stay as reco
   still completes, delivered plus skipped ids cover the whole history, the skip is counted and
   named on a `count: 0` page whose `next_offset` advances, and the existing walks are unchanged.
 
+### Fixed
+
+- **FM-4 P1 — single-collector lock shared across all profiles of one Hermes root.**
+  The plugin data directory for `collector.lock` and `snapshot.json` is now resolved once per
+  Hermes root via `hermes_constants.get_default_hermes_root()` to
+  `<root>/plugin-data/hermes-fleetwatch/` (directory mode `0700`, lock file mode `0600`), so
+  profiles under `<root>/profiles/<name>` contend for one lock instead of electing duplicate
+  leaders. If the helper is unavailable (other Hermes versions), resolution falls back to
+  `plugins.plugin_storage.plugin_data_dir("hermes-fleetwatch")` and reports
+  `scope=profile-fallback` with a visible `WARN` in `doctor` and `lock_warning` in `status`
+  (never silently claiming host-wide scope). `doctor` and `status` now report `lock_scope`
+  (`root` or `profile-fallback`) and `lock_path` (path only, no secrets). Lock acquisition
+  verifies `os.fstat(fd)` inode/device still matches `os.stat(lock_path)` after `flock`,
+  closing and retrying once on mismatch before degrading to an error (never leader on an
+  orphaned inode). `purge-data` operates on the shared directory, refuses while any process
+  on that Hermes root (any profile) holds the lock, requires the directory name
+  `hermes-fleetwatch` under `plugin-data`, refuses symlinked data directories or lock files,
+  deletes only that directory, and documents that legacy per-profile directories
+  (`<Hermes root>/profiles/<name>/plugin-data/hermes-fleetwatch/` or
+  `<custom HERMES_HOME>/plugin-data/hermes-fleetwatch/`) are not touched automatically.
+  Docs (`docs/plugin.md`, `README.md`) updated; the existing plugin-data survival test blocks
+  `hermes_constants` only to exercise the deterministic profile-fallback path, with no
+  weakened assertions. Target commit: `bc53fe4` (`fix(plugin): share collector lock across
+  profiles of one Hermes root`; the follow-up docs/changelog commit adds no tests). Tests:
+  1338 passed on both CPython 3.11.18 and 3.12.16 (`uv run --python 3.11/3.12 --extra dev
+  --extra mcp pytest -q -p no:cacheprovider`), including 8 new cases (shared-root resolver
+  with fake and real `hermes_constants`, multi-profile subprocess leader/follower, different
+  roots independent leaders, purge refusal from another profile, purge cleanup plus symlink
+  refusal, inode-mismatch retry/degrade, and profile-fallback reporting).
+
 ### Changed
 
 - **FM-34 — kanban paging contract wording (U-14/U-15, docs only).** `docs/kanban.md`

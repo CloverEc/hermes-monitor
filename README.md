@@ -370,14 +370,17 @@ report the missing configuration instead of reading anything. Add profiles to
 answer `E_NOT_FOUND`, never an empty success). The full settings surface is documented in
 [docs/plugin.md](docs/plugin.md); all other keys are in [docs/config.md](docs/config.md).
 
-One collector runs per install unit (one `HERMES_HOME`): the first process to use the plugin
-takes an exclusive non-blocking OS `flock` on
-`plugin-data/hermes-fleetwatch/collector.lock` and keeps it for its lifetime. Other processes
-are followers: they read only the leader's last `snapshot.json` and return a degraded
-envelope (`state: stale` with `E_PARTIAL_NODE` and `staleness_s`, or `unreachable` when no
-snapshot exists yet) — never an empty list for unavailable data. Registration itself does
-no file, network, SSH or thread work; the lock and data directory are acquired lazily on
-first tool use or CLI invocation.
+One collector runs per install unit (one Hermes root, shared across all profiles under that
+root): the first process to use the plugin takes an exclusive non-blocking OS `flock` on
+`<Hermes root>/plugin-data/hermes-fleetwatch/collector.lock` and keeps it for its lifetime.
+Other processes, including processes in other profiles of the same root, are followers: they
+read only the leader's last `snapshot.json` and return a degraded envelope (`state: stale`
+with `E_PARTIAL_NODE` and `staleness_s`, or `unreachable` when no snapshot exists yet) —
+never an empty list for unavailable data. `doctor` and `status` report `lock_scope` and
+`lock_path`; older Hermes versions without `hermes_constants.get_default_hermes_root`
+fall back to the per-profile `plugin_data_dir()` and report `scope=profile-fallback` with a
+visible warning. Registration itself does no file, network, SSH or thread work; the lock and
+data directory are acquired lazily on first tool use or CLI invocation.
 
 The plugin exposes the 18 existing `fleet_*` tools (toolset `fleet`, no `override=True`),
 the `/fleet [status|doctor]` slash command, and `hermes fleetwatch status|doctor|purge-data`.

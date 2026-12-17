@@ -14,7 +14,8 @@ through the public Hermes Plugin API (`register(ctx)`), using the vendored copy 
   command or CLI invocation.
 - **Read-only by construction:** no writes to Hermes state, no SSH/network, no Tailscale,
   no service installation and no auto-registration. The only persistent files are the
-  plugin's own cache/lock under `plugin-data/hermes-fleetwatch/`.
+  plugin's own cache/lock under `<Hermes root>/plugin-data/hermes-fleetwatch/` (shared by
+  every profile of that Hermes root; see "Single collector per install unit").
 
 ## Install, enable, configure, verify
 
@@ -55,8 +56,8 @@ coded configuration error, never silently replaced.
 
 ```bash
 # 4. Verify.
-hermes fleetwatch doctor          # config, collector lock, data dir, snapshot checks
-hermes fleetwatch status --json   # the fleet_status envelope
+hermes fleetwatch doctor          # config, collector lock (scope + path), data dir, snapshot
+hermes fleetwatch status --json   # the fleet_status envelope (+ lock_scope / lock_path)
 # in an interactive Hermes session:
 /fleet
 /fleet doctor
@@ -65,7 +66,9 @@ hermes fleetwatch status --json   # the fleet_status envelope
 `hermes fleetwatch doctor` exits `0` when all checks pass, `4` when configuration or a
 required check fails. `hermes fleetwatch status` exits `0` for `ok`/`stale`/`empty`/`unknown`
 normal reads, `3` for an `unreachable` envelope (including a follower with no snapshot), and
-`4` for a configuration error.
+`4` for a configuration error. Both doctor and status report `lock_scope` (`root` or
+`profile-fallback`) and `lock_path` (path only, no secrets); a `profile-fallback` doctor
+check is prefixed with a visible `WARN` and the status document carries `lock_warning`.
 
 ```bash
 # 5. Disable, remove, purge.
@@ -74,10 +77,20 @@ hermes plugins remove hermes-fleetwatch    # uninstall plugin; plugin-data untou
 hermes fleetwatch purge-data --yes         # delete only plugin-data/hermes-fleetwatch
 ```
 
-`purge-data` refuses while a collector lock is held (stop the Hermes process using this
-install first) and removes only `<HERMES_HOME>/plugin-data/hermes-fleetwatch/`. A simulated
+`purge-data` refuses while the collector lock is held (stop any Hermes process using that
+Hermes root first, including one running another profile) and removes only
+`<Hermes root>/plugin-data/hermes-fleetwatch/`. It refuses a symlinked data directory or
+symlinked `collector.lock`, requires the target's directory name to be `hermes-fleetwatch`
+and its parent's name to be `plugin-data`, and deletes only that directory. A simulated
 uninstall that removes only `<HERMES_HOME>/plugins/hermes-fleetwatch/` leaves the snapshot
 and other plugin-data directories intact.
+
+Legacy per-profile data directories from earlier builds, for example
+`<Hermes root>/profiles/<name>/plugin-data/hermes-fleetwatch/` (or
+`<custom HERMES_HOME>/plugin-data/hermes-fleetwatch/` for a custom profile home), are
+**not** touched automatically by `purge-data` or by the current plugin. The plugin now uses
+only the shared `<Hermes root>/plugin-data/hermes-fleetwatch/`; remove a legacy directory
+manually after confirming no old process still uses it.
 
 ## What is registered
 
@@ -114,11 +127,15 @@ Commands:
 
 ## Single collector per install unit
 
-One installed Hermes profile (`HERMES_HOME`) is one install unit. On first use the plugin
-creates `<HERMES_HOME>/plugin-data/hermes-fleetwatch/` via the public
-`plugins.plugin_storage.plugin_data_dir("hermes-fleetwatch")` API and opens
-`collector.lock`, taking a non-blocking exclusive OS lock (`fcntl.flock` on POSIX;
-`msvcrt.locking` fallback on Windows) held for the process lifetime:
+One Hermes root is one install unit: every profile under `<root>/profiles/<name>` resolves to
+the same shared data directory `<root>/plugin-data/hermes-fleetwatch/`. On first use the
+plugin resolves the Hermes root with `hermes_constants.get_default_hermes_root()` (the same
+`_hermes_root_of` mapping Hermes uses: `<root>/profiles/<name>` -> `<root>`, native
+`~/.hermes` subpaths -> the native home, a custom `HERMES_HOME` -> itself) and creates
+`<root>/plugin-data/hermes-fleetwatch/` with directory mode `0700` and `collector.lock` with
+file mode `0600`. It then opens `collector.lock`, taking a non-blocking exclusive OS lock
+(`fcntl.flock` on POSIX; `msvcrt.locking` fallback on Windows) held for the process
+lifetime:
 
 - **Leader** (acquired the lock): runs the normal tool implementation and, for
   `fleet_snapshot`, atomically writes the result (`temp` + `os.replace`) to `snapshot.json`
@@ -127,20 +144,35 @@ creates `<HERMES_HOME>/plugin-data/hermes-fleetwatch/` via the public
   leader's last snapshot and returns it with `state: stale`, `code: E_PARTIAL_NODE`,
   `reason` naming `collector_not_leader`, and `staleness_s`; every other tool returns an
   `unreachable` envelope with value `null` (never an empty list). With no snapshot yet or a
-  corrupt snapshot the envelope is `unreachable` / `E_PARTIAL_NODE`.
+  corrupt snapshot the envelope is `unreachable` / `E_PARTIAL_NODE`. A follower in profile B
+  of the same Hermes root therefore follows the leader in profile A.
 - The OS lock is the only truth; there is no age-based stealing. A process that exits or
-  releases the runtime allows the next process to become leader.
+  releases the runtime allows the next process to become leader. After acquiring the lock
+  the plugin verifies `os.fstat(fd)` still matches `os.stat(lock_path)` by inode/device; if
+  the lock file was purged or replaced (unlink race) it closes the fd and retries once, then
+  degrades to an error rather than leading on an orphaned inode.
+- **Lock scope reporting:** `doctor` and `status` show `lock_scope` and the resolved
+  `lock_path`. `scope=root` means the shared host-wide-per-root lock above. On Hermes
+  versions where `hermes_constants.get_default_hermes_root` is unavailable, the plugin falls
+  back to the public `plugins.plugin_storage.plugin_data_dir("hermes-fleetwatch")` API
+  (which follows the active profile) and reports `scope=profile-fallback` with a visible
+  `WARN` in `doctor` and a `lock_warning` in `status`; it never pretends that fallback is
+  host-wide.
 - **Error paths:** an unwritable/missing data directory or a lock open error returns a coded
   degraded envelope and a `doctor` failure; a snapshot cache write error is appended to the
   live leader result's `reason` without failing the read. A missing home in config is
   default-deny, not a crash.
+- **Purge scope:** `purge-data` operates on the shared root directory, refuses while any
+  process on the same Hermes root (any profile) holds the lock, refuses symlinked data
+  directories or lock files, and deletes only `<root>/plugin-data/hermes-fleetwatch/`.
 
 The plugin does not create a service unit, does not spawn background collectors and does
 not auto-register hosts.
 
 The collector lock is an OS advisory lock (`flock`, or `msvcrt.locking` on Windows, whose
 1-byte range-lock semantics differ). Advisory locks are unreliable on network filesystems
-(NFS/SMB): keep `HERMES_HOME` on a local disk, otherwise two processes may both act as leader.
+(NFS/SMB): keep the Hermes root (and its `plugin-data/` directory) on a local disk,
+otherwise two processes may both act as leader.
 
 ## Standalone collector boundary
 
@@ -189,8 +221,8 @@ the real `~/.hermes` profile for these tests.
 | Plugin API (`register_tool`, `register_command`, `register_cli_command`, `get_config`, `check_fn`) | **VERIFIED-BY-SOURCE** against local v0.23.6 source; fake-ctx tests pass | **UNVERIFIED** on a real host/CI (no Hermes runtime in CI) | **UNVERIFIED** — public-diff notes only; host not accessed |
 | Manifest (`plugin.yaml`, `provides_tools`, `config_schema`, `requires_hermes`) | **VERIFIED-BY-SOURCE**; in-process `validate_plugin_dir` on a copied plugin with temp `HERMES_HOME` (read-only; never against real profile) | **UNVERIFIED** (CI runs the local manifest checks + vendor parity only) | **UNVERIFIED** — public-diff notes only |
 | Install resolution (`#plugin`, `--no-enable`) | **VERIFIED-BY-SOURCE** only (`hermes_cli/subcommands/plugins.py` + sparse checkout); install command not run against real profile | **UNVERIFIED** | **UNVERIFIED** |
-| Single collector (`flock` leader/follower) | **TESTED** locally with temp dirs and two subprocesses on macOS | **UNVERIFIED** (POSIX `flock` expected to behave the same; not run) | **UNVERIFIED** |
-| `plugin_data_dir` storage, uninstall survival, `purge-data` | **TESTED** with a fake `plugins.plugin_storage` and local filesystem | **UNVERIFIED** on a real Hermes host | **UNVERIFIED** |
+| Single collector (`flock` leader/follower across profiles of one Hermes root) | **TESTED** locally with temp roots, fake/real `hermes_constants` resolution and multiple subprocesses on macOS | **UNVERIFIED** (POSIX `flock` expected to behave the same; multi-profile tests run in CI with a fake `hermes_constants`) | **UNVERIFIED** |
+| Plugin-data storage (`<Hermes root>/plugin-data/hermes-fleetwatch/`), uninstall survival, hardened `purge-data` | **TESTED** with fake/real `hermes_constants`, fake `plugins.plugin_storage`, symlink refusal and local filesystem | **UNVERIFIED** on a real Hermes host | **UNVERIFIED** |
 | Snapshot without Gateway (standalone boundary) | **TESTED** with synthetic `HERMES_HOME` and no Gateway process | **UNVERIFIED** on real host; synthetic tests run in CI | **UNVERIFIED** |
 | `mcp` SDK absent from plugin import path | **TESTED** (subprocess import check); source `mcp_server/tools.py` is SDK-free | **UNVERIFIED** on Linux CI (same source/tests) | **UNVERIFIED** |
 
