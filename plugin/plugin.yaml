@@ -1,0 +1,82 @@
+name: hermes-fleetwatch
+version: "0.0.1"
+description: "Read-only, token-free multi-host operational monitor for Hermes Agent profiles and boards"
+manifest_version: 2
+api_version: 1
+kind: standalone
+license: MIT
+homepage: https://github.com/CloverEc/hermes-monitor
+requires_hermes: ">=0.23.6"
+provides_tools:
+  - fleet_snapshot
+  - fleet_findings
+  - fleet_status
+  - fleet_sessions
+  - fleet_session_messages
+  - fleet_session_search
+  - fleet_session_relations
+  - fleet_usage
+  - fleet_agents
+  - fleet_providers
+  - fleet_provider_limits
+  - fleet_boards
+  - fleet_tasks
+  - fleet_task_detail
+  - fleet_task_comments
+  - fleet_task_events
+  - fleet_workers
+  - fleet_info
+config_schema:
+  homes: {type: list, default: [], required: false, description: "One entry per HERMES_HOME to read. Required and non-empty: the tool never assumes ~/.hermes."}
+  nodes: {type: list, default: [], required: false, description: "Remote nodes polled over SSH. Empty means local-only."}
+  boards.include: {type: list, default: [], required: false, description: "fnmatch patterns of board slugs to surface; empty means no boards."}
+  boards.exclude: {type: list, default: [], required: false, description: "fnmatch patterns to subtract; wins over include."}
+  poll.interval_s: {type: int, default: 60, required: false, description: "Loop cadence for a long-running monitor, seconds."}
+  poll.stale_factor: {type: float, default: 2.0, required: false, description: "A metric older than interval_s x stale_factor is stale."}
+  poll.ssh_timeout_s: {type: float, default: 8.0, required: false, description: "SSH connect/read timeout for remote nodes, seconds."}
+  poll.copy_small_max_bytes: {type: int, default: 33554432, required: false, description: "SQLite files up to this size are copied to scratch before reading; larger files are read off a mode=ro handle."}
+  thresholds.heartbeat_stall_s: {type: int, default: 300, required: false, description: "Gateway heartbeat freshness budget, seconds."}
+  thresholds.heartbeat_stale_s: {type: int, default: 3600, required: false, description: "Claim heartbeat age that marks a worker stale, seconds."}
+  thresholds.claim_stale_s: {type: int, default: 14400, required: false, description: "Age after which a dispatcher claim may be reclaimed, seconds."}
+  thresholds.goal_stall_s: {type: int, default: 900, required: false, description: "No-turn age that makes an active goal or loop stalled, seconds."}
+  thresholds.loop_ticker_s: {type: int, default: 200, required: false, description: "Loop ticker period, seconds. A loop at least three periods overdue (>= 3 x this) is stalled."}
+  thresholds.cron_heartbeat_s: {type: int, default: 200, required: false, description: "Cron ticker silence bound, seconds (ticker_silent)."}
+  thresholds.cron_script_timeout_s: {type: int, default: 3600, required: false, description: "Longest legitimate cron script run, seconds; bounds the missed-run reclaim window."}
+  thresholds.barrier_wait_s: {type: int, default: 1800, required: false, description: "Longest legitimate wait barrier, seconds."}
+  thresholds.barrier_grace_s: {type: int, default: 120, required: false, description: "Grace past waiting_until before wait_barrier_expired, seconds."}
+  thresholds.resume_grace_polls: {type: int, default: 2, required: false, description: "Polls of grace before goal_resume_failed."}
+  thresholds.failure_limit: {type: int, default: 2, required: false, description: "Consecutive failed/crashed runs before spawn_failed."}
+  thresholds.blocked_stale_s: {type: int, default: 86400, required: false, description: "Age at which a blocked task without an explicit human/peer await counts as stuck, seconds."}
+  thresholds.aggressive: {type: bool, default: false, required: false, description: "Opt into aggressive cleanup judgments."}
+  thresholds.orphan_retention_override_days: {type: str, default: null, required: false, description: "Override the board's done_sub_retention_days for worktree_orphan."}
+  thresholds.reclaim_storm_per_10min: {type: int, default: 5, required: false, description: "Reclaims per 10 minutes before reclaim_storm fires."}
+  thresholds.worker_pid_trust: {type: bool, default: true, required: false, description: "Trust a live worker pid over heartbeat age."}
+  thresholds.agent_activity_window_s: {type: int, default: 86400, required: false, description: "M3.1b: session activity lookback for fleet_status agent rows, seconds. Must exceed agent_stop_s or a stopped session would leave the surf..."}
+  thresholds.agent_stop_s: {type: int, default: 3600, required: false, description: "M3.1b: zero-activity window that proves nothing should run (stopped verdict), seconds."}
+  thresholds.agent_goal_stall_s: {type: int, default: 3600, required: false, description: "M3.1b: agent-row goal idle bound before stalled, seconds."}
+  thresholds.agent_barrier_grace_s: {type: int, default: 200, required: false, description: "M3.1b: grace past waiting_until or a free-text waiting_reason before a wait is unbacked, seconds."}
+  thresholds.agents_limit: {type: int, default: 200, required: false, description: "M3.1b: maximum agent rows returned per node."}
+  resources.disk_free_min_bytes: {type: int, default: 5368709120, required: false, description: "Warn below this many bytes free on a home's volume."}
+  resources.min_free_percent: {type: float, default: 5.0, required: false, description: "Warn below this percentage of the volume free."}
+  resources.du_cache_ttl_s: {type: int, default: 300, required: false, description: "Reuse an in-memory subtree size for this long, seconds."}
+  resources.du_max_entries: {type: int, default: 200000, required: false, description: "Hard cap on filesystem entries visited per du walk."}
+  journal.path: {type: str, default: "", required: false, description: "Journal location. Empty disables the journal. Fleetwatch only ever writes its own state here."}
+  journal.daily_retention_days: {type: int, default: 14, required: false, description: "Daily-file retention, days."}
+  journal.node_timeout_s: {type: int, default: 10, required: false, description: "Per-node journal read timeout, seconds."}
+  http.enabled: {type: bool, default: false, required: false, description: "A listening socket is opt-in; stdio is always available."}
+  http.host: {type: str, default: "127.0.0.1", required: false, description: "Bind address. A non-loopback host additionally requires a token and --i-know-this-is-public."}
+  http.port: {type: int, default: 8765, required: false, description: "TCP port, 1-65535."}
+  http.auth_env: {type: str, default: "HERMES_FLEETWATCH_TOKEN", required: false, description: "Environment variable holding the bearer token; the token is never written to config or a file."}
+  redaction.extra_patterns: {type: list, default: [], required: false, description: "Extra regular expressions to mask, in addition to the built-in pattern set."}
+  redaction.extra_patterns_file: {type: str, default: null, required: false, description: "File with one extra pattern per line."}
+  logs.scrub_shared_ids: {type: bool, default: true, required: false, description: "Rewrite bare session/goal/task id tokens in SHARED root-log samples to <id:scrubbed>. Profile logs, already allowlisted, keep ids verbati..."}
+  sessions.allow_profiles: {type: list, default: [], required: false, description: "Allowlist of profile names. A profile not named here is never resolved to a path and never opened; empty means no profile is readable."}
+  sessions.default_limit: {type: int, default: 30, required: false, description: "Page size when the caller omits limit, 1..max_limit."}
+  sessions.max_limit: {type: int, default: 100, required: false, description: "Hard ceiling on page size (1-100; DESIGN \u00a75.9 forbids raising it). A larger limit is clamped and the effective value echoed."}
+  sessions.max_message_chars: {type: int, default: 4000, required: false, description: "Per-message body cap for the default listing; longer bodies are cut and flagged. Also the configurable side of the effective content-cont..."}
+  sessions.response_budget_bytes: {type: int, default: 65536, required: false, description: "Per-response payload budget; items are trimmed until the page fits, keyset cursor and envelope sit on top."}
+  kanban.enabled: {type: bool, default: true, required: false, description: "Feature switch for the dedicated kanban read tools; true ships them advertised, false makes every kanban call answer unknown/E_KANBAN_DIS..."}
+  kanban.include_comment_body: {type: bool, default: false, required: false, description: "Return comment body text by default when a call omits include_body; false keeps rows to body_chars/has_body only."}
+  kanban.comment_page_limit: {type: int, default: 20, required: false, description: "Default page size for comment listing; an explicit limit argument is honoured up to the hard 500 cap."}
+  kanban.comment_body_budget_bytes: {type: int, default: 32768, required: false, description: "Per-call ceiling on returned comment body characters after redaction and clipping; exhaustion omits later rows and sets body_bytes in tru..."}
+  kanban.max_comment_chars: {type: int, default: 4000, required: false, description: "Per-comment (and task title/body) character cap applied after redaction."}

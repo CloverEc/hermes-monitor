@@ -1,0 +1,420 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/CloverEc/hermes-monitor/schema/fleetwatch-config.schema.json",
+  "title": "hermes-fleetwatch configuration",
+  "description": "Validated configuration for hermes-fleetwatch (DESIGN \u00a76.4). Unknown keys and wrong types are rejected. 'homes' is required; every other section is optional and shows its built-in default. A JSON Schema can express shape and range, not cross-field rules (default_limit <= max_limit) or path grammar; core.config is the normative validator.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "homes"
+  ],
+  "properties": {
+    "homes": {
+      "type": "array",
+      "description": "One entry per HERMES_HOME to read. Required and non-empty: the tool never assumes ~/.hermes.",
+      "minItems": 1,
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "nodes": {
+      "type": "array",
+      "description": "Remote nodes polled over SSH. Empty means local-only.",
+      "default": [],
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "Node label used in every envelope."
+          },
+          "ssh_user": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "SSH user for a remote node."
+          },
+          "ssh_key": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "SSH private key path for a remote node."
+          },
+          "enabled": {
+            "type": "boolean",
+            "default": true,
+            "description": "Keep a node defined but unpolled with false."
+          }
+        }
+      }
+    },
+    "boards": {
+      "type": "object",
+      "description": "Which kanban boards may be surfaced at all (allowlist; empty means none).",
+      "additionalProperties": false,
+      "properties": {
+        "include": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "fnmatch patterns of board slugs to surface; empty means no boards."
+        },
+        "exclude": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "fnmatch patterns to subtract; wins over include."
+        }
+      }
+    },
+    "poll": {
+      "type": "object",
+      "description": "Poll cadence and read limits.",
+      "additionalProperties": false,
+      "properties": {
+        "interval_s": {
+          "type": "integer",
+          "description": "Loop cadence for a long-running monitor, seconds.",
+          "default": 60
+        },
+        "stale_factor": {
+          "type": "number",
+          "description": "A metric older than interval_s x stale_factor is stale.",
+          "default": 2.0
+        },
+        "ssh_timeout_s": {
+          "type": "number",
+          "description": "SSH connect/read timeout for remote nodes, seconds.",
+          "default": 8.0
+        },
+        "copy_small_max_bytes": {
+          "type": "integer",
+          "description": "SQLite files up to this size are copied to scratch before reading; larger files are read off a mode=ro handle.",
+          "default": 33554432
+        }
+      }
+    },
+    "thresholds": {
+      "type": "object",
+      "description": "Detector thresholds; every key is consumed by a rule.",
+      "additionalProperties": false,
+      "properties": {
+        "heartbeat_stall_s": {
+          "type": "integer",
+          "description": "Gateway heartbeat freshness budget, seconds.",
+          "default": 300
+        },
+        "heartbeat_stale_s": {
+          "type": "integer",
+          "description": "Claim heartbeat age that marks a worker stale, seconds.",
+          "default": 3600
+        },
+        "claim_stale_s": {
+          "type": "integer",
+          "description": "Age after which a dispatcher claim may be reclaimed, seconds.",
+          "default": 14400
+        },
+        "goal_stall_s": {
+          "type": "integer",
+          "description": "No-turn age that makes an active goal or loop stalled, seconds.",
+          "default": 900
+        },
+        "loop_ticker_s": {
+          "type": "integer",
+          "description": "Loop ticker period, seconds. A loop at least three periods overdue (>= 3 x this) is stalled.",
+          "default": 200
+        },
+        "cron_heartbeat_s": {
+          "type": "integer",
+          "description": "Cron ticker silence bound, seconds (ticker_silent).",
+          "default": 200
+        },
+        "cron_script_timeout_s": {
+          "type": "integer",
+          "description": "Longest legitimate cron script run, seconds; bounds the missed-run reclaim window.",
+          "default": 3600
+        },
+        "barrier_wait_s": {
+          "type": "integer",
+          "description": "Longest legitimate wait barrier, seconds.",
+          "default": 1800
+        },
+        "barrier_grace_s": {
+          "type": "integer",
+          "description": "Grace past waiting_until before wait_barrier_expired, seconds.",
+          "default": 120
+        },
+        "resume_grace_polls": {
+          "type": "integer",
+          "description": "Polls of grace before goal_resume_failed.",
+          "default": 2
+        },
+        "failure_limit": {
+          "type": "integer",
+          "description": "Consecutive failed/crashed runs before spawn_failed.",
+          "default": 2
+        },
+        "blocked_stale_s": {
+          "type": "integer",
+          "description": "Age at which a blocked task without an explicit human/peer await counts as stuck, seconds.",
+          "default": 86400
+        },
+        "aggressive": {
+          "type": "boolean",
+          "description": "Opt into aggressive cleanup judgments.",
+          "default": false
+        },
+        "orphan_retention_override_days": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Override the board's done_sub_retention_days for worktree_orphan.",
+          "default": null
+        },
+        "reclaim_storm_per_10min": {
+          "type": "integer",
+          "description": "Reclaims per 10 minutes before reclaim_storm fires.",
+          "default": 5
+        },
+        "worker_pid_trust": {
+          "type": "boolean",
+          "description": "Trust a live worker pid over heartbeat age.",
+          "default": true
+        },
+        "agent_activity_window_s": {
+          "type": "integer",
+          "description": "M3.1b: session activity lookback for fleet_status agent rows, seconds. Must exceed agent_stop_s or a stopped session would leave the surface before it could be reported.",
+          "default": 86400
+        },
+        "agent_stop_s": {
+          "type": "integer",
+          "description": "M3.1b: zero-activity window that proves nothing should run (stopped verdict), seconds.",
+          "default": 3600
+        },
+        "agent_goal_stall_s": {
+          "type": "integer",
+          "description": "M3.1b: agent-row goal idle bound before stalled, seconds.",
+          "default": 3600
+        },
+        "agent_barrier_grace_s": {
+          "type": "integer",
+          "description": "M3.1b: grace past waiting_until or a free-text waiting_reason before a wait is unbacked, seconds.",
+          "default": 200
+        },
+        "agents_limit": {
+          "type": "integer",
+          "description": "M3.1b: maximum agent rows returned per node.",
+          "default": 200
+        }
+      }
+    },
+    "resources": {
+      "type": "object",
+      "description": "CPU/memory/disk collection budgets.",
+      "additionalProperties": false,
+      "properties": {
+        "disk_free_min_bytes": {
+          "type": "integer",
+          "description": "Warn below this many bytes free on a home's volume.",
+          "default": 5368709120,
+          "minimum": 0
+        },
+        "min_free_percent": {
+          "type": "number",
+          "description": "Warn below this percentage of the volume free.",
+          "default": 5.0,
+          "minimum": 0.0,
+          "maximum": 100.0
+        },
+        "du_cache_ttl_s": {
+          "type": "integer",
+          "description": "Reuse an in-memory subtree size for this long, seconds.",
+          "default": 300,
+          "minimum": 0
+        },
+        "du_max_entries": {
+          "type": "integer",
+          "description": "Hard cap on filesystem entries visited per du walk.",
+          "default": 200000,
+          "minimum": 1
+        }
+      }
+    },
+    "journal": {
+      "type": "object",
+      "description": "Journal location and retention (fleetwatch state only, never a HERMES_HOME).",
+      "additionalProperties": false,
+      "properties": {
+        "path": {
+          "type": "string",
+          "description": "Journal location. Empty disables the journal. Fleetwatch only ever writes its own state here.",
+          "default": ""
+        },
+        "daily_retention_days": {
+          "type": "integer",
+          "description": "Daily-file retention, days.",
+          "default": 14
+        },
+        "node_timeout_s": {
+          "type": "integer",
+          "description": "Per-node journal read timeout, seconds.",
+          "default": 10
+        }
+      }
+    },
+    "http": {
+      "type": "object",
+      "description": "MCP StreamableHTTP listener (opt-in; stdio is always available).",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "description": "A listening socket is opt-in; stdio is always available.",
+          "default": false
+        },
+        "host": {
+          "type": "string",
+          "description": "Bind address. A non-loopback host additionally requires a token and --i-know-this-is-public.",
+          "default": "127.0.0.1"
+        },
+        "port": {
+          "type": "integer",
+          "description": "TCP port, 1-65535.",
+          "default": 8765,
+          "minimum": 1,
+          "maximum": 65535
+        },
+        "auth_env": {
+          "type": "string",
+          "description": "Environment variable holding the bearer token; the token is never written to config or a file.",
+          "default": "HERMES_FLEETWATCH_TOKEN"
+        }
+      }
+    },
+    "redaction": {
+      "type": "object",
+      "description": "Extra redaction patterns on top of the always-on built-in set.",
+      "additionalProperties": false,
+      "properties": {
+        "extra_patterns": {
+          "type": "array",
+          "description": "Extra regular expressions to mask, in addition to the built-in pattern set.",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "extra_patterns_file": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "File with one extra pattern per line.",
+          "default": null
+        }
+      }
+    },
+    "logs": {
+      "type": "object",
+      "description": "Shared-log sampling policy (Q1b C1).",
+      "additionalProperties": false,
+      "properties": {
+        "scrub_shared_ids": {
+          "type": "boolean",
+          "description": "Rewrite bare session/goal/task id tokens in SHARED root-log samples to <id:scrubbed>. Profile logs, already allowlisted, keep ids verbatim. Default true.",
+          "default": true
+        }
+      }
+    },
+    "sessions": {
+      "type": "object",
+      "description": "Session-history read scope and budgets (DESIGN \u00a75.9).",
+      "additionalProperties": false,
+      "properties": {
+        "allow_profiles": {
+          "type": "array",
+          "description": "Allowlist of profile names. A profile not named here is never resolved to a path and never opened; empty means no profile is readable.",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "default_limit": {
+          "type": "integer",
+          "description": "Page size when the caller omits limit, 1..max_limit.",
+          "default": 30,
+          "minimum": 1
+        },
+        "max_limit": {
+          "type": "integer",
+          "description": "Hard ceiling on page size (1-100; DESIGN \u00a75.9 forbids raising it). A larger limit is clamped and the effective value echoed.",
+          "default": 100,
+          "minimum": 1,
+          "maximum": 100
+        },
+        "max_message_chars": {
+          "type": "integer",
+          "description": "Per-message body cap for the default listing; longer bodies are cut and flagged. Also the configurable side of the effective content-continuation chunk cap min(4000, max_message_chars); 4000 is the hard ceiling, so raising this above 4000 has no effect on chunks.",
+          "default": 4000,
+          "minimum": 1,
+          "maximum": 100000
+        },
+        "response_budget_bytes": {
+          "type": "integer",
+          "description": "Per-response payload budget; items are trimmed until the page fits, keyset cursor and envelope sit on top.",
+          "default": 65536,
+          "minimum": 1024,
+          "maximum": 262144
+        }
+      }
+    },
+    "kanban": {
+      "type": "object",
+      "description": "Dedicated kanban read API (DESIGN \u00a76.7). Board visibility is still boards.include; this block switches the tool family and bounds comment bodies.",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "description": "Feature switch for the dedicated kanban read tools; true ships them advertised, false makes every kanban call answer unknown/E_KANBAN_DISABLED.",
+          "default": true
+        },
+        "include_comment_body": {
+          "type": "boolean",
+          "description": "Return comment body text by default when a call omits include_body; false keeps rows to body_chars/has_body only.",
+          "default": false
+        },
+        "comment_page_limit": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Default page size for comment listing; an explicit limit argument is honoured up to the hard 500 cap.",
+          "default": 20
+        },
+        "comment_body_budget_bytes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1048576,
+          "description": "Per-call ceiling on returned comment body characters after redaction and clipping; exhaustion omits later rows and sets body_bytes in truncated_reason. Values above 1048576 are clamped down to it at load time.",
+          "default": 32768
+        },
+        "max_comment_chars": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Per-comment (and task title/body) character cap applied after redaction.",
+          "default": 4000
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,71 @@
+{
+  "name": "fleet_task_comments",
+  "description": "Read one task's comments from an allowlisted board, newest first. Bodies are OFF by default: rows carry id/author/created_at/chars/has_body only, and chars is the post-redaction length, not body text. include_body=true adds a redacted excerpt capped at the documented per-row budget with body_truncated; a page that would exceed the 65,536-byte response budget withholds bodies first (bodies_withheld), then the oldest rows of that page. The full history is paginated: has_more/next_offset in the value continue past the limit cap and past withheld rows, so pass next_offset back as offset until it is null; dropped counts only rows withheld from the current page and they stay reachable, never silently lost. A row that alone exceeds the budget cannot be delivered at any offset: it is skipped and reported (oversized_skipped count plus skipped [{id, created_at}] identities) so every walk advances and terminates. A task id that is not on a readable board is E_NOT_FOUND, never an empty success; a task with genuinely no comments is state=empty with a reason naming it. The board gate is identical to fleet_task_detail.",
+  "inputSchema": {
+    "type": "object",
+    "properties": {
+      "board": {
+        "type": "string",
+        "description": "Board slug; must be listed in boards.include (literal slug, no globs)."
+      },
+      "task_id": {
+        "type": "string",
+        "description": "Exact kanban task id whose comments to read from that board."
+      },
+      "since": {
+        "type": "integer",
+        "minimum": 0,
+        "description": "Inclusive lower bound on comment created_at, in unix seconds."
+      },
+      "limit": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 500,
+        "description": "Maximum rows per page (default 100, clamped to 500); rows are newest first, continue with offset."
+      },
+      "include_body": {
+        "type": "boolean",
+        "default": false,
+        "description": "Emit redacted, length-capped body excerpts. Default false: no comment text is returned at all."
+      },
+      "offset": {
+        "type": "integer",
+        "minimum": 0,
+        "default": 0,
+        "description": "Rows to skip, newest first; pass next_offset from the previous page until it is null."
+      }
+    },
+    "required": [
+      "board",
+      "task_id"
+    ],
+    "additionalProperties": false
+  },
+  "outputSchema": {
+    "$ref": "core/envelope.schema.json"
+  },
+  "x-payload-keys": [
+    "board",
+    "home",
+    "path",
+    "task_id",
+    "since",
+    "limit",
+    "limit_clamped",
+    "include_body",
+    "comments",
+    "offset",
+    "count",
+    "total",
+    "has_more",
+    "next_offset",
+    "truncated",
+    "dropped",
+    "oversized_skipped",
+    "skipped",
+    "bodies_withheld",
+    "body_budget_chars",
+    "revision",
+    "tier"
+  ]
+}
