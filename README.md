@@ -323,10 +323,69 @@ re-registration is not required in principle; clients pick up new tools on their
 `tools/list` (reconnect the connector or restart a stdio client). Usage, journal schema,
 exit codes and rollback are documented in [`docs/ops-update.md`](docs/ops-update.md).
 
-## Quickstart — native plugin (arrives in M4)
+## Native plugin (M4)
 
-Not yet available. M4 ships the `hermes-fleetwatch` plugin (`plugin.yaml` + `register(ctx)`)
-usable via `/fleet` and the `fleet_*` tools. Until then, only the package skeleton exists.
+The native plugin is the shortest way to use FleetWatch inside Hermes Agent: it reuses the
+same stdlib-only core, tools, envelopes, paging, redaction and allowlists as the CLI and
+standalone MCP server. **The plugin itself has no dependencies beyond the Python standard
+library** (the `mcp` extra is only for the standalone MCP server). Nothing is installed as a
+service, no SSH/network/Tailscale setup is performed, and tools are hidden until you
+configure at least one home.
+
+```bash
+# 1. install disabled (default-deny procedure)
+hermes plugins install CloverEc/hermes-monitor#plugin --no-enable
+
+# 2. enable when ready
+hermes plugins enable hermes-fleetwatch
+
+# 3. configure via Hermes config (or `hermes plugins config hermes-fleetwatch`)
+hermes config edit
+# plugins:
+#   entries:
+#     hermes-fleetwatch:
+#       settings:
+#         homes: ["~/.hermes"]
+#         boards: {include: ["hermes-maint"]}
+#         sessions: {allow_profiles: ["maint-lead"]}
+
+# 4. verify (CLI and in-chat slash command)
+hermes fleetwatch doctor
+hermes fleetwatch status --json
+# in Hermes: /fleet          (status)     /fleet doctor
+```
+
+Enable/disable/remove do not touch FleetWatch's data dir:
+
+```bash
+hermes plugins disable hermes-fleetwatch   # stop exposing toolset; data remains
+hermes plugins remove hermes-fleetwatch    # uninstall plugin; plugin-data remains
+hermes fleetwatch purge-data               # deletes only plugin-data/hermes-fleetwatch
+```
+
+Defaults are deliberately closed: `homes: []` and `sessions.allow_profiles: []`. With no
+homes, every `fleet_*` tool's `check_fn` hides it, and `/fleet`/`hermes fleetwatch doctor`
+report the missing configuration instead of reading anything. Add profiles to
+`sessions.allow_profiles` explicitly before session tools can return rows (unlisted profiles
+answer `E_NOT_FOUND`, never an empty success). The full settings surface is documented in
+[docs/plugin.md](docs/plugin.md); all other keys are in [docs/config.md](docs/config.md).
+
+One collector runs per install unit (one `HERMES_HOME`): the first process to use the plugin
+takes an exclusive non-blocking OS `flock` on
+`plugin-data/hermes-fleetwatch/collector.lock` and keeps it for its lifetime. Other processes
+are followers: they read only the leader's last `snapshot.json` and return a degraded
+envelope (`state: stale` with `E_PARTIAL_NODE` and `staleness_s`, or `unreachable` when no
+snapshot exists yet) — never an empty list for unavailable data. Registration itself does
+no file, network, SSH or thread work; the lock and data directory are acquired lazily on
+first tool use or CLI invocation.
+
+The plugin exposes the 18 existing `fleet_*` tools (toolset `fleet`, no `override=True`),
+the `/fleet [status|doctor]` slash command, and `hermes fleetwatch status|doctor|purge-data`.
+Kanban hooks are omitted in M4 and documented as deferred; see [docs/plugin.md](docs/plugin.md)
+for the hook design notes and the standalone collector boundary. The core snapshot entry
+point itself is callable with no Gateway running (`hermes-fleetwatch snapshot --homes … --json`
+or the Python function); M4 adds no service unit, and a future optional standalone Collector
+user service is described there as out of scope.
 
 ## Development
 
