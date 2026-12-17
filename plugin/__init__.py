@@ -43,6 +43,12 @@ EXIT_OK = 0
 EXIT_PARTIAL = 3
 EXIT_CONFIG = 4
 _MISSING = object()
+LOCK_SCOPE_ROOT = "root"
+LOCK_SCOPE_PROFILE_FALLBACK = "profile-fallback"
+_FALLBACK_WARNING = (
+    "hermes_constants.get_default_hermes_root is unavailable; collector lock scope is "
+    "per-profile (profile-fallback), not host-wide"
+)
 
 # Tool name -> (document implementation, envelope signal). The implementations and schemas are
 # the existing core/MCP ones; this table is only wiring.
@@ -162,8 +168,9 @@ class _CollectorRuntime:
     """Process-lifetime collector lock holder.
 
     The OS lock is the single source of truth: exactly one process per install unit (one
-    HERMES_HOME) holds an exclusive non-blocking flock on ``collector.lock`` and is the
-    leader. Followers never collect; they read the leader's last snapshot only.
+    Hermes root, shared across all profiles) holds an exclusive non-blocking flock on
+    ``collector.lock`` and is the leader. Followers never collect; they read the leader's
+    last snapshot only.
     """
 
     def __init__(self) -> None:
@@ -172,6 +179,8 @@ class _CollectorRuntime:
         self._role: str | None = None
         self._error = ""
         self._data_dir: Path | None = None
+        self._scope: str | None = None
+        self._warning = ""
 
     @property
     def role(self) -> str | None:
@@ -181,37 +190,60 @@ class _CollectorRuntime:
     def error(self) -> str:
         return self._error
 
+    @property
+    def scope(self) -> str | None:
+        return self._scope
+
+    @property
+    def warning(self) -> str:
+        return self._warning
+
     def acquire(self) -> tuple[str, str, Path | None]:
         """Return ``(role, error, data_dir)``; ``role`` is leader, follower or error."""
         with self._guard:
             if self._role is not None:
                 return self._role, self._error, self._data_dir
             try:
-                data_dir = _data_dir()
-                data_dir.mkdir(parents=True, exist_ok=True)
-                lock_path = data_dir / LOCK_NAME
-                fd = os.open(
-                    str(lock_path), os.O_RDWR | os.O_CREAT | getattr(os, "O_CLOEXEC", 0), 0o600
-                )
-            except Exception as exc:  # noqa: BLE001 - degrade every data-dir failure
+                data_dir, scope, warning = _resolve_data_dir()
+                self._scope = scope
+                self._warning = warning
+            except Exception as exc:  # noqa: BLE001 - degrade every resolution failure
                 self._role = "error"
                 self._error = f"plugin data directory unavailable: {_short_error(exc)}"
                 return self._role, self._error, self._data_dir
-            try:
-                acquired = _try_exclusive_lock(fd)
-            except Exception as exc:  # noqa: BLE001 - lock primitive failure degrades safely
-                os.close(fd)
-                self._role = "error"
-                self._error = f"collector lock unavailable: {_short_error(exc)}"
-                self._data_dir = data_dir
-                return self._role, self._error, self._data_dir
             self._data_dir = data_dir
-            if acquired:
-                self._fd = fd
-                self._role = "leader"
-            else:
+            for attempt in range(2):
+                try:
+                    _ensure_data_dir(data_dir)
+                    lock_path = data_dir / LOCK_NAME
+                    fd = _open_lock_file(lock_path)
+                except Exception as exc:  # noqa: BLE001 - degrade every data-dir failure
+                    self._role = "error"
+                    self._error = f"plugin data directory unavailable: {_short_error(exc)}"
+                    return self._role, self._error, self._data_dir
+                try:
+                    acquired = _try_exclusive_lock(fd)
+                except Exception as exc:  # noqa: BLE001 - lock primitive failure degrades safely
+                    os.close(fd)
+                    self._role = "error"
+                    self._error = f"collector lock unavailable: {_short_error(exc)}"
+                    return self._role, self._error, self._data_dir
+                if not acquired:
+                    os.close(fd)
+                    self._role = "follower"
+                    return self._role, self._error, self._data_dir
+                if _lock_matches_path(fd, lock_path):
+                    self._fd = fd
+                    self._role = "leader"
+                    return self._role, self._error, self._data_dir
                 os.close(fd)
-                self._role = "follower"
+                if attempt == 0:
+                    continue
+            self._role = "error"
+            self._error = (
+                "collector lock was replaced during acquisition (inode mismatch); "
+                "refusing to lead on an orphaned lock file"
+            )
             return self._role, self._error, self._data_dir
 
     def release(self) -> None:
@@ -225,21 +257,87 @@ class _CollectorRuntime:
             self._role = None
             self._error = ""
             self._data_dir = None
+            self._scope = None
+            self._warning = ""
 
 
 #: Test seam: when set, plugin-data resolution uses this directory instead of Hermes's
-#: ``plugins.plugin_storage.plugin_data_dir``.
+#: root/profile plugin-data resolution.
 _DATA_DIR_OVERRIDE: Path | None = None
 
 _runtime = _CollectorRuntime()
 
 
-def _data_dir() -> Path:
+def _resolve_data_dir() -> tuple[Path, str, str]:
+    """Return ``(data_dir, scope, warning)`` for the shared collector data directory.
+
+    When Hermes exposes ``hermes_constants.get_default_hermes_root``, all profiles under one
+    Hermes root share ``<root>/plugin-data/hermes-fleetwatch/`` (scope=root). Older/unknown
+    Hermes versions fall back to ``plugins.plugin_storage.plugin_data_dir`` (which follows the
+    active profile) and report scope=profile-fallback with a visible warning.
+    """
     if _DATA_DIR_OVERRIDE is not None:
-        return Path(_DATA_DIR_OVERRIDE)
+        return Path(_DATA_DIR_OVERRIDE), LOCK_SCOPE_ROOT, ""
+    try:
+        from hermes_constants import get_default_hermes_root as _get_root
+    except Exception:  # noqa: BLE001 - older/other Hermes builds lack the helper
+        _get_root = None
+    if _get_root is not None:
+        try:
+            root = Path(_get_root())
+        except Exception:  # noqa: BLE001 - unexpected helper failure falls back visibly
+            root = None
+        if root is not None:
+            return root / "plugin-data" / PLUGIN_ID, LOCK_SCOPE_ROOT, ""
     from plugins.plugin_storage import plugin_data_dir
 
-    return Path(plugin_data_dir(PLUGIN_ID))
+    return (
+        Path(plugin_data_dir(PLUGIN_ID)),
+        LOCK_SCOPE_PROFILE_FALLBACK,
+        _FALLBACK_WARNING,
+    )
+
+
+def _data_dir() -> Path:
+    return _resolve_data_dir()[0]
+
+
+def _ensure_data_dir(data_dir: Path) -> None:
+    if data_dir.is_symlink():
+        raise OSError(errno.ELOOP, "plugin data directory is a symlink", str(data_dir))
+    data_dir.mkdir(parents=True, exist_ok=True)
+    if data_dir.is_symlink():
+        raise OSError(errno.ELOOP, "plugin data directory is a symlink", str(data_dir))
+    if not data_dir.is_dir():
+        raise NotADirectoryError(
+            errno.ENOTDIR, "plugin data path is not a directory", str(data_dir)
+        )
+    os.chmod(data_dir, 0o700)
+
+
+def _open_lock_file(lock_path: Path) -> int:
+    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_CLOEXEC", 0)
+    flags |= getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(lock_path), flags, 0o600)
+    try:
+        if hasattr(os, "fchmod"):
+            os.fchmod(fd, 0o600)
+    except OSError:
+        pass
+    return fd
+
+
+def _lock_matches_path(fd: int, lock_path: Path) -> bool:
+    """True when the open locked fd still refers to the lock file at *lock_path*."""
+    try:
+        path_stat = os.stat(lock_path)
+    except OSError:
+        return False
+    try:
+        fd_stat = os.fstat(fd)
+    except OSError:
+        return False
+    return fd_stat.st_ino == path_stat.st_ino and fd_stat.st_dev == path_stat.st_dev
 
 
 def _reset_for_tests() -> None:
@@ -411,6 +509,16 @@ def _follower_document(name: str, data_dir: Path, ctx_unused: None = None) -> di
     return degraded
 
 
+def _annotate_lock_info(document: dict[str, Any], data_dir: Path | None) -> dict[str, Any]:
+    """Attach lock scope and resolved path (path only, no secrets) to a status document."""
+    annotated = dict(document)
+    annotated["lock_scope"] = _runtime.scope
+    annotated["lock_path"] = str(data_dir) if data_dir is not None else None
+    if _runtime.warning:
+        annotated["lock_warning"] = _runtime.warning
+    return annotated
+
+
 def invoke_tool(ctx: Any, name: str, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
     """Execute one registered tool and return its envelope document."""
     if name not in _TOOL_TABLE:  # pragma: no cover - internal misuse
@@ -439,7 +547,7 @@ def invoke_tool(ctx: Any, name: str, arguments: dict[str, Any] | None = None) ->
         )
     role, runtime_error, data_dir = _runtime.acquire()
     if role == "error" or data_dir is None:
-        return envelope(
+        document = envelope(
             signal,
             value=None,
             state="unreachable",
@@ -447,15 +555,17 @@ def invoke_tool(ctx: Any, name: str, arguments: dict[str, Any] | None = None) ->
             reason=runtime_error or "plugin data directory unavailable",
             source="",
         )
+        return _annotate_lock_info(document, data_dir) if name == "fleet_status" else document
     if role == "follower":
-        return _follower_document(name, data_dir)
+        document = _follower_document(name, data_dir)
+        return _annotate_lock_info(document, data_dir) if name == "fleet_status" else document
     guarded = _tools.guard_internal_errors(
         lambda *args_unused, **kwargs_unused: _call_document(name, cfg, args), cfg
     )
     try:
         document = guarded()
     except Exception as exc:  # noqa: BLE001 - redacted RuntimeError from guard_internal_errors
-        return envelope(
+        document = envelope(
             signal,
             value=None,
             state="unknown",
@@ -463,6 +573,7 @@ def invoke_tool(ctx: Any, name: str, arguments: dict[str, Any] | None = None) ->
             reason=str(exc).replace("\n", " ")[:400],
             source="",
         )
+        return _annotate_lock_info(document, data_dir) if name == "fleet_status" else document
     if name == "fleet_snapshot":
         write_error = _write_snapshot(data_dir, document)
         if write_error:
@@ -472,7 +583,7 @@ def invoke_tool(ctx: Any, name: str, arguments: dict[str, Any] | None = None) ->
                 if document.get("reason")
                 else write_error
             )
-    return document
+    return _annotate_lock_info(document, data_dir) if name == "fleet_status" else document
 
 
 def _make_handler(ctx: Any, name: str) -> Callable[..., str]:
@@ -509,8 +620,12 @@ def _doctor_document(ctx: Any) -> dict[str, Any]:
     role = ""
     runtime_error = ""
     writable = False
+    scope: str | None = None
+    lock_warning = ""
     if cfg is not None:
         role, runtime_error, data_dir = _runtime.acquire()
+        scope = _runtime.scope
+        lock_warning = _runtime.warning
         if data_dir is not None and role in {"leader", "follower"}:
             probe = data_dir / f".doctor.{os.getpid()}.tmp"
             fd = -1
@@ -525,16 +640,22 @@ def _doctor_document(ctx: Any) -> dict[str, Any]:
                 if fd >= 0:
                     os.close(fd)
                 runtime_error = runtime_error or f"data directory not writable: {_short_error(exc)}"
+        if runtime_error:
+            collector_detail = runtime_error
+        elif role in {"leader", "follower"}:
+            collector_detail = (
+                f"role={role} scope={scope} path={data_dir} "
+                "(leader collects; followers read the last snapshot only)"
+            )
+        else:
+            collector_detail = "collector lock unavailable"
+        if lock_warning:
+            collector_detail = f"WARN: {lock_warning}; {collector_detail}"
         checks.append(
             {
                 "name": "collector",
                 "ok": role in {"leader", "follower"},
-                "detail": runtime_error
-                or (
-                    f"role={role} (leader collects; followers read the last snapshot only)"
-                    if role in {"leader", "follower"}
-                    else "collector lock unavailable"
-                ),
+                "detail": collector_detail,
             }
         )
         checks.append(
@@ -568,14 +689,20 @@ def _doctor_document(ctx: Any) -> dict[str, Any]:
             }
         )
     ok = all(item["ok"] for item in checks)
-    return {
+    report: dict[str, Any] = {
         "plugin": PLUGIN_ID,
         "version": _VERSION,
         "state": "ok" if ok else "unknown",
         "code": None if ok else "E_PARTIAL_NODE",
         "checks": checks,
+        "lock_scope": scope,
+        "lock_path": str(data_dir) if data_dir is not None else None,
         "timestamp": time.time(),
     }
+    if lock_warning:
+        report["lock_warning"] = lock_warning
+        report["warnings"] = [lock_warning]
+    return report
 
 
 def _format_document(document: dict[str, Any]) -> str:
@@ -585,6 +712,12 @@ def _format_document(document: dict[str, Any]) -> str:
     head = f"state={state}" + (f" code={code}" if code else "")
     if reason:
         head += f" reason={reason}"
+    if document.get("lock_scope"):
+        head += f" lock_scope={document['lock_scope']}"
+    if document.get("lock_path"):
+        head += f" lock_path={document['lock_path']}"
+    if document.get("lock_warning"):
+        head += f" WARN={document['lock_warning']}"
     value = document.get("value")
     if value is None:
         return head
@@ -611,15 +744,19 @@ def _purge_data() -> tuple[bool, str]:
         data_dir = _data_dir()
     except Exception as exc:  # noqa: BLE001
         return False, f"plugin data directory unavailable: {_short_error(exc)}"
-    if data_dir.name != PLUGIN_ID:
+    if data_dir.name != PLUGIN_ID or data_dir.parent.name != "plugin-data":
         return False, f"refusing to purge unexpected directory: {data_dir}"
+    if data_dir.is_symlink():
+        return False, f"refusing to purge symlinked plugin data directory: {data_dir}"
     if not data_dir.exists():
         return True, f"nothing to purge ({data_dir} does not exist)"
+    if not data_dir.is_dir():
+        return False, f"refusing to purge non-directory: {data_dir}"
+    lock_path = data_dir / LOCK_NAME
+    if lock_path.is_symlink():
+        return False, f"refusing to purge symlinked collector lock: {lock_path}"
     try:
-        data_dir.mkdir(parents=True, exist_ok=True)
-        fd = os.open(
-            str(data_dir / LOCK_NAME), os.O_RDWR | os.O_CREAT | getattr(os, "O_CLOEXEC", 0), 0o600
-        )
+        fd = _open_lock_file(lock_path)
     except Exception as exc:  # noqa: BLE001
         return False, f"cannot open collector lock: {_short_error(exc)}"
     try:
@@ -630,6 +767,12 @@ def _purge_data() -> tuple[bool, str]:
     if not acquired:
         os.close(fd)
         return False, "collector lock is held; stop the Hermes process using this install first"
+    if not _lock_matches_path(fd, lock_path):
+        os.close(fd)
+        return (
+            False,
+            "collector lock was replaced during purge; refusing to delete an orphaned lock",
+        )
     try:
         shutil.rmtree(data_dir)
     except Exception as exc:  # noqa: BLE001

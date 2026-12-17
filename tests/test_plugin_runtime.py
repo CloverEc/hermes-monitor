@@ -6,6 +6,7 @@ import errno
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import types
@@ -278,6 +279,7 @@ def test_plugin_data_survives_uninstall_and_purge_deletes_only_its_dir(
     hermes_home = tmp_path / "hermes-home"
     hermes_home.mkdir()
     _install_fake_plugin_storage(monkeypatch, hermes_home)
+    monkeypatch.setitem(sys.modules, "hermes_constants", None)
     monkeypatch.setattr(fw, "_DATA_DIR_OVERRIDE", None)
     fw._reset_for_tests()
 
@@ -368,3 +370,436 @@ def test_snapshot_write_failure_is_reported_on_live_result(
     assert doc["state"] == "ok"
     assert "disk full" in doc["reason"]
     assert not (fw._DATA_DIR_OVERRIDE / fw.SNAPSHOT_NAME).exists()  # type: ignore[operator]
+
+
+def _install_fake_hermes_constants(monkeypatch: pytest.MonkeyPatch) -> None:
+    module = types.ModuleType("hermes_constants")
+
+    def get_default_hermes_root() -> Path:
+        env_path = Path(os.environ["HERMES_HOME"]).expanduser().resolve(strict=False)
+        if env_path.parent.name == "profiles":
+            return env_path.parent.parent
+        return env_path
+
+    module.get_default_hermes_root = get_default_hermes_root  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "hermes_constants", module)
+
+
+def test_lock_scope_resolves_same_shared_dir_for_profiles_under_one_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "install"
+    (root / "profiles" / "a").mkdir(parents=True)
+    (root / "profiles" / "b").mkdir(parents=True)
+    _install_fake_hermes_constants(monkeypatch)
+    monkeypatch.setattr(fw, "_DATA_DIR_OVERRIDE", None)
+    fw._reset_for_tests()
+
+    monkeypatch.setenv("HERMES_HOME", str(root / "profiles" / "a"))
+    dir_a, scope_a, warning_a = fw._resolve_data_dir()
+    monkeypatch.setenv("HERMES_HOME", str(root / "profiles" / "b"))
+    dir_b, scope_b, warning_b = fw._resolve_data_dir()
+
+    shared = root / "plugin-data" / "hermes-fleetwatch"
+    assert dir_a == dir_b == shared
+    assert scope_a == scope_b == "root"
+    assert warning_a == warning_b == ""
+    assert fw._data_dir() == shared
+
+    runtime = fw._CollectorRuntime()
+    role, error, data_dir = runtime.acquire()
+    try:
+        assert role == "leader" and error == "" and data_dir == shared
+        assert stat.S_IMODE(shared.stat().st_mode) == 0o700
+        assert stat.S_IMODE((shared / fw.LOCK_NAME).stat().st_mode) == 0o600
+    finally:
+        runtime.release()
+
+
+def test_lock_scope_against_real_hermes_constants_when_available(tmp_path: Path) -> None:
+    hermes_agent = Path("/Users/eleven/.hermes/hermes-agent")
+    if not (hermes_agent / "hermes_constants.py").is_file():
+        pytest.skip("real Hermes hermes_constants.py is not available on this machine")
+    root = tmp_path / "install"
+    (root / "profiles" / "a").mkdir(parents=True)
+    (root / "profiles" / "b").mkdir(parents=True)
+    home = tmp_path / "home"
+    home.mkdir()
+    script = (
+        "import json, sys\n"
+        "sys.path.insert(0, sys.argv[1])\n"
+        "import plugin as fw\n"
+        "data_dir, scope, warning = fw._resolve_data_dir()\n"
+        "print(json.dumps({'data_dir': str(data_dir), 'scope': scope, 'warning': warning}))\n"
+    )
+    outputs = []
+    for name in ("a", "b"):
+        env = dict(os.environ)
+        env["HERMES_HOME"] = str(root / "profiles" / name)
+        env["HOME"] = str(home)
+        env["PYTHONPATH"] = str(hermes_agent)
+        res = subprocess.run(
+            [sys.executable, "-c", script, str(ROOT)],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        assert res.returncode == 0, res.stderr
+        outputs.append(json.loads(res.stdout))
+    assert outputs[0]["data_dir"] == outputs[1]["data_dir"]
+    assert outputs[0]["data_dir"] == str(root / "plugin-data" / "hermes-fleetwatch")
+    assert outputs[0]["scope"] == outputs[1]["scope"] == "root"
+    assert outputs[0]["warning"] == ""
+
+
+_FAKE_HERMES_CONSTANTS_SOURCE = """import os
+from pathlib import Path
+
+
+def get_default_hermes_root():
+    env_path = Path(os.environ["HERMES_HOME"]).expanduser().resolve(strict=False)
+    if env_path.parent.name == "profiles":
+        return env_path.parent.parent
+    return env_path
+"""
+
+_CHILD_SCRIPT = """import json
+import sys
+
+repo, home, action = sys.argv[1], sys.argv[2], sys.argv[3]
+sys.path.insert(0, repo)
+import plugin as fw
+
+
+class Ctx:
+    def get_config(self, key, default=None):
+        if key == "homes":
+            return [home]
+        if key == "boards":
+            return {"include": ["*"]}
+        return default
+
+
+if action == "purge":
+    ok, message = fw._purge_data()
+    print(json.dumps({"ok": ok, "message": message}), flush=True)
+    raise SystemExit(0)
+
+if action == "resolve":
+    data_dir, scope, warning = fw._resolve_data_dir()
+    print(
+        json.dumps(
+            {"data_dir": str(data_dir), "scope": scope, "warning": warning}
+        ),
+        flush=True,
+    )
+    raise SystemExit(0)
+
+role, error, data_dir = fw._runtime.acquire()
+out = {
+    "role": role,
+    "error": error,
+    "data_dir": str(data_dir) if data_dir is not None else None,
+}
+if role == "follower":
+    doc = fw.invoke_tool(Ctx(), "fleet_status", {})
+    out["state"] = doc.get("state")
+    out["value"] = doc.get("value")
+    out["value_none"] = doc.get("value") is None
+    out["lock_scope"] = doc.get("lock_scope")
+    out["lock_path"] = doc.get("lock_path")
+print(json.dumps(out), flush=True)
+sys.stdin.read()
+"""
+
+
+def _child_env(fake_dir: Path, profile_home: Path, home: Path) -> dict[str, str]:
+    env = dict(os.environ)
+    env["HERMES_HOME"] = str(profile_home)
+    env["HOME"] = str(home)
+    env["PYTHONPATH"] = str(fake_dir)
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    return env
+
+
+def _write_child_setup(tmp_path: Path) -> tuple[Path, Path, Path]:
+    fake_dir = tmp_path / "fake-hermes"
+    fake_dir.mkdir()
+    (fake_dir / "hermes_constants.py").write_text(_FAKE_HERMES_CONSTANTS_SOURCE, encoding="utf-8")
+    script = tmp_path / "child.py"
+    script.write_text(_CHILD_SCRIPT, encoding="utf-8")
+    home = tmp_path / "child-home"
+    home.mkdir()
+    return fake_dir, script, home
+
+
+def _start_child(
+    script: Path, env: dict[str, str], home: Path, action: str
+) -> subprocess.Popen[str]:
+    return subprocess.Popen(
+        [sys.executable, str(script), str(ROOT), str(home), action],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=env,
+    )
+
+
+def _stop_child(proc: subprocess.Popen[str]) -> None:
+    if proc.stdin is not None:
+        proc.stdin.close()
+    try:
+        rc = proc.wait(timeout=30)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        raise
+    stderr = proc.stderr.read() if proc.stderr is not None else ""
+    assert rc == 0, stderr
+
+
+def test_multi_profile_processes_share_one_collector_leader(tmp_path: Path) -> None:
+    root = tmp_path / "install"
+    (root / "profiles" / "a").mkdir(parents=True)
+    (root / "profiles" / "b").mkdir(parents=True)
+    fake_dir, script, home = _write_child_setup(tmp_path)
+    env_a = _child_env(fake_dir, root / "profiles" / "a", home)
+    env_b = _child_env(fake_dir, root / "profiles" / "b", home)
+
+    leader = _start_child(script, env_a, home, "hold")
+    try:
+        leader_info = json.loads(leader.stdout.readline())  # type: ignore[union-attr]
+        assert leader_info["role"] == "leader"
+        assert leader_info["data_dir"] == str(root / "plugin-data" / "hermes-fleetwatch")
+
+        follower = _start_child(script, env_b, home, "hold")
+        try:
+            follower_info = json.loads(follower.stdout.readline())  # type: ignore[union-attr]
+        finally:
+            _stop_child(follower)
+        assert follower_info["role"] == "follower"
+        assert follower_info["state"] == "unreachable"
+        assert follower_info["value"] is None
+        assert follower_info["value"] is not False
+        assert follower_info["value_none"] is True
+        assert follower_info["lock_scope"] == "root"
+        assert follower_info["data_dir"] == leader_info["data_dir"]
+    finally:
+        _stop_child(leader)
+
+
+def test_different_hermes_roots_have_independent_leaders(tmp_path: Path) -> None:
+    fake_dir, script, home = _write_child_setup(tmp_path)
+    leaders: list[subprocess.Popen[str]] = []
+    infos = []
+    try:
+        for name in ("root1", "root2"):
+            root = tmp_path / name
+            (root / "profiles" / "a").mkdir(parents=True)
+            env = _child_env(fake_dir, root / "profiles" / "a", home)
+            proc = _start_child(script, env, home, "hold")
+            leaders.append(proc)
+            infos.append(json.loads(proc.stdout.readline()))  # type: ignore[union-attr]
+    finally:
+        for proc in leaders:
+            _stop_child(proc)
+    assert [info["role"] for info in infos] == ["leader", "leader"]
+    assert infos[0]["data_dir"] != infos[1]["data_dir"]
+
+
+def test_purge_from_profile_b_refuses_while_profile_a_leader_holds_lock(tmp_path: Path) -> None:
+    root = tmp_path / "install"
+    (root / "profiles" / "a").mkdir(parents=True)
+    (root / "profiles" / "b").mkdir(parents=True)
+    fake_dir, script, home = _write_child_setup(tmp_path)
+    env_a = _child_env(fake_dir, root / "profiles" / "a", home)
+    env_b = _child_env(fake_dir, root / "profiles" / "b", home)
+    shared = root / "plugin-data" / "hermes-fleetwatch"
+
+    leader = _start_child(script, env_a, home, "hold")
+    try:
+        leader_info = json.loads(leader.stdout.readline())  # type: ignore[union-attr]
+        assert leader_info["role"] == "leader"
+        assert (shared / fw.LOCK_NAME).is_file()
+
+        purge_res = subprocess.run(
+            [sys.executable, str(script), str(ROOT), str(home), "purge"],
+            env=env_b,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        assert purge_res.returncode == 0, purge_res.stderr
+        purge_info = json.loads(purge_res.stdout)
+        assert purge_info["ok"] is False and "held" in purge_info["message"]
+        assert shared.is_dir() and (shared / fw.LOCK_NAME).is_file()
+
+        third = _start_child(script, env_b, home, "hold")
+        try:
+            third_info = json.loads(third.stdout.readline())  # type: ignore[union-attr]
+        finally:
+            _stop_child(third)
+        assert third_info["role"] == "follower"
+        assert third_info["state"] == "unreachable"
+        assert third_info["value"] is None
+        assert shared.is_dir() and (shared / fw.LOCK_NAME).is_file()
+    finally:
+        _stop_child(leader)
+
+
+def test_purge_after_leader_exit_removes_only_shared_dir_and_refuses_symlinks(
+    tmp_path: Path,
+) -> None:
+    fake_dir, script, home = _write_child_setup(tmp_path)
+    root = tmp_path / "install"
+    (root / "profiles" / "a").mkdir(parents=True)
+    (root / "profiles" / "b").mkdir(parents=True)
+    legacy = root / "profiles" / "a" / "plugin-data" / "hermes-fleetwatch"
+    legacy.mkdir(parents=True)
+    (legacy / "legacy.txt").write_text("keep", encoding="utf-8")
+    sibling = root / "plugin-data" / "other"
+    sibling.mkdir(parents=True)
+    (sibling / "keep.txt").write_text("keep", encoding="utf-8")
+    profile_keep = root / "profiles" / "a" / "keep.txt"
+    profile_keep.write_text("keep", encoding="utf-8")
+    env_b = _child_env(fake_dir, root / "profiles" / "b", home)
+
+    leader = _start_child(script, _child_env(fake_dir, root / "profiles" / "a", home), home, "hold")
+    info = json.loads(leader.stdout.readline())  # type: ignore[union-attr]
+    assert info["role"] == "leader"
+    _stop_child(leader)
+
+    purge_res = subprocess.run(
+        [sys.executable, str(script), str(ROOT), str(home), "purge"],
+        env=env_b,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert purge_res.returncode == 0, purge_res.stderr
+    purge_info = json.loads(purge_res.stdout)
+    assert purge_info["ok"] is True and "purged" in purge_info["message"]
+    assert not (root / "plugin-data" / "hermes-fleetwatch").exists()
+    assert (sibling / "keep.txt").is_file()
+    assert profile_keep.is_file()
+    assert (legacy / "legacy.txt").is_file()
+
+    # Symlinked shared data directory: refused, target untouched.
+    link_root = tmp_path / "link-install"
+    (link_root / "profiles" / "a").mkdir(parents=True)
+    target = tmp_path / "link-target"
+    target.mkdir()
+    (target / "keep.txt").write_text("keep", encoding="utf-8")
+    (link_root / "plugin-data").mkdir()
+    (link_root / "plugin-data" / "hermes-fleetwatch").symlink_to(target, target_is_directory=True)
+    link_env = _child_env(fake_dir, link_root / "profiles" / "a", home)
+    link_res = subprocess.run(
+        [sys.executable, str(script), str(ROOT), str(home), "purge"],
+        env=link_env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert link_res.returncode == 0, link_res.stderr
+    link_info = json.loads(link_res.stdout)
+    assert link_info["ok"] is False and "symlink" in link_info["message"]
+    assert (target / "keep.txt").is_file()
+    assert (link_root / "plugin-data" / "hermes-fleetwatch").is_symlink()
+
+    # Symlinked collector lock inside the shared directory: refused.
+    lock_root = tmp_path / "lock-link-install"
+    (lock_root / "profiles" / "a").mkdir(parents=True)
+    shared = lock_root / "plugin-data" / "hermes-fleetwatch"
+    shared.mkdir(parents=True)
+    (shared / "snapshot.json").write_text("{}", encoding="utf-8")
+    external_lock = tmp_path / "external.lock"
+    external_lock.write_text("", encoding="utf-8")
+    (shared / fw.LOCK_NAME).symlink_to(external_lock)
+    lock_env = _child_env(fake_dir, lock_root / "profiles" / "a", home)
+    lock_res = subprocess.run(
+        [sys.executable, str(script), str(ROOT), str(home), "purge"],
+        env=lock_env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert lock_res.returncode == 0, lock_res.stderr
+    lock_info = json.loads(lock_res.stdout)
+    assert lock_info["ok"] is False and "symlink" in lock_info["message"]
+    assert external_lock.is_file()
+    assert (shared / "snapshot.json").is_file()
+
+
+def test_inode_mismatch_retries_once_then_degrades_without_leading(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    real_match = fw._lock_matches_path
+    calls = {"count": 0}
+
+    def mismatch_once(fd: int, path: Path) -> bool:
+        calls["count"] += 1
+        if calls["count"] == 1:
+            return False
+        return real_match(fd, path)
+
+    monkeypatch.setattr(fw, "_lock_matches_path", mismatch_once)
+    runtime = fw._CollectorRuntime()
+    role, error, data_dir = runtime.acquire()
+    try:
+        assert role == "leader" and error == "" and data_dir is not None
+        assert calls["count"] == 2
+    finally:
+        runtime.release()
+
+    monkeypatch.setattr(fw, "_lock_matches_path", lambda fd, path: False)
+    degraded = fw._CollectorRuntime()
+    role2, error2, _data_dir2 = degraded.acquire()
+    assert role2 != "leader"
+    assert role2 == "error"
+    assert "inode mismatch" in error2
+
+    monkeypatch.setattr(fw, "_lock_matches_path", real_match)
+    recovered = fw._CollectorRuntime()
+    role3, error3, _data_dir3 = recovered.acquire()
+    try:
+        assert role3 == "leader" and error3 == ""
+    finally:
+        recovered.release()
+
+
+def test_fallback_scope_is_profile_fallback_with_visible_warning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    hermes_home = tmp_path / "profile-home"
+    hermes_home.mkdir()
+    _install_fake_plugin_storage(monkeypatch, hermes_home)
+    monkeypatch.setitem(sys.modules, "hermes_constants", None)
+    monkeypatch.setattr(fw, "_DATA_DIR_OVERRIDE", None)
+    fw._reset_for_tests()
+
+    data_dir, scope, warning = fw._resolve_data_dir()
+    assert scope == "profile-fallback"
+    assert data_dir == hermes_home / "plugin-data" / "hermes-fleetwatch"
+    assert warning
+
+    home = build_hermes_home(tmp_path)
+    ctx = _ctx(home)
+    report = fw._doctor_document(ctx)
+    checks = {check["name"]: check for check in report["checks"]}
+    assert report["lock_scope"] == "profile-fallback"
+    assert report["lock_path"] == str(data_dir)
+    assert "WARN" in checks["collector"]["detail"]
+    assert "scope=profile-fallback" in checks["collector"]["detail"]
+    assert report["warnings"] == [warning]
+
+    status = fw.invoke_tool(ctx, "fleet_status", {})
+    assert status["lock_scope"] == "profile-fallback"
+    assert status["lock_path"] == str(data_dir)
+    assert status["lock_warning"] == warning
+    fw._reset_for_tests()
