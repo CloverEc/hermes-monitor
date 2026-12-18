@@ -1089,6 +1089,7 @@ class NodeClient:
         has_more = False
         truncated = False
         next_cursor: str | None = None
+        handler_paged = False
         if isinstance(redacted, dict):
             # Accept either a bare payload or an existing FleetWatch envelope
             # ({"schema_version":..,"state":..,"value":..}); response carries the fields
@@ -1099,6 +1100,15 @@ class NodeClient:
             raw_code = redacted.get("code")
             code = str(raw_code) if isinstance(raw_code, str) else None
             reason = str(redacted.get("reason", "read succeeded"))
+            # A handler that owns paging (e.g. the real node read API) publishes the
+            # opaque continuation cursor explicitly; honour it instead of re-slicing a
+            # ``rows``/``items`` list a second time.
+            if "next_cursor" in redacted or "has_more" in redacted:
+                handler_paged = True
+                raw_next = redacted.get("next_cursor")
+                next_cursor = raw_next if isinstance(raw_next, str) and raw_next else None
+                has_more = bool(redacted.get("has_more", False))
+                truncated = bool(redacted.get("truncated", False))
         if state not in ("ok", "stale", "unreachable", "empty", "unknown"):
             state = "ok"
         if state == "empty":
@@ -1113,10 +1123,10 @@ class NodeClient:
         cursor_value = page.get("cursor")
         limit = int(page.get("limit", 50))
         limit = max(1, min(limit, self.page_items, PAGE_MAX_ITEMS))
-        if isinstance(value, list):
+        if isinstance(value, list) and not handler_paged:
             value = {"rows": list(value)}
         list_key: str | None = None
-        if isinstance(value, dict):
+        if isinstance(value, dict) and not handler_paged:
             for candidate_key in ("rows", "items"):
                 if isinstance(value.get(candidate_key), list):
                     list_key = candidate_key
