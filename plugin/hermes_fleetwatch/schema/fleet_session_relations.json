@@ -11,6 +11,10 @@
       "session": {
         "type": "string",
         "description": "Session id from fleet_sessions."
+      },
+      "node_key": {
+       "type": "string",
+       "description": "Federated node_key of a joined node. When set, the read is fetched on demand through the Hub (Hub query must be configured; default off). When absent, the existing local read path is unchanged."
       }
     },
     "required": ["profile", "session"],

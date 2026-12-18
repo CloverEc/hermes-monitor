@@ -131,6 +131,7 @@ def build_server(
     host: str | None = None,
     port: int | None = None,
     tmp_root: Path | None = None,
+    hub_query: Any = None,
 ) -> FastMCP:
     """Construct (but do not start) the MCP server with every published tool bound to ``cfg``."""
     http = cfg.http
@@ -203,6 +204,7 @@ def build_server(
         since: str | None = None,
         until: str | None = None,
         include_archived: bool = False,
+        node_key: str | None = None,
     ) -> dict[str, Any]:
         return tool_impl.sessions_list_document(
             cfg,
@@ -214,6 +216,8 @@ def build_server(
             since=since,
             until=until,
             include_archived=include_archived,
+            node_key=node_key,
+            hub_query=hub_query,
         )
 
     @server.tool(
@@ -237,6 +241,7 @@ def build_server(
         content_offset: int | None = None,
         content_limit: int | None = None,
         content_token: str | None = None,
+        node_key: str | None = None,
     ) -> dict[str, Any]:
         return tool_impl.session_messages_document(
             cfg,
@@ -255,6 +260,8 @@ def build_server(
             content_offset=content_offset,
             content_limit=content_limit,
             content_token=content_token,
+            node_key=node_key,
+            hub_query=hub_query,
         )
 
     @server.tool(
@@ -276,6 +283,7 @@ def build_server(
         tools: str | None = None,
         max_chars: int | None = None,
         include_inactive: bool = False,
+        node_key: str | None = None,
     ) -> dict[str, Any]:
         return tool_impl.session_search_document(
             cfg,
@@ -292,6 +300,8 @@ def build_server(
             tools=tools,
             max_chars=max_chars,
             include_inactive=include_inactive,
+            node_key=node_key,
+            hub_query=hub_query,
         )
 
     @server.tool(
@@ -299,8 +309,12 @@ def build_server(
         description=documents["fleet_session_relations"]["description"],
         annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False),
     )
-    def fleet_session_relations(profile: str, session: str) -> dict[str, Any]:
-        return tool_impl.session_relations_document(cfg, profile, session)
+    def fleet_session_relations(
+        profile: str, session: str, node_key: str | None = None
+    ) -> dict[str, Any]:
+        return tool_impl.session_relations_document(
+            cfg, profile, session, node_key=node_key, hub_query=hub_query
+        )
 
     @server.tool(
         name="fleet_usage",
@@ -467,8 +481,10 @@ def build_server(
         description=documents["fleet_task_detail"]["description"],
         annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False),
     )
-    def fleet_task_detail(board: str, task_id: str) -> dict[str, Any]:
-        return tool_impl.kanban_task_detail_document(cfg, board, task_id, tmp_root=tmp_root)
+    def fleet_task_detail(board: str, task_id: str, node_key: str | None = None) -> dict[str, Any]:
+        return tool_impl.kanban_task_detail_document(
+            cfg, board, task_id, tmp_root=tmp_root, node_key=node_key, hub_query=hub_query
+        )
 
     @server.tool(
         name="fleet_task_comments",
@@ -482,6 +498,8 @@ def build_server(
         limit: int | None = None,
         include_body: bool = False,
         offset: int = 0,
+        cursor: str | None = None,
+        node_key: str | None = None,
     ) -> dict[str, Any]:
         return tool_impl.kanban_task_comments_document(
             cfg,
@@ -492,6 +510,9 @@ def build_server(
             include_body=include_body,
             offset=offset,
             tmp_root=tmp_root,
+            node_key=node_key,
+            cursor=cursor,
+            hub_query=hub_query,
         )
 
     @server.tool(
@@ -505,6 +526,8 @@ def build_server(
         since: int | None = None,
         limit: int | None = None,
         offset: int = 0,
+        cursor: str | None = None,
+        node_key: str | None = None,
     ) -> dict[str, Any]:
         return tool_impl.kanban_task_events_document(
             cfg,
@@ -514,6 +537,9 @@ def build_server(
             limit=limit,
             offset=offset,
             tmp_root=tmp_root,
+            node_key=node_key,
+            cursor=cursor,
+            hub_query=hub_query,
         )
 
     @server.tool(

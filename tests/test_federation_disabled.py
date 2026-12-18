@@ -177,3 +177,17 @@ def test_plugin_tree_never_vendors_or_imports_federation_or_cryptography(tmp_pat
     assert Path(payload["plugin_file"]).resolve().is_relative_to(PLUGIN_ROOT.resolve())
     assert payload["federation_available"] is False
     assert payload["loaded"] == []
+
+
+def test_mcp_tool_hub_route_refuses_when_provider_absent(tmp_path: Path) -> None:
+    """Default-off Hub routing needs no federation import and never reads locally."""
+    from hermes_fleetwatch.core.config import Config
+    from hermes_fleetwatch.mcp_server import tools as tool_impl
+
+    cfg = Config.from_mapping({"homes": [str(tmp_path)]})
+    env = tool_impl.kanban_task_detail_document(
+        cfg, "alpha", "t1", node_key="0123456789abcdef0123456789abcdef"
+    )
+    assert env["state"] == "unknown"
+    assert env["code"] == "E_FEDERATION_DISABLED"
+    assert env["value"] is None

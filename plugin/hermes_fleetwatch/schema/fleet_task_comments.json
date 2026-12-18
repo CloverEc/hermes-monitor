@@ -33,6 +33,14 @@
         "minimum": 0,
         "default": 0,
         "description": "Rows to skip, newest first; pass next_offset from the previous page until it is null."
+      },
+      "cursor": {
+        "type": "string",
+        "description": "Opaque next_cursor from a previous page of the same node_key Hub query; ignored when node_key is not set."
+      },
+      "node_key": {
+        "type": "string",
+        "description": "Federated node_key of a joined node. When set, the read is fetched on demand through the Hub (Hub query must be configured; default off). When absent, the existing local read path is unchanged."
       }
     },
     "required": [

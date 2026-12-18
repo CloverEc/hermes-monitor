@@ -242,7 +242,8 @@ def test_session_search_requires_query() -> None:
 def test_session_relations_is_minimal() -> None:
     schema = _load("fleet_session_relations")["inputSchema"]
     assert set(schema["required"]) == {"profile", "session"}
-    assert set(schema["properties"]) == {"profile", "session"}
+    # M5c additive optional Hub routing only; no local read parameters were added.
+    assert set(schema["properties"]) == {"profile", "session", "node_key"}
 
 
 @pytest.mark.parametrize("name", USAGE_TOOLS + PROVIDER_TOOLS)
@@ -393,7 +394,8 @@ def test_tasks_declares_the_offset_paging_contract() -> None:
 def test_task_detail_params_are_board_and_task_id_only() -> None:
     """Detail reads one named task: no node/since/limit quartet and no paging."""
     schema = _load("fleet_task_detail")["inputSchema"]
-    assert set(schema["properties"]) == {"board", "task_id"}
+    # ``node_key`` is the M5c additive optional Hub-routing parameter, not a local filter.
+    assert set(schema["properties"]) == {"board", "task_id", "node_key"}
     assert schema["required"] == ["board", "task_id"]
     assert schema["additionalProperties"] is False
 
