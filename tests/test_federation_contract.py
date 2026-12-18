@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
+import subprocess
+import sys
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -29,7 +32,7 @@ from hermes_fleetwatch.federation.crypto import (
     keypair_from_seed,
     public_key_b64url,
 )
-from hermes_fleetwatch.federation.errors import FederationError
+from hermes_fleetwatch.federation.errors import ERROR_CODES, FederationError, error_payload
 from hermes_fleetwatch.federation.hub import HubCore
 from hermes_fleetwatch.federation.limits import (
     HUB_SEQ_BLOCK,
@@ -771,7 +774,7 @@ def test_contract_04_invite_lifecycle_and_collision(tmp_path: Path) -> None:
         hub2.close()
 
 
-# 5. Rotation and retire.
+# 5. Rotation/revocation (part a): rotation and retire.
 def test_contract_05_rotation_overlap_and_retire() -> None:
     hub, clock, _ = make_hub(":memory:")
     try:
@@ -794,8 +797,8 @@ def test_contract_05_rotation_overlap_and_retire() -> None:
         hub.close()
 
 
-# 6. Revocation: signed notice via poll, credentials dropped, revoked state.
-def test_contract_06_revocation_notice_and_cleanup() -> None:
+# 5. Rotation/revocation (part b): signed notice via poll, credentials dropped, revoked state.
+def test_contract_05b_revocation_notice_and_cleanup() -> None:
     hub, clock, _ = make_hub(":memory:")
     try:
         node = join_client(hub, clock, NODE_A)
@@ -1015,8 +1018,103 @@ def test_contract_08_on_demand_allowlist_redaction_paging() -> None:
         hub.close()
 
 
-# 9. Consumer scopes are narrow-only.
-def test_contract_09_consumer_scope_narrow_only() -> None:
+# 9. Fail-open/compat: federation absence/failure leaves core CLI and tools unchanged.
+def test_contract_09_fail_open_core_unaffected(tmp_path: Path) -> None:
+    plugin_root = Path(__file__).resolve().parents[1] / "plugin"
+    home = tmp_path / "home"
+    home.mkdir()
+    script = """
+import json
+import sys
+
+mode = sys.argv[2]
+if mode == "raise":
+    class _BoomFinder:
+        def find_spec(self, fullname, path=None, target=None):
+            if fullname == "hermes_fleetwatch.federation" or fullname.startswith(
+                "hermes_fleetwatch.federation."
+            ):
+                raise RuntimeError("synthetic federation import failure")
+            return None
+
+    sys.meta_path.insert(0, _BoomFinder())
+
+from hermes_fleetwatch import __main__ as entry
+
+parser = entry.build_parser()
+parsed = {}
+for argv in (
+    ["snapshot", "--home", sys.argv[1], "--json"],
+    ["findings", "--home", sys.argv[1], "--json"],
+    ["sessions", "list", "--home", sys.argv[1], "--profile", "demo", "--json"],
+):
+    parsed[argv[0]] = parser.parse_args(argv).command
+federation_available = False
+try:
+    parser.parse_args(["federation", "doctor"])
+except SystemExit:
+    pass
+else:
+    federation_available = True
+rc = entry.main(["snapshot", "--home", sys.argv[1], "--json"])
+print(
+    json.dumps(
+        {
+            "entry_file": entry.__file__,
+            "parsed": parsed,
+            "federation_available": federation_available,
+            "federation_loaded": "hermes_fleetwatch.federation" in sys.modules,
+            "rc": rc,
+        }
+    ),
+    file=sys.stderr,
+)
+"""
+    for mode in ("absent", "raise"):
+        env = dict(os.environ)
+        env["PYTHONPATH"] = str(plugin_root)
+        result = subprocess.run(
+            [sys.executable, "-c", script, str(home), mode],
+            cwd=tmp_path,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert result.returncode == 0, result.stderr
+        status = json.loads(result.stderr.strip().splitlines()[-1])
+        assert Path(status["entry_file"]).resolve().is_relative_to(plugin_root.resolve())
+        assert status["parsed"] == {
+            "snapshot": "snapshot",
+            "findings": "findings",
+            "sessions": "sessions",
+        }
+        assert status["federation_available"] is False
+        assert status["federation_loaded"] is False
+        assert status["rc"] in {0, 3}
+        document = json.loads(result.stdout)
+        assert document["schema_version"] == 1
+        assert {"node", "profiles"} <= set(document)
+
+
+def test_error_policy_unavailable_mapping() -> None:
+    assert ERROR_CODES["E_POLICY_UNAVAILABLE"] == (503, True)
+    err = FederationError("E_POLICY_UNAVAILABLE", "node config unavailable")
+    assert err.status == 503
+    assert err.retryable is True
+    assert err.retry_after_s is None
+    payload = error_payload("E_POLICY_UNAVAILABLE", "node config unavailable", request_id="r1")
+    assert payload == {
+        "type": "error",
+        "request_id": "r1",
+        "code": "E_POLICY_UNAVAILABLE",
+        "reason": "node config unavailable",
+        "retryable": True,
+    }
+
+
+# Extra (outside contract clause 9): consumer scopes are narrow-only.
+def test_consumer_scope_narrow_only() -> None:
     hub, clock, _ = make_hub(":memory:")
     try:
         node = join_client(
@@ -1108,8 +1206,8 @@ def test_contract_09_consumer_scope_narrow_only() -> None:
         hub.close()
 
 
-# 10. Long-poll wake, request cancel/expiry, queue depth limit.
-def test_contract_10_long_poll_cancel_expiry_queue() -> None:
+# 6. Poll/heartbeat/backoff: long-poll wake, request cancel/expiry, queue depth limit.
+def test_contract_06_long_poll_cancel_expiry_queue() -> None:
     hub, clock, _ = make_hub(":memory:")
     try:
         node = join_client(
@@ -1146,8 +1244,8 @@ def test_contract_10_long_poll_cancel_expiry_queue() -> None:
         hub.close()
 
 
-# 11. Node state machine: stale vs unreachable vs empty, backoff jitter.
-def test_contract_11_node_state_machine_and_backoff() -> None:
+# 10. Node state machine: stale vs unreachable vs empty, backoff jitter.
+def test_contract_10_node_state_machine_and_backoff() -> None:
     hub, clock, _ = make_hub(":memory:")
     try:
         node = join_client(hub, clock, NODE_A)

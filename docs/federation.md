@@ -36,12 +36,32 @@ Implemented in M5b:
   the plugin's golden doctor checks are unchanged. `status` also embeds the same doctor
   document and `code:"E_FEDERATION_DISABLED"` when disabled.
 - **Tests** – `tests/test_federation_contract.py` covers the contract clauses 1–14 plus
-  the loopback refusal path.
+  the loopback refusal path, the `E_POLICY_UNAVAILABLE` error-code mapping, and the
+  fail-open compatibility test (clause 9: missing or failing federation imports leave
+  the plugin parser and core `snapshot`/`findings`/`sessions` commands unchanged).
 
 Not vendored into the plugin: the native plugin copy in `plugin/hermes_fleetwatch/`
 intentionally excludes `src/hermes_fleetwatch/federation/` so the plugin core path stays
 stdlib-only (62 vendored files, parity checked by `scripts/vendor_plugin.py --check`).
-The vendored `__main__.py` hides the `federation` subcommand when the package is absent.
+The vendored `__main__.py` hides the `federation` subcommand when the package is absent,
+and also fails open on any other exception from the optional federation parser import so
+core commands still work.
+
+## Error codes: contract vs implementation-local extensions
+
+`src/hermes_fleetwatch/federation/errors.py::ERROR_CODES` implements every error code
+from frozen contract §4, including `E_POLICY_UNAVAILABLE` (`HTTP 503`, retryable). It
+also carries **five implementation-local defensive extensions** that are *not* part of
+the frozen wire contract; they are listed here for transparency and must not be treated
+as contract vocabulary in M5c:
+
+| Code | HTTP | Retryable | Local use |
+| --- | --- | --- | --- |
+| `E_INTERNAL` | 500 | yes | Defensive hub server boundary catch-all and `error_payload` fallback for unknown codes. |
+| `E_QUEUE_DEPTH_EXCEEDED` | 413 | no | Catalogued defensive queue-depth cap; no current code path emits it (queue-full uses contract `E_QUEUE_FULL`). |
+| `E_TRANSPORT_UNAVAILABLE` | 503 | yes | Node-local client error when no transport is configured or the synthetic transport raises; never sent by the Hub. |
+| `E_STALE_BUDGET` | 200 | yes | Reuses the core status-envelope code in federation node/status documents; not emitted as a wire error. |
+| `E_PARTIAL_NODE` | 200 | yes | Reuses the core status-envelope code for degraded/partial projections; not emitted as a wire error. |
 
 ## Synthetic demo how-to
 

@@ -93,8 +93,10 @@ def build_parser() -> argparse.ArgumentParser:
     _add_sessions_parser(sub)
     try:
         from hermes_fleetwatch.federation.cli import add_parser as _add_federation_parser
-    except ImportError:
-        # Vendored plugin copy omits federation (stdlib-only plugin path).
+    except Exception:
+        # Fail open (contract test 9): federation is optional and manual-start.  The
+        # vendored plugin copy omits it (ImportError), and a broken optional install
+        # must not break core snapshot/findings/sessions commands or raise into callers.
         pass
     else:
         _add_federation_parser(sub)

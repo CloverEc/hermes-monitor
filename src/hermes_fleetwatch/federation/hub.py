@@ -7,6 +7,7 @@ deployment transport/TLS is M5d/M5e work and is NOT implemented here.
 
 from __future__ import annotations
 
+import hmac
 import json
 import math
 import secrets
@@ -710,7 +711,7 @@ class HubCore:
             raise FederationError("E_AUTH_DENIED", "malformed or missing Authorization header")
         declared_hash = canonical.header_get(request.headers, canonical.BODY_HASH_HEADER)
         actual_hash = canonical.body_sha256_hex(request.body)
-        if declared_hash != actual_hash:
+        if declared_hash is None or not hmac.compare_digest(declared_hash, actual_hash):
             raise FederationError("E_AUTH_DENIED", "body hash header does not match raw body bytes")
         cred = self.store.credential_get(auth.credential_id)
         if cred is None or cred["node_key"] != auth.node_key:

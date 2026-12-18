@@ -29,6 +29,7 @@ ERROR_CODES: Final[dict[str, tuple[int, bool]]] = {
     "E_BODY_TOO_LARGE": (413, False),
     "E_BUDGET_EXCEEDED": (413, False),
     "E_QUEUE_FULL": (503, True),
+    "E_POLICY_UNAVAILABLE": (503, True),
     "E_QUEUE_DEPTH_EXCEEDED": (413, False),
     "E_SESSION_UNKNOWN": (409, False),
     "E_NODE_KEY_COLLISION": (409, False),
