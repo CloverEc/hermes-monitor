@@ -39,6 +39,33 @@ Implemented in M5b:
   the loopback refusal path, the `E_POLICY_UNAVAILABLE` error-code mapping, and the
   fail-open compatibility test (clause 9: missing or failing federation imports leave
   the plugin parser and core `snapshot`/`findings`/`sessions` commands unchanged).
+  Tests that need `cryptography` carry the `@pytest.mark.federation` marker (18 tests);
+  the two cryptography-free contract tests (`test_contract_09_fail_open_core_unaffected`
+  and `test_error_policy_unavailable_mapping`) stay unmarked and run in the core job.
+  `tests/test_federation_disabled.py` also runs without the extra and proves the
+  disabled path (`E_FEDERATION_DISABLED` from `federation doctor`, core/MCP/plugin
+  imports unaffected, plugin tree never vendors federation or imports `cryptography`).
+
+### CI test split (core vs federation extra)
+
+CI keeps the optional dependency boundaries explicit instead of skipping tests:
+
+- **`test` (core) matrix** — Ubuntu/macOS × Python 3.11/3.12 install `--extra dev`
+  only, assert `cryptography` is absent, and run
+  `pytest -q -m "not federation"` (ignoring the MCP-only modules). Federation-dependent
+  contract tests are *deselected*, while the disabled-path proofs in
+  `tests/test_federation_disabled.py` run and pass without `cryptography`.
+- **`federation` matrix** — Ubuntu/macOS × Python 3.11/3.12 install
+  `--extra dev --extra federation`, first assert `import cryptography` succeeds, then
+  require `pytest --collect-only -q -m federation` to collect at least 18 tests, and run
+  `pytest -q -m federation -rs --junitxml=...` asserting zero skips, zero failures and
+  at least 18 executed tests from the JUnit report.
+- **`mcp` job** — single Python 3.12 with `--extra dev --extra mcp`; runs the full suite
+  with `-m "not federation"`, keeping the job scoped to the MCP extra while the
+  dedicated federation matrix covers the `federation` extra.
+- **`lint` job** — installs `--extra dev --extra mcp --extra federation` so mypy
+  type-checks `mcp_server/` and `federation/` (including cryptography-backed code) and
+  ruff checks all sources and tests.
 
 Not vendored into the plugin: the native plugin copy in `plugin/hermes_fleetwatch/`
 intentionally excludes `src/hermes_fleetwatch/federation/` so the plugin core path stays

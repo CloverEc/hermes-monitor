@@ -14,6 +14,21 @@ belongs to the entry that changed it; earlier, still-correct counts stay as reco
 
 ### Added
 
+- **CI — split core and federation-extras test jobs.** The `test` matrix stays on the
+  base `--extra dev` install, asserts `cryptography` is absent, and runs
+  `pytest -q -m "not federation"` (deselect, never silent skip). A new `federation`
+  job (Ubuntu/macOS × Python 3.11/3.12) installs `--extra dev --extra federation`,
+  asserts `import cryptography`, enforces a collection floor of 18 federation tests,
+  and requires zero skips/failures via the JUnit report. The `mcp` job keeps
+  `--extra dev --extra mcp` and deselects the `federation` marker; `lint` installs
+  `--extra federation` so mypy type-checks the cryptography-backed code. The 18
+  cryptography-dependent contract tests carry `@pytest.mark.federation` (registered
+  in `pyproject.toml`), while the new `tests/test_federation_disabled.py` (3 tests)
+  runs in the core job and proves the disabled path (`E_FEDERATION_DISABLED` from
+  `federation doctor`, core/MCP/plugin imports unaffected, plugin tree never vendors
+  federation or imports `cryptography`). Docs: `docs/federation.md` CI test split.
+  Test count: **1361 passed** at this commit on Python 3.11 and 3.12
+  (`uv run --extra dev --extra mcp --extra federation pytest -q`).
 - **FM-5b — federation node/hub core (synthetic only, M5b).** Added the optional
   `federation` extra (`cryptography>=42`) and `hermes_fleetwatch.federation` implementing
   the frozen M5 contract v1.0 core: canonical JSON + Ed25519 signing, schemas/errors/limits,

@@ -31,6 +31,7 @@ from hermes_fleetwatch.federation.crypto import (
     fingerprint_public_key,
     keypair_from_seed,
     public_key_b64url,
+    verify_signature,
 )
 from hermes_fleetwatch.federation.errors import ERROR_CODES, FederationError, error_payload
 from hermes_fleetwatch.federation.hub import HubCore
@@ -141,6 +142,7 @@ def error_code(response: HttpResponse) -> str:
 
 
 # 1. Schema tests both directions.
+@pytest.mark.federation
 def test_contract_01_schema_both_directions() -> None:
     node_messages: list[dict[str, Any]] = [
         {
@@ -294,6 +296,7 @@ def test_contract_01_schema_both_directions() -> None:
 
 
 # 2. Auth canonical strings, tampering, response verification, missing crypto.
+@pytest.mark.federation
 def test_contract_02_auth_and_signatures(tmp_path: Path) -> None:
     node_canonical = canonical_node_string(
         method="POST",
@@ -500,6 +503,7 @@ def _write_config(directory: Path, enabled: bool) -> Path:
     return path
 
 
+@pytest.mark.federation
 def test_contract_02b_node_rejects_wrong_pinned_fingerprint(tmp_path: Path) -> None:
     hub, clock, _ = make_hub(tmp_path)
     try:
@@ -516,6 +520,7 @@ def test_contract_02b_node_rejects_wrong_pinned_fingerprint(tmp_path: Path) -> N
 
 
 # 3. Replay / clock / session seq.
+@pytest.mark.federation
 def test_contract_03_replay_and_clock_window() -> None:
     hub, clock, _ = make_hub(":memory:")
     try:
@@ -638,6 +643,7 @@ def test_contract_03_replay_and_clock_window() -> None:
 
 
 # 4. Invite create/consume, hashing, expiry, binding, collision, max nodes.
+@pytest.mark.federation
 def test_contract_04_invite_lifecycle_and_collision(tmp_path: Path) -> None:
     hub, clock, _ = make_hub(tmp_path)
     try:
@@ -775,6 +781,7 @@ def test_contract_04_invite_lifecycle_and_collision(tmp_path: Path) -> None:
 
 
 # 5. Rotation/revocation (part a): rotation and retire.
+@pytest.mark.federation
 def test_contract_05_rotation_overlap_and_retire() -> None:
     hub, clock, _ = make_hub(":memory:")
     try:
@@ -798,6 +805,7 @@ def test_contract_05_rotation_overlap_and_retire() -> None:
 
 
 # 5. Rotation/revocation (part b): signed notice via poll, credentials dropped, revoked state.
+@pytest.mark.federation
 def test_contract_05b_revocation_notice_and_cleanup() -> None:
     hub, clock, _ = make_hub(":memory:")
     try:
@@ -834,6 +842,7 @@ def test_contract_05b_revocation_notice_and_cleanup() -> None:
 
 
 # 7. Snapshot/delta storage, full-text stripping, bounded TTL, metadata audit.
+@pytest.mark.federation
 def test_contract_07_snapshot_delta_storage_and_no_history() -> None:
     hub, clock, _ = make_hub(":memory:")
     try:
@@ -925,6 +934,7 @@ def test_contract_07_snapshot_delta_storage_and_no_history() -> None:
 
 
 # 8. On-demand request/response, allowlist default deny, redaction, paging/budget.
+@pytest.mark.federation
 def test_contract_08_on_demand_allowlist_redaction_paging() -> None:
     hub, clock, _ = make_hub(":memory:")
     try:
@@ -1114,6 +1124,7 @@ def test_error_policy_unavailable_mapping() -> None:
 
 
 # Extra (outside contract clause 9): consumer scopes are narrow-only.
+@pytest.mark.federation
 def test_consumer_scope_narrow_only() -> None:
     hub, clock, _ = make_hub(":memory:")
     try:
@@ -1207,6 +1218,7 @@ def test_consumer_scope_narrow_only() -> None:
 
 
 # 6. Poll/heartbeat/backoff: long-poll wake, request cancel/expiry, queue depth limit.
+@pytest.mark.federation
 def test_contract_06_long_poll_cancel_expiry_queue() -> None:
     hub, clock, _ = make_hub(":memory:")
     try:
@@ -1245,6 +1257,7 @@ def test_contract_06_long_poll_cancel_expiry_queue() -> None:
 
 
 # 10. Node state machine: stale vs unreachable vs empty, backoff jitter.
+@pytest.mark.federation
 def test_contract_10_node_state_machine_and_backoff() -> None:
     hub, clock, _ = make_hub(":memory:")
     try:
@@ -1287,6 +1300,7 @@ def test_contract_10_node_state_machine_and_backoff() -> None:
 
 
 # 12. Loopback HTTP framing on 127.0.0.1 ephemeral port.
+@pytest.mark.federation
 def test_contract_12_loopback_http_framing() -> None:
     hub, clock, _ = make_hub(":memory:")
     server = loopback.LoopbackHubServer(hub)
@@ -1320,6 +1334,7 @@ def test_contract_12_loopback_http_framing() -> None:
 
 
 # 13. hub_seq block reservation and rollback recovery.
+@pytest.mark.federation
 def test_contract_13_hub_seq_rollback_recovery(tmp_path: Path) -> None:
     store_path = tmp_path / "hub.sqlite"
     backup_path = tmp_path / "hub-backup.sqlite"
@@ -1387,6 +1402,7 @@ def test_contract_13_hub_seq_rollback_recovery(tmp_path: Path) -> None:
 
 
 # 14. Hello flooding: rate limited, suspect marking, no lockout bypass.
+@pytest.mark.federation
 def test_contract_14_hello_flooding() -> None:
     hub, clock, _ = make_hub(":memory:")
     try:
@@ -1417,6 +1433,7 @@ def test_contract_14_hello_flooding() -> None:
         hub.close()
 
 
+@pytest.mark.federation
 def test_loopback_refuses_non_loopback_and_invalid_config(tmp_path: Path) -> None:
     with pytest.raises(ValueError):
         loopback.LoopbackHttpTransport("http://198.51.100.1:8080")
@@ -1449,3 +1466,27 @@ def test_loopback_refuses_non_loopback_and_invalid_config(tmp_path: Path) -> Non
         )
     finally:
         hub.close()
+
+
+@pytest.mark.federation
+def test_federation_doctor_reports_crypto_available() -> None:
+    report = cli.doctor_document()
+    assert report["enabled"] is True
+    assert report["state"] == "ok"
+    assert report["code"] is None
+    assert "cryptography" in report["detail"]
+
+
+@pytest.mark.federation
+def test_keypair_from_seed_is_deterministic_and_verifies_signatures() -> None:
+    seed = bytes([9]) * 32
+    first = keypair_from_seed(seed)
+    second = keypair_from_seed(seed)
+    assert first.private_bytes == second.private_bytes
+    assert first.public_bytes == second.public_bytes
+    assert first.fingerprint() == second.fingerprint()
+    message = b"fleetwatch federation signature round-trip"
+    signature = first.sign(message)
+    assert verify_signature(first.public_b64, message, signature) is True
+    assert verify_signature(first.public_b64, message + b"x", signature) is False
+    assert verify_signature(first.public_b64, message, "not-a-signature") is False

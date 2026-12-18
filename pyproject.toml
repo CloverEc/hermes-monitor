@@ -69,3 +69,6 @@ show_error_codes = true
 minversion = "8.0"
 testpaths = ["tests"]
 addopts = "-ra"
+markers = [
+  "federation: requires the optional federation extra (cryptography); deselected in the core test job",
+]
