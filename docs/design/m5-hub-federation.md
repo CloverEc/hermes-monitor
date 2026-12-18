@@ -5,7 +5,8 @@ connection, no credential issuance, no Tailscale/service changes, no real-host i
 "NOT approved / not started" at the end.
 **Date:** 2026-12-18 (JST)
 **Branch:** `docs/m5-hub-design` (worktree `branches/m5d`; PR #35, Draft)
-**Base:** `origin/main` `3518cae0643fa192dbbe58132fdd462bb0f5825f`; design commit `d29f8d1`
+**Base:** `origin/main` `3518cae0643fa192dbbe58132fdd462bb0f5825f`; design commit `d29f8d1`;
+frozen at `a1f3655` (review amendments applied on top; see contract §10)
 **Normative wire/limits companion:** [`m5-contract.md`](m5-contract.md) — message schemas, auth
 header, error codes, state machine, provisional numbers, contract test list. If this document and
 the contract disagree, the contract is normative for wire format and numeric limits.
@@ -48,9 +49,9 @@ the contract disagree, the contract is normative for wire format and numeric lim
 1. **ONE Hub** (ThinkPad/Omarchy Linux primary; alternate) fronts its read-only data through the **existing FleetWatch MCP** — no additional MCP servers/entries. The common **read-only** `hub_*` tool family on that MCP (also CLI) enforces per-consumer scopes (consumer token/scopes: which nodes/boards/profiles, summary vs detail).
 2. Mac and Contabo run **Node plugin/bridge only** (no Hub role); ThinkPad itself is also a Node (separate install-unit identity; may colocate Hub + Node). Every Hermes may read allowed Hub info through the one common `hub_*` surface, never wider than the node-local allowlist.
 3. **Node→Hub outbound HTTPS only** (HTTP/1.1 long-poll + POST initial transport). No listening ports opened by FleetWatch on nodes; no SSH key distribution. Tailscale private network is network perimeter, **not trusted as sole authentication**.
-4. **App-level auth:** Ed25519 request signing (method, path, ts, nonce, sha256(body), node_id, key_id; plus monotonic seq — see contract). `cryptography` is an **optional extra `federation`**; core and M4 plugin core path stay stdlib-only with lazy import. Absent library ⇒ federation disabled + clear doctor message; Hermes never affected.
+4. **App-level auth:** Ed25519 request signing (method, path, ts, nonce, sha256(body), node_key, credential_id, session_id, seq — see contract) and Hub Ed25519 signatures on every Hub→node response/message (Hub key fingerprint pinned at join, monotonic `hub_seq`, signed negotiated protocol version). `cryptography` is an **optional extra `federation`**; core and M4 plugin core path stay stdlib-only with lazy import. Absent library ⇒ federation disabled + clear doctor message; Hermes never affected.
 5. **Invites** single-use, short-lived, bound to `node_key` (FM-39) and Hub public-key fingerprint; stored hashed at Hub; revocation list; replay protection; `node_key` collision fail-closed (reject enrollment, no merge).
-6. **Allowlist empty by default, explicit allow only.** Node reports Kanban/agent **SUMMARY**; task details/comments/events, session lists, conversation history+search, and delegation relations are **ON-DEMAND**, paged, redacted at node, budgeted. Hub never stores full-text history (summary snapshots only, bounded TTL). Consumer scopes only narrow, never widen, the node allowlist.
+6. **Allowlist empty by default, explicit allow only.** Node reports Kanban/agent **SUMMARY**; task details/comments/events, session lists, conversation history+search, and `session_relations` (delegation graph) are **ON-DEMAND**, paged, redacted at node, budgeted. Hub never stores full-text history (summary snapshots only, bounded TTL). Consumer scopes only narrow, never widen, the node allowlist.
 7. Honest partition semantics: unreachable/stale is distinct from stopped worker and from empty; no fabrication.
 8. **Fail-open for Hermes:** Hub disconnect/auth failure never blocks or stops Hermes; bounded queue, timeouts, UI/envelope distinguishes unreachable/stale vs stopped vs empty.
 9. **Operations:** manual foreground start for initial validation (`hermes fleetwatch hub|node ...` sketch); launchd/systemd user services only later, opt-in, templates deferred.
@@ -96,7 +97,9 @@ the contract disagree, the contract is normative for wire format and numeric lim
   dir; node data via normal collector path.
 - **Hub query surface:** `hub_*` handlers on the existing MCP call Hub read-only storage and
   enforce consumer scope (narrowing only). CLI equivalent exists for local/operator use. No new
-  MCP server, no new listener beyond the existing MCP transport configuration.
+  MCP server or MCP listener — the `hub_*` tools reuse the existing MCP transport. The Hub's
+  federation endpoint (`127.0.0.1:port` behind Serve, or tailnet IP in direct-TLS mode) is a
+  separate non-MCP HTTP listener, distinct from MCP and not exposed by the node.
 
 ## 3. Identity, enrollment, state machine
 
@@ -137,8 +140,11 @@ the contract disagree, the contract is normative for wire format and numeric lim
   `0600` path, never under `plugin-data`), sends join request over HTTPS with invite token,
   `node_key`, `home_rel`, attributes, public key, proof of possession. Hub validates invite
   hash/TTL/single-use/node_key binding/no collision/Hub fingerprint, applies policy (residual
-  owner question: manual approval default) and atomically marks invite used; returns
-  `credential_id`, `hub_id`, fingerprint, protocol limits. Node writes local config/identity
+  owner question: manual approval default) and atomically marks invite used via a single
+  compare-and-set (`UPDATE invites SET state='used', used_at=:now WHERE invite_hash=:h AND
+  state='open'`; affected rows must be 1, 0 ⇒ `E_INVITE_USED`; no read-then-write); returns
+  signed `join_ack` with `credential_id`, `hub_id`, Hub public key/fingerprint, protocol
+  limits. Node writes local config/identity
   only; export allowlist remains empty. Revoked/used/invalid invites rejected with coded
   error; all attempts audited metadata-only.
 - **Rotation:** per credential `credential_id`, public key, `not_before`, `not_after`,
@@ -151,7 +157,9 @@ the contract disagree, the contract is normative for wire format and numeric lim
   invite/re-enrollment. Offline node learns on reconnect; Hub shows revoked marker, never
   silently deletes last-good history without owner action.
 - **Node state machine (normative names/transitions in `m5-contract.md`):** `enrolling` →
-  `connected` ↔ `stale` → `unreachable`; any → `revoked` or `incompatible`. UI/envelope maps:
+  `connected` ↔ `stale` → `unreachable`; `enrolling` → `unreachable` after 15min
+  join-without-hello timeout; `stale`/`unreachable` → `incompatible` on reconnect `hello` with
+  no common version; any → `revoked` or `incompatible`. UI/envelope maps:
   connected = live; stale = `stale` + `last_good_at`/age; unreachable = `unreachable` +
   `last_good_at`/age; revoked = `unknown`/revoked coded reason; incompatible = `unknown`/
   coded protocol reason. `empty` only from a successful zero-row read; stopped worker only from
@@ -213,8 +221,15 @@ the contract disagree, the contract is normative for wire format and numeric lim
   auth key is a sensitive enrollment secret. Tailnet Lock is optional/out of scope; if enabled
   later, enrollment/signing-node impact is an owner decision.
 - **TLS trust:** node verifies Hub certificate/hostname and pins Hub fingerprint (`hub_id` +
-  public-key fingerprint); HTTPS only, no plaintext fallback. Application Ed25519 signatures
-  give end-to-end auth even if the transport terminator misbehaves.
+  public-key fingerprint; fingerprint defined over the raw Hub Ed25519 public key, learned and
+  verified via signed `join_ack`/`hello_ack`); HTTPS only, no plaintext fallback. Application
+  Ed25519 signatures authenticate **both directions** end-to-end: node→Hub requests are signed
+  by the node credential key, and every Hub→node response/message (`join_ack`, `hello_ack`,
+  `heartbeat_ack`, `snapshot_ack`, `request`, `cancel`, `revocation_notice`, errors, idle 204)
+  is signed by the Hub Ed25519 key over the canonical string in contract §2, with monotonic
+  `hub_seq` replay protection and the negotiated `protocol_version` signed. End-to-end auth
+  therefore holds even if the transport terminator (Tailscale Serve) misbehaves: it may drop
+  or block traffic, but cannot forge or tamper messages or downgrade the negotiated version.
 
 ## 5. Policy, allowlist, on-demand boundary
 
@@ -228,7 +243,7 @@ the contract disagree, the contract is normative for wire format and numeric lim
   only** in bounded redacted `snapshot` (≤64 KiB) with per-section envelopes and `read_at`,
   `revision`. ON-DEMAND only (fixed kinds, paged, redacted at node, budgeted): task detail,
   task comments, task events, session list, session messages/conversation history, session
-  search, delegation relations. No bulk conversation sync. Hub stores summary snapshots only,
+  search, `session_relations` (delegation graph). No bulk conversation sync. Hub stores summary snapshots only,
   bounded TTL 24h; Hub **never stores full-text history** or raw message bodies. Hub-side
   optional response cache is removed/not implemented (avoid ambiguity); on-demand pages are
   proxied and discarded.
@@ -425,15 +440,15 @@ the phase scope; no network/tailnet in CI.
 1. **Hub host/topology:** DECISION — one Hub, ThinkPad/Omarchy Linux primary (alternate allowed), single Hub no HA; data dir default `~/.local/share/fleetwatch-hub/` 0700; disk cap/backup default residual (below). Rationale: owner decision 1; minimal ops.
 2. **Tailscale setup/features:** DECISION — Tailscale private network assumed; tagged `tag:fleetwatch-hub`/`tag:fleetwatch-node`; grants syntax with `tagOwners` + `ip: tcp:443`, policy tests, no allow-all default; no SSH keys; no Serve identity headers (unpopulated for tags); `tailscale whois --json` audit only; Serve binds Hub backend `127.0.0.1` (or direct TLS tailnet IP); Funnel denied/never used and explicitly verified; CT publication acknowledged; MagicDNS/HTTPS + non-sensitive name need owner approval.
 3. **Transport/dependency:** DECISION — outbound HTTPS HTTP/1.1 long-poll + POST; stdlib core; no WebSocket/HTTP2 in M5; provisional timeouts/sizes in contract §6 pending real-host approval; Serve long-poll UNVERIFIED with acceptance test. Rationale: node outbound-only, minimal install.
-4. **Credential scheme:** DECISION — Ed25519 app-layer request signing with `cryptography` as optional extra `federation` (lazy import; absent ⇒ federation disabled/doctor message); HMAC-SHA256 rejected/fallback only (secret-at-Hub and distribution drawbacks); rotation 90d, 24h overlap; nonce cache 10m, ±120s window, monotonic seq. Rationale: owner decision 3.
+4. **Credential scheme:** DECISION — Ed25519 app-layer request signing with `cryptography` as optional extra `federation` (lazy import; absent ⇒ federation disabled/doctor message); Hub Ed25519 signing of all Hub→node responses with Hub key pinned at join and monotonic `hub_seq`; session-scoped `seq` with session_id in every request header and fresh session per reconnect; HMAC-SHA256 rejected/fallback only (secret-at-Hub and distribution drawbacks); rotation 90d, 24h overlap; nonce cache 10m, ±120s window, monotonic seq. Rationale: owner decision 3.
 5. **Enrollment policy:** DECISION — invites single-use, 15m TTL, stored hashed, bound to `node_key` + Hub fingerprint; replay protection; collisions fail-closed (reject/no merge); re-enrollment requires new invite; metadata-only audit; manual approval default residual below. Rationale: owner decision 4.
-6. **Local allowlist scope:** DECISION — empty default; explicit allow only; snapshot = Kanban/agent summary only; task detail/comments/events, session list/messages/search, delegation relations on-demand only; redacted at node; budgets/page caps in contract §6; per-node values set by owner at install (residual below).
+6. **Local allowlist scope:** DECISION — empty default; explicit allow only; snapshot = Kanban/agent summary only; task detail/comments/events, session list/messages/search, `session_relations` (delegation graph) on-demand only; redacted at node; budgets/page caps in contract §6; per-node values set by owner at install (residual below).
 7. **Hub persistence/read surface:** DECISION — no full-text history; summary snapshots only ≤24h TTL; audit metadata 30d; no on-demand response cache; read surface = existing MCP `hub_*` tools + CLI; ThinkPad also Node as separate unit. Rationale: owner decisions 1, 5.
 8. **Contabo v1.0.2:** DECISION — standalone stdlib bridge default using same core; plugin surfaces source-compatible but host runtime UNVERIFIED; schema fixtures (sessions 34/35, Kanban `scheduled_until`) are M5b/M5d precondition; read-only host checks before any claim; no SSH key distribution. Rationale: owner decision 8 + research.
 9. **Background service:** DECISION — manual foreground only for initial validation; launchd/systemd user service later opt-in; templates deferred (not M5a–c); no auto-install. Rationale: owner decision 6.
 10. **Revocation/rotation semantics:** DECISION — per-credential/node/node_scope revocation with monotonic epoch; immediate at next Hub request, ≤one poll (25s) at node; node stops auto-retry with 5min auth backoff; revocation push optional/informational only; 90d rotation with 24h overlap; owner notification out-of-band; Hub identity key rotation deferred.
 11. **Partition UX:** DECISION — connected/stale (>90s)/unreachable (>180s)/revoked/incompatible via contract state machine; always `last_good_at`/age; never empty/stopped without evidence; alerts/notifications not in M5.
-12. **Version support matrix:** DECISION — protocol major/minor negotiation, no common ⇒ `E_PROTOCOL_UNSUPPORTED`; additive-only within v1; breaking requires major + owner approval; Hermes v0.23.6 vs v1.0.2 rows in §8; Contabo runtime UNVERIFIED until host check.
+12. **Version support matrix:** DECISION — protocol major/minor negotiation via `hello.protocol_versions:[min,max]` and single signed `hello_ack.protocol_version` (no downgrade below node min); no common ⇒ `E_PROTOCOL_UNSUPPORTED`; additive-only within v1; breaking requires major + owner approval; Hermes v0.23.6 vs v1.0.2 rows in §8; Contabo runtime UNVERIFIED until host check.
 13. **Fetch-to-Hermes path:** DECISION — one common read-only `hub_*` surface on existing FleetWatch MCP (plus CLI), consumer token/scopes narrow-only to nodes/boards/profiles and summary/detail; per-consumer gates preserved and intersected with node allowlist. Rationale: owner decisions 1, 5.
 14. **Fail-open budgets:** DECISION — provisional values in contract §6: queue ≤64 pending requests/TTL 20s, snapshot ≤64 KiB, page ≤256 KiB/≤200 items, poll 25s, heartbeat 30s, backoff 1s→60s full jitter, auth backoff 5min, rate 30/min/consumer, max nodes 16; validated in synthetic loopback with fake clocks; real-host values need owner approval at install. Rationale: owner decision 7.
 
