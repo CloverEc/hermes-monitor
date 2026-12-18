@@ -5,6 +5,11 @@ normative for wire format, auth header, error codes, state names, provisional nu
 compatibility rules and the M5b contract test list. All numeric limits here are **provisional;
 real-host values need owner approval at install**.
 
+**Contract freeze:** Contract version **1.0** (protocol version `1.0`), frozen 2026-12-18
+(JST) on `docs/m5-hub-design`; M5b pins this version and the commit containing this freeze
+statement. Any change after this freeze requires a REVIEW pass and a contract version bump
+before M5b may adopt it.
+
 ## 1. Transport and endpoints
 
 - Base: `https://<hub-fqdn>/v1` (Tailscale Serve terminates TLS and forwards to Hub on
@@ -64,11 +69,13 @@ X-FleetWatch-Protocol: 1.0
   active session per credential: a new `hello` (`seq=1`, new nonce) atomically supersedes
   and discards any prior session for that credential, resetting the seq counter for the new
   session, subject to the per-credential `hello` rate limit and supersede hysteresis (§6; at
-  most 2 successful `hello` per credential per rolling 60s; excess ⇒ `E_RATE_LIMITED` and does
-  not supersede the active session). Late requests carrying a superseded/unknown `session_id`
-  receive `E_SESSION_UNKNOWN` (not `E_REPLAY`); the node drops that session and sends a fresh
-  `hello` only after reconnect backoff with full jitter (1s doubling to 60s; **not** the 5min
-  auth backoff), so `E_SESSION_UNKNOWN` never causes an immediate tight re-hello loop.
+  most 2 successful `hello` per credential per rolling 60s, checked after signature
+  verification; excess ⇒ `E_RATE_LIMITED` and does not supersede the active session). Late
+  requests carrying a superseded/unknown `session_id` receive `E_SESSION_UNKNOWN` (not
+  `E_REPLAY`); the node drops that session and sends a fresh `hello` only after the
+  exponential reconnect backoff 1s doubling to 60s cap with full jitter (seeded per node;
+  **not** the 5min auth backoff), so `E_SESSION_UNKNOWN` never causes an immediate tight
+  re-hello loop.
   Reconnect always starts a new session with `seq=1`, so reconnect never causes a false
   `E_REPLAY`.
 - **Request serialization:** the node serializes all signed requests per credential through
@@ -115,8 +122,10 @@ X-FleetWatch-Hub-Sig: hub_id="<hub_id>",node_key="<32-lower-hex>",session_id="<i
   per `(hub_id, node_key)`, persisted durably at the Hub, starting at 1 on the first
   `join_ack`; it never resets on reconnect, session change, or re-enrollment (a new credential
   for the same `node_key` continues the existing counter), and every signed response consumes
-  the next value. Persistence is **backup-safe**: the Hub stores the counter in its durable Hub
-  store (SQLite commit/fsync) and reserves it in blocks of 1,000, writing and fsyncing the
+  the next value. **Per-node isolation invariant:** `hub_seq` is scoped per `(hub_id, node_key)`;
+  an inflated `last_hub_seq` reported by one node only advances that node's counter and cannot
+  affect or lock out other nodes. Persistence is **backup-safe**: the Hub stores the counter in
+  its durable Hub store (SQLite commit/fsync) and reserves it in blocks of 1,000, writing and fsyncing the
   block ceiling **before** issuing any value in the block, so a crash or restored backup
   resumes above the persisted ceiling and never reuses a value that may have been served.
   **Rollback detection:** every `join`, `hello`, and `heartbeat` body carries `last_hub_seq`
@@ -124,11 +133,13 @@ X-FleetWatch-Hub-Sig: hub_id="<hub_id>",node_key="<32-lower-hex>",session_id="<i
   `join_ack`; signed in the join proof / covered by the signed body hash). If a reported
   `last_hub_seq` exceeds the Hub's
   current counter (for example after restoring a Hub metadata backup), the Hub fast-forwards
-  the persisted counter to `max(all reported last_hub_seq, Hub persisted counter) + 1,000`
+  the persisted counter to `max(reported last_hub_seq, persisted counter) + 1,000`
   (one reservation block as safety gap), fsyncs it **before** signing or issuing any response
   (including `join_ack` and `hello_ack`), and records audit event `hub_seq_rollback_detected`
-  (metadata-only). Startup also compares persisted node-reported values, but the node-reported
-  value on `join`/`hello`/`heartbeat` is the authoritative trigger because a backup cannot
+  (metadata-only). Repeated rollback triggers set the credential `suspect` flag: ≥3
+  `hub_seq_rollback_detected` events from the same credential within a rolling 10 min window
+  (a single backup restore triggers at most one per credential; §6). Startup also compares
+  persisted node-reported values, but the node-reported value on `join`/`hello`/`heartbeat` is the authoritative trigger because a backup cannot
   contain post-backup values. The node **never** lowers its persisted `last_hub_seq` and never
   accepts `hub_seq` ≤ its persisted highest; the only session re-trust path after a
   rollback/restore is a signed `hello_ack` (verified against the pinned Hub key) carrying
@@ -215,14 +226,15 @@ All Hub→node responses and poll-delivered messages are signed per §2 (`X-Flee
 - `revocation_notice` (Hub→node): `type:"revocation_notice"`, `revocation_epoch`,
   `target_kind`, `target_id`; informational only — Hub always enforces on requests.
 - `error` (either direction): `type:"error"`, `request_id` (nullable), `code`, `reason`,
-  `retryable`; text never includes tokens/keys/bodies/paths.
+  `retryable`, `retry_after_s?` (nullable int, present only for `E_RATE_LIMITED`); text never
+  includes tokens/keys/bodies/paths.
 
 ## 4. Error and status codes
 
 | Code | HTTP | Meaning / retry |
 |---|---|---|
 | `E_AUTH_DENIED` | 401 | Missing/bad signature, credential, or body-hash mismatch; no auto-retry (5min auth backoff) |
-| `E_SESSION_UNKNOWN` | 409 | Unknown or superseded `session_id` (new `hello` supersede or Hub restart); node drops session and re-hellos only after reconnect backoff with full jitter (1s→60s, seeded per node; **not** the 5min auth backoff) — no tight re-hello loop |
+| `E_SESSION_UNKNOWN` | 409 | Unknown or superseded `session_id` (new `hello` supersede or Hub restart); node drops session and re-hellos only after exponential reconnect backoff 1s doubling to 60s cap with full jitter (seeded per node; **not** the 5min auth backoff) — no tight re-hello loop |
 | `E_REVOKED` | 403 | Credential/node/scope revoked; terminal until re-enrollment |
 | `E_INVITE_INVALID` | 400 | Unknown/malformed/hash mismatch invite; terminal for that invite |
 | `E_INVITE_EXPIRED` | 410 | TTL elapsed; terminal |
@@ -237,7 +249,7 @@ All Hub→node responses and poll-delivered messages are signed per §2 (`X-Flee
 | `E_NOT_FOUND` | 404 | No-oracle denial or unavailable target (existing shape) |
 | `E_BUDGET_EXCEEDED` | 413 | Body/page/budget cap exceeded |
 | `E_BODY_TOO_LARGE` | 413 | Oversized message/body |
-| `E_RATE_LIMITED` | 429 | Consumer rate (30/min), per-source join attempts (5/min), per-credential `hello`/supersede (≤2/min, N=2; sets credential `suspect` flag), or concurrent poll (>1 per credential); retry after backoff |
+| `E_RATE_LIMITED` | 429 | Consumer rate (30/min), per-source join attempts (5/min), per-credential `hello`/supersede (≤2/min, N=2; checked after auth; sustained excess sets credential `suspect` flag) or heartbeat (≤2/min), or concurrent poll (>1 per credential); retry after backoff (`retry_after_s`) |
 | `E_REQUEST_UNKNOWN` | 404 | Unknown `request_id`/kind; no work |
 | `E_REQUEST_EXPIRED` | 410 | Request TTL (20s) elapsed |
 | `E_QUEUE_FULL` | 503 | Hub pending-request queue cap (64) reached; retryable |
@@ -277,10 +289,15 @@ each in synthetic loopback with fake clocks.
   to detect failure and keep loops bounded.
 - **Heartbeat 30s** — three heartbeats per stale window; low overhead, tolerant of one missed
   poll.
+- **Per-credential heartbeat rate limit ≤2/min** — Hub rejects heartbeats beyond 2 per
+  rolling 60s per credential (aligned with the 30s interval; fake-clock testable) with
+  `E_RATE_LIMITED` (429, `retry_after_s`) before any processing (no `hub_seq` fast-forward or
+  fsync, no rollback audit event), without disturbing the active session; bounds
+  heartbeat-driven fast-forward/fsync abuse from a stolen credential.
 - **Node stale after 90s without heartbeat; unreachable after 180s** — 3×/6× heartbeat; avoids
   flapping while bounding stale-age display.
-- **Reconnect backoff 1s doubling to 60s with full jitter; auth failure backoff 5min** —
-  fast recovery after restart, bounded retry load; auth failures are unlikely to self-heal and
+- **Exponential reconnect backoff 1s doubling to 60s cap with full jitter (seeded per node);
+  auth failure backoff 5min** — fast recovery after restart, bounded retry load; auth failures are unlikely to self-heal and
   should not hammer the Hub.
 - **Clock skew window ±120s; nonce cache 10min** — accommodates modest clock skew; nonce cache
   must exceed the acceptance window so a request cannot be replayed after leaving the window.
@@ -306,15 +323,23 @@ each in synthetic loopback with fake clocks.
   unauthenticated and pre-credential; a per-source cap (Tailscale `whois` peer or source IP;
   source identity is advisory rate-limit key only, never authentication) bounds invite-hash/
   DB lookup abuse by a compromised tagged node; beyond quota ⇒ `E_RATE_LIMITED` (429).
-- **Per-credential `hello` rate limit ≤2/min with supersede hysteresis (N=2)** — at most 2
-  successful `hello` per credential per rolling 60s window (fake-clock testable). A `hello`
-  beyond that quota (including one that would supersede an active session after the quota is
-  spent) ⇒ `E_RATE_LIMITED` (429, `retry_after_s`), does **not** supersede or disturb the
-  active session, is audited (`event: hello_rate_limited`), and sets a per-credential `suspect`
-  flag surfaced in Hub status/audit (cleared only by explicit owner action — inspect, rotate,
-  or revoke; normal traffic continues). Every successful supersede is audited
-  (`event: session_supersede`). Pairs with the node's full-jitter reconnect backoff on
-  `E_SESSION_UNKNOWN` (§4) to bound hello-supersede churn from a stolen credential.
+- **Per-credential `hello` rate limit ≤2/min with supersede hysteresis (N=2)** — the limit is
+  checked **after** signature verification; only authenticated (valid-signature) `hello`
+  requests count toward the quota, so an attacker without the credential key cannot exhaust
+  it. At most 2 authenticated `hello` per credential per rolling 60s window (fake-clock
+  testable). A `hello` beyond that quota (including one that would supersede an active
+  session after the quota is spent) ⇒ `E_RATE_LIMITED` (429, `retry_after_s`), does **not**
+  supersede or disturb the active session, and is audited (`event: hello_rate_limited`). A
+  single over-quota `hello` does **not** set `suspect`; the per-credential `suspect` flag
+  (surfaced in Hub status/audit) is set only after sustained over-quota hits — ≥3
+  rate-limited `hello` events from the same credential within a rolling 5 min window — or ≥3
+  `hub_seq_rollback_detected` events from the same credential within a rolling 10 min window
+  (§2). `suspect` does not block normal traffic and auto-clears after 10 min with no new
+  triggering event (rate-limited `hello` or rollback trigger); owner action (inspect, rotate,
+  or revoke) may clear/act sooner. Every successful supersede is audited
+  (`event: session_supersede`). Pairs with the node's exponential reconnect backoff 1s
+  doubling to 60s cap with full jitter (seeded per node) on `E_SESSION_UNKNOWN` (§4) to bound
+  hello-supersede churn from a stolen credential.
 - **Concurrent in-flight polls ≤1 per credential; rotation overlap** — an additional concurrent
   poll ⇒ `E_RATE_LIMITED` (429); pairs with the single serialized outbound request queue per
   credential (§2). During the 24h credential rotation overlap the node uses the new credential
@@ -390,8 +415,9 @@ each in synthetic loopback with fake clocks.
    one 25s poll;
    node stops auto-retry with 5min auth backoff; revoked state terminal.
 6. Poll/heartbeat/backoff: 25s long-poll hold, 10s connect/35s read deadlines, 30s heartbeat,
-   stale at 90s, unreachable at 180s; disconnect retries with 1s→60s full jitter (seeded
-   deterministic test); tolerate one failed cycle. **Fake-clock note:** the 25s long-poll hold
+   stale at 90s, unreachable at 180s; disconnect retries with exponential reconnect backoff
+   1s doubling to 60s cap with full jitter (seeded per node; deterministic test); tolerate one
+   failed cycle. **Fake-clock note:** the 25s long-poll hold
    is real wall-clock on the socket; the fake clock governs staleness/unreachable thresholds,
    invite/nonce TTLs and backoff, not the socket wait. To avoid waiting 25s real in CI, a
    fault-injection proxy may return immediately and assert the hold predicate was registered.
@@ -401,7 +427,8 @@ each in synthetic loopback with fake clocks.
    queue 64 rejects with `E_QUEUE_FULL`; request TTL 20s `E_REQUEST_EXPIRED`; max nodes 16
    rejects enrollment; consumer 30 req/min `E_RATE_LIMITED`; join >5 attempts/min/source
    `E_RATE_LIMITED`; per-credential `hello`/supersede >2/min (3rd in rolling 60s, fake clock)
-   `E_RATE_LIMITED`, active session unchanged, credential `suspect` flag set and audited;
+   `E_RATE_LIMITED`, active session unchanged, `hello_rate_limited` audited, `suspect` set
+   only on sustained pattern (test 14); per-credential heartbeat >2/min `E_RATE_LIMITED`;
    second concurrent in-flight poll per credential `E_RATE_LIMITED`;
    snapshot TTL 24h stale marker; audit retention 30d metadata only.
 8. Allowlist/redaction/read-only: empty default exports nothing (`unknown`, never `empty`);
@@ -425,25 +452,36 @@ each in synthetic loopback with fake clocks.
     checks.
 13. Hub backup-restore `hub_seq` rollback recovery (synthetic loopback + fake clocks): Hub
     persists `hub_seq` in reservation blocks of 1,000 and fsyncs the block ceiling before
-    issuing values; simulate a metadata backup taken at counter C, advance Hub + node to
+    issuing values; counters are isolated per `(hub_id, node_key)` (an inflated
+    `last_hub_seq` from one node advances only that node's counter and cannot affect or lock
+    out another node); simulate a metadata backup taken at counter C, advance Hub + node to
     higher values, then restore the backup; next `join`/`hello`/`heartbeat` carrying node's
-    `last_hub_seq` > restored Hub counter causes Hub to fast-forward to
-    `max(reported, persisted) + 1,000`, persist/fsync **before** issuing `join_ack`/`hello_ack`,
-    and audit
-    `hub_seq_rollback_detected`; node accepts only a signed `hello_ack` with `hub_seq` >
-    its persisted highest (never a lower value) and updates `last_hub_seq` only after full
-    acceptance; repeated restore with fresh higher values recovers again; re-enrollment with a
-    new credential for the same `node_key` includes persisted `last_hub_seq` in the signed
-    join proof, fast-forwards via `join_ack`, and continues the counter (no reset to 1).
-14. Hello flooding / supersede DoS (synthetic loopback + fake clocks): per-credential `hello`
-    ≤2 per rolling 60s; 3rd hello within the window returns `E_RATE_LIMITED` (429), does not
-    supersede or disturb the active session, sets credential `suspect` flag and audits
-    `hello_rate_limited`; successful supersedes audit `session_supersede`; legitimate node
-    receiving `E_SESSION_UNKNOWN` uses seeded full-jitter backoff (no tight re-hello loop);
-    `suspect` flag persists until owner action (inspect/rotate/revoke), normal traffic
-    continues; a new hello after the window succeeds.
+    `last_hub_seq` > restored Hub counter causes Hub to fast-forward the persisted counter to
+    `max(reported last_hub_seq, persisted counter) + 1,000`, persist/fsync **before** issuing
+    `join_ack`/`hello_ack`, and audit `hub_seq_rollback_detected`; a single rollback trigger
+    does not set `suspect`; ≥3 `hub_seq_rollback_detected` events from the same credential
+    within a rolling 10 min window set `suspect` (auto-clears after 10 min with no new
+    trigger); node accepts only a signed `hello_ack` with `hub_seq` > its persisted highest
+    (never a lower value) and updates `last_hub_seq` only after full acceptance; repeated
+    restore with fresh higher values recovers again; re-enrollment with a new credential for
+    the same `node_key` includes persisted `last_hub_seq` in the signed join proof,
+    fast-forwards via `join_ack`, and continues the counter (no reset to 1).
+14. Hello flooding / supersede DoS and heartbeat limits (synthetic loopback + fake clocks):
+    per-credential `hello` ≤2 per rolling 60s, checked after signature verification (invalid-
+    signature hellos do not count toward or exhaust the quota); 3rd hello within the window
+    returns `E_RATE_LIMITED` (429, `retry_after_s`), does not supersede or disturb the active
+    session, and audits `hello_rate_limited`; a single over-quota hello does not set
+    `suspect`; `suspect` is set only after ≥3 rate-limited hellos from the same credential
+    within a rolling 5 min window and auto-clears after 10 min with no new triggering event
+    (rate-limited hello or rollback trigger); successful supersedes audit `session_supersede`;
+    legitimate node receiving `E_SESSION_UNKNOWN` uses exponential reconnect backoff 1s
+    doubling to 60s cap with full jitter (seeded per node; no tight re-hello loop); Hub-
+    enforced heartbeat rate limit ≤2/min per credential rejects excess with `E_RATE_LIMITED`
+    (429, `retry_after_s`) without processing (no fast-forward/fsync/rollback audit, active
+    session undisturbed); normal traffic continues; a new hello after the window succeeds;
+    owner action (inspect/rotate/revoke) clears or acts on `suspect`.
 
-## 10. Review resolutions (REVIEW-M5A-CONTRACT-20261218 and REVIEW2-M5A-CONTRACT-20261218)
+## 10. Review resolutions (REVIEW-M5A-CONTRACT-20261218, REVIEW2-M5A-CONTRACT-20261218 and REVIEW3-M5A-CONTRACT-20261218)
 
 Table-free mapping of review finding IDs to fixes in this revision (companion
 `m5-hub-federation.md` updated where noted):
@@ -491,17 +529,20 @@ Table-free mapping of review finding IDs to fixes in this revision (companion
   in the Hub's durable store with reservation blocks of 1,000 (block ceiling fsynced before
   issuing values); every `join`/`hello`/`heartbeat` carries `last_hub_seq` (join proof included);
   when reported `last_hub_seq` exceeds the Hub counter (e.g. after metadata backup restore), Hub
-  fast-forwards to `max(all reported, persisted) + 1,000` (safety gap), fsyncs before issuing
+  fast-forwards the persisted counter to `max(reported last_hub_seq, persisted counter) +
+  1,000` (safety gap), fsyncs before issuing
   any response including `join_ack`/`hello_ack`, audits `hub_seq_rollback_detected`; node never
   lowers its persisted `last_hub_seq` and never accepts `hub_seq` ≤ persisted highest; the only
   explicit session re-trust path is a signed `hello_ack` with strictly higher `hub_seq`; §2
   (hub_seq, schemas `hello`/`heartbeat`, join proof), §3, fed §3/§4/§6/§9/§10/§11; tests 2, 3,
   4, 13.
-- **P2-NEW-1** Per-credential `hello` rate limit ≤2/min with supersede hysteresis (N=2):
-  over-quota `hello` ⇒ `E_RATE_LIMITED` (429, `retry_after_s`), does not supersede the active
-  session, sets credential `suspect` flag, audits `hello_rate_limited`/`session_supersede`;
-  node re-hellos after `E_SESSION_UNKNOWN` only with full-jitter reconnect backoff (1s→60s,
-  seeded), never a tight loop; §2, §4, §6; fed §3/§6/§9/§10/§11; tests 7, 14.
+- **P2-NEW-1** Per-credential `hello` rate limit ≤2/min with supersede hysteresis (N=2),
+  checked after signature verification: over-quota `hello` ⇒ `E_RATE_LIMITED` (429,
+  `retry_after_s`), does not supersede the active session, audits
+  `hello_rate_limited`/`session_supersede`; sustained over-quota hits set credential `suspect`
+  flag (REVIEW3 refinement below); node re-hellos after `E_SESSION_UNKNOWN` only with
+  exponential reconnect backoff 1s doubling to 60s cap with full jitter (seeded per node),
+  never a tight loop; §2, §4, §6; fed §3/§6/§9/§10/§11; tests 7, 14.
 - **P3-NEW-1** `hub_seq` re-enrollment: a new credential for the same `node_key` continues the
   existing `(hub_id, node_key)` counter (never resets to 1); only the first `join_ack` starts
   at 1; the join body/proof carries the node's persisted `last_hub_seq` so the Hub
@@ -523,3 +564,31 @@ Table-free mapping of review finding IDs to fixes in this revision (companion
 - **P3-NEW-8** Rotation overlap dual-poll resolved: node uses the new credential for new
   polls/requests and drains the old; at most one concurrent in-flight poll total across active
   credentials (Hub still ≤1 per credential); §6, test 5; fed §3.
+
+### REVIEW3-M5A-CONTRACT-20261218 resolutions
+
+- **P3-NEW-R3-1** `suspect` false positive: a single over-quota `hello` is audited
+  (`hello_rate_limited`) but no longer sets `suspect`; `suspect` is set only after sustained
+  hits — ≥3 rate-limited `hello` events from the same credential within a rolling 5 min
+  window — and auto-clears after 10 min with no new triggering event (rate-limited `hello` or
+  rollback trigger), with owner inspect/rotate/revoke still available; §2, §4, §6; fed
+  §6/§9/§11; tests 7, 14.
+- **P3-NEW-R3-2** Fast-forward hardening: per-node isolation invariant stated explicitly
+  (`hub_seq` scoped per `(hub_id, node_key)`; an inflated `last_hub_seq` from one node only
+  advances that node's counter and cannot affect or lock out other nodes); Hub-enforced
+  per-credential heartbeat rate limit ≤2/min rolling 60s rejects excess with
+  `E_RATE_LIMITED` (429, `retry_after_s`) before any processing (no fast-forward/fsync/audit,
+  active session undisturbed); repeated rollback triggers (≥3 `hub_seq_rollback_detected`
+  from the same credential within rolling 10 min) set `suspect`; §2, §4, §6; fed
+  §4/§6/§9/§11; tests 7, 13, 14.
+- **P3-NEW-R3-3** `retry_after_s?` added to the `error` schema in §3 as a nullable int present
+  only for `E_RATE_LIMITED`; §4/§6 usage now matches the schema.
+- **P3-NEW-R3-4** Hello rate-limit ordering pinned: checked **after** signature verification;
+  only authenticated (valid-signature) `hello` requests count toward the quota, so an attacker
+  without the credential key cannot exhaust it; §2, §6; test 14.
+- **P3-NEW-R3-5** Reconnect backoff phrasing unified across both docs to "exponential
+  reconnect backoff 1s doubling to 60s cap with full jitter (seeded per node)"; §2, §4, §6,
+  tests 6/14, §10; fed §5/§9/§11.
+- **P3-NEW-R3-6** Fast-forward formula unified across both docs to "the persisted counter to
+  `max(reported last_hub_seq, persisted counter) + 1,000`" (fed "beyond" replaced with "to");
+  §2, §10; fed §4/§9/§11; test 13.
