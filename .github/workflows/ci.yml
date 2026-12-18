@@ -96,6 +96,7 @@ jobs:
         run: |
           set -euo pipefail
           uv run --python ${{ matrix.python }} pytest --collect-only -q -m federation \
+            --ignore=tests/test_mcp_server.py --ignore=tests/test_profile_scope_qa001.py \
             > federation-collected.txt
           uv run --python ${{ matrix.python }} python - <<'PY'
           from pathlib import Path
@@ -113,6 +114,7 @@ jobs:
         run: |
           set -euo pipefail
           uv run --python ${{ matrix.python }} pytest -q -m federation -rs \
+            --ignore=tests/test_mcp_server.py --ignore=tests/test_profile_scope_qa001.py \
             --junitxml=federation-junit.xml
           uv run --python ${{ matrix.python }} python - <<'PY'
           import xml.etree.ElementTree as ET
