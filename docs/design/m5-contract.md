@@ -20,12 +20,13 @@ real-host values need owner approval at install**.
     `Authorization` header); held ≤25s; returns at most one signed Hub→node message
     (`request`, `cancel`, `snapshot_ack`, `revocation_notice`) or a signed HTTP 204 when idle.
   - `POST /v1/messages` — signed; node→Hub `snapshot`, `snapshot_delta`, `response`, `error`.
-  - `POST /v1/cancel` — signed; Hub→node cancellation by `request_id`.
-- Hub never dials nodes; FleetWatch opens no listening socket on nodes.
+- Hub never dials nodes; FleetWatch opens no listening socket on nodes. Hub→node cancellation is
+  delivered only as the signed `cancel` message in a poll response (`GET /v1/poll`), never by a
+  Hub-initiated POST; there is no node-callable `POST /v1/cancel` endpoint.
 
 ## 2. Authentication header and signing
 
-Node requests (`hello`/`heartbeat`/`poll`/`messages`/`cancel`) carry exactly these three
+Node requests (`hello`/`heartbeat`/`poll`/`messages`) carry exactly these three
 headers (wrapped here for readability only; the `Authorization` value is one line):
 
 ```
@@ -39,7 +40,9 @@ X-FleetWatch-Protocol: 1.0
   and restricted to ASCII letters, digits, `-`, `_`, `.` or base64url characters (no escaping
   needed). `session_id` is `-` only on `hello` (no session exists yet); `node_key` is the
   FM-39 `node_key` (= `install_id`, 32 lower-hex) — **not** the composite `node_id` string of
-  DESIGN.md §3.1.
+  DESIGN.md §3.1. Identifier formats: `session_id` is 32 lower-hex from a CSPRNG (128-bit,
+  fresh per successful `hello`); `hub_id` is a stable opaque identifier (UUID v4 or 32
+  lower-hex); `credential_id` is an opaque Hub-issued id (UUID v4 or 32 lower-hex).
 - `sig` is unpadded base64url (no `=`), Ed25519 over the UTF-8 canonical string
   (newline-separated, exactly these 10 lines, LF `\n`, no trailing newline):
   `FLEETWATCH-ED25519-V1`, `METHOD`, `PATH` (exact request target including query as sent),
@@ -60,20 +63,26 @@ X-FleetWatch-Protocol: 1.0
   `seq` strictly greater than the last accepted value for that session. The Hub keeps one
   active session per credential: a new `hello` (`seq=1`, new nonce) atomically supersedes
   and discards any prior session for that credential, resetting the seq counter for the new
-  session. Late requests carrying a superseded/unknown `session_id` receive
-  `E_SESSION_UNKNOWN` (not `E_REPLAY`); the node drops that session and sends a fresh
-  `hello`. Reconnect always starts a new session with `seq=1`, so reconnect never causes a
-  false `E_REPLAY`.
+  session, subject to the per-credential `hello` rate limit and supersede hysteresis (§6; at
+  most 2 successful `hello` per credential per rolling 60s; excess ⇒ `E_RATE_LIMITED` and does
+  not supersede the active session). Late requests carrying a superseded/unknown `session_id`
+  receive `E_SESSION_UNKNOWN` (not `E_REPLAY`); the node drops that session and sends a fresh
+  `hello` only after reconnect backoff with full jitter (1s doubling to 60s; **not** the 5min
+  auth backoff), so `E_SESSION_UNKNOWN` never causes an immediate tight re-hello loop.
+  Reconnect always starts a new session with `seq=1`, so reconnect never causes a false
+  `E_REPLAY`.
 - **Request serialization:** the node serializes all signed requests per credential through
   one outbound queue with atomic `seq` allocation; `poll` and POSTs share the session seq
   space and there are no concurrent signed requests (a 25s poll may delay the next heartbeat
   by at most 25s, well inside the 90s stale window). The Hub may therefore enforce strict
   monotonic `seq` per session without reordering tolerance (review P2-7).
 - **Join proof** (no long-lived credential yet): body carries `invite_token` (hashed at Hub),
-  `node_key`, `home_rel`, `public_key` (Ed25519), attributes, `ts`, `nonce`, and `proof` =
-  Ed25519 signature by the new key over `FLEETWATCH-JOIN-V1\n` + `sha256(invite_token)` +
-  `\n` + `hub_fingerprint` + `\n` + `node_key` + `\n` + `home_rel` + `\n` + `public_key` +
-  `\n` + `ts` + `\n` + `nonce`. Encoding rules mirror the request string: UTF-8, LF-separated,
+  `node_key`, `home_rel`, `public_key` (Ed25519), attributes, `ts`, `nonce`, `last_hub_seq`
+  (highest accepted `hub_seq` for the persisted identity; `0` on first enrollment), and
+  `proof` = Ed25519 signature by the new key over `FLEETWATCH-JOIN-V1\n` +
+  `sha256(invite_token)` + `\n` + `hub_fingerprint` + `\n` + `node_key` + `\n` + `home_rel` +
+  `\n` + `public_key` + `\n` + `ts` + `\n` + `nonce` + `\n` + `last_hub_seq`. Encoding rules
+  mirror the request string: UTF-8, LF-separated,
   no trailing newline; `sha256(invite_token)` is 64 lower-hex; `public_key` is unpadded
   base64url of the raw 32-byte Ed25519 public key; `hub_fingerprint` is the wire form
   `sha256:<64-lower-hex>`.
@@ -91,7 +100,7 @@ X-FleetWatch-Protocol: 1.0
   bytes) and `hub_fingerprint` inside the signed body; the node checks
   `sha256(hub_public_key)` matches the pinned fingerprint (`E_HUB_FINGERPRINT_MISMATCH`
   otherwise) and stores the key. **Every** Hub→node HTTP response to `/v1/join`, `/v1/hello`,
-  `/v1/heartbeat`, `/v1/poll`, `/v1/messages`, `/v1/cancel` — including `join_ack`,
+  `/v1/heartbeat`, `/v1/poll`, `/v1/messages` — including `join_ack`,
   `hello_ack`, `heartbeat_ack`, `snapshot_ack`, poll-delivered `request`/`cancel`/
   `revocation_notice`, signed `error` bodies, and the signed empty-body HTTP 204 idle poll —
   carries one header line:
@@ -103,19 +112,48 @@ X-FleetWatch-Hub-Sig: hub_id="<hub_id>",node_key="<32-lower-hex>",session_id="<i
   Same no-space/comma/double-quote rules as `Authorization`. `session_id` is `-` for
   `join_ack`, the newly issued id for `hello_ack`, and the request's `session_id` for all
   responses in an established session. `hub_seq` is a decimal integer strictly increasing
-  per `(hub_id, node_key)`, persisted at the Hub, starting at 1 on `join_ack`; it never
-  resets on reconnect or session change, and every signed response consumes the next value.
-  The Hub's canonical signing string is 10 lines (UTF-8, LF, no trailing newline):
+  per `(hub_id, node_key)`, persisted durably at the Hub, starting at 1 on the first
+  `join_ack`; it never resets on reconnect, session change, or re-enrollment (a new credential
+  for the same `node_key` continues the existing counter), and every signed response consumes
+  the next value. Persistence is **backup-safe**: the Hub stores the counter in its durable Hub
+  store (SQLite commit/fsync) and reserves it in blocks of 1,000, writing and fsyncing the
+  block ceiling **before** issuing any value in the block, so a crash or restored backup
+  resumes above the persisted ceiling and never reuses a value that may have been served.
+  **Rollback detection:** every `join`, `hello`, and `heartbeat` body carries `last_hub_seq`
+  (the highest `hub_seq` the node has accepted for this Hub/`node_key`, `0` before its first
+  `join_ack`; signed in the join proof / covered by the signed body hash). If a reported
+  `last_hub_seq` exceeds the Hub's
+  current counter (for example after restoring a Hub metadata backup), the Hub fast-forwards
+  the persisted counter to `max(all reported last_hub_seq, Hub persisted counter) + 1,000`
+  (one reservation block as safety gap), fsyncs it **before** signing or issuing any response
+  (including `join_ack` and `hello_ack`), and records audit event `hub_seq_rollback_detected`
+  (metadata-only). Startup also compares persisted node-reported values, but the node-reported
+  value on `join`/`hello`/`heartbeat` is the authoritative trigger because a backup cannot
+  contain post-backup values. The node **never** lowers its persisted `last_hub_seq` and never
+  accepts `hub_seq` ≤ its persisted highest; the only session re-trust path after a
+  rollback/restore is a signed `hello_ack` (verified against the pinned Hub key) carrying
+  `hub_seq` strictly greater than the node's persisted value, in reply to a `hello` advertising
+  `last_hub_seq`; a re-enrollment `join_ack` is likewise only issued after the join's signed
+  `last_hub_seq` triggered the same fast-forward. Any
+  signed response with `hub_seq` ≤ persisted is discarded and the node retries with backoff;
+  it never processes a lower value. The Hub's canonical signing string is 10 lines (UTF-8, LF,
+  no trailing newline):
   `FLEETWATCH-HUB-ED25519-V1`, `STATUS` (decimal HTTP status), `METHOD` (request method),
   `PATH` (exact request target including query as sent), `NODE_KEY` (target `node_key`),
   `SESSION_ID`, `PROTOCOL_VERSION` (negotiated version actually served; Hub's current
   `1.0` for `join_ack`), `HUB_SEQ`, `BODY_SHA256_HEX` (sha256 of raw response body bytes;
   empty ⇒ sha256 of empty bytes), `HUB_ID`. `sig` is unpadded base64url Ed25519 by the Hub
-  private key over that string. The node verifies before processing: status/method/path
-  match the request it sent, recomputed body hash matches, `session_id` matches, `hub_seq`
-  is strictly greater than the highest `hub_seq` it has persisted for this Hub/`node_key`
-  (persisted in the node identity path; updated only after full acceptance), and the
-  signature verifies against the pinned Hub public key. Any failure ⇒ discard the
+  private key over that string. The node verifies before processing: the signed METHOD/PATH
+  match the request it sent; the signed STATUS equals the actual HTTP response status code
+  received; the recomputed body hash matches; the signed `PROTOCOL_VERSION` is checked on
+  **every** response (equals the negotiated version from `hello_ack` for all
+  established-session responses — `heartbeat_ack`, `snapshot_ack`, poll-delivered
+  `request`/`cancel`/`revocation_notice`, signed `error`, signed 204; Hub's current `1.0` for
+  `join_ack`; and for `hello_ack` matches `hello_ack.protocol_version` and the node's
+  advertised range below); `session_id` matches; `hub_seq` is strictly greater than the
+  highest `hub_seq` it has persisted for this Hub/`node_key` (persisted in the node identity
+  path; updated only after full acceptance); and the signature verifies against the pinned
+  Hub public key. Any failure ⇒ discard the
   response/message, execute no `request`/`cancel`, and reconnect with backoff (audit
   metadata-only). Version-downgrade protection: `hello_ack.protocol_version` is covered by
   the signed body and the signed `PROTOCOL_VERSION` line; the node accepts only a version
@@ -138,13 +176,16 @@ All Hub→node responses and poll-delivered messages are signed per §2 (`X-Flee
 - `hello` (node→Hub): `type:"hello"`, `protocol_versions:["1.0","1.0"]` (min, max; initially
   both `1.0`), `schema_version:1`, `node_key`, `node_key_scope:{node_key, home}`,
   `home_rel`, `hostname`, `hermes_version`, `fleetwatch_version`, `capabilities:[...]`,
-  `seq:1`.
+  `last_hub_seq` (highest accepted `hub_seq` for this Hub/`node_key`, `0` before first
+  `join_ack`). The `hello` body carries **no** `seq`: `seq` is only in the `Authorization`
+  header (`seq=1` for `hello`), which is authoritative.
   `hello_ack` (Hub→node): `type:"hello_ack"`, `protocol_version:"1.0"` (the Hub-selected
   negotiated version within the node's advertised `protocol_versions` range), `hub_id`,
   `hub_public_key`, `hub_fingerprint:"sha256:<hex>"`, `session_id`, `limits` (effective
   provisional limits), `capabilities`.
 - `heartbeat` (node→Hub): `type:"heartbeat"`, `session_id`, `node_time`, `last_revision`,
-  `collector_role` (`leader|follower`), `state_summary` (`ok|stale|unknown`).
+  `collector_role` (`leader|follower`), `state_summary` (`ok|stale|unknown`), `last_hub_seq`
+  (highest accepted `hub_seq` for this Hub/`node_key`).
   `heartbeat_ack` (Hub→node): `type:"heartbeat_ack"`, `hub_time`, `revocation_epoch`.
 - `snapshot` (node→Hub): `type:"snapshot"`, `session_id`, `revision` (monotonic int), `read_at`,
   `sections:{kanban:{...FleetWatch envelope...}, agents:{...envelope...}}`; allowlist-filtered,
@@ -169,6 +210,8 @@ All Hub→node responses and poll-delivered messages are signed per §2 (`X-Flee
   `E_NOT_FOUND`/`unknown` shape; expired requests return `E_REQUEST_EXPIRED` or are dropped.
 - `cancel` (Hub→node): `type:"cancel"`, `request_id`, `reason`; node stops bounded work and
   drops late response; late responses to unknown/cancelled ids rejected/deduplicated.
+  Delivered only as a signed message in a poll response (`GET /v1/poll`); Hub never dials
+  nodes and there is no node-callable `/v1/cancel` endpoint.
 - `revocation_notice` (Hub→node): `type:"revocation_notice"`, `revocation_epoch`,
   `target_kind`, `target_id`; informational only — Hub always enforces on requests.
 - `error` (either direction): `type:"error"`, `request_id` (nullable), `code`, `reason`,
@@ -179,7 +222,7 @@ All Hub→node responses and poll-delivered messages are signed per §2 (`X-Flee
 | Code | HTTP | Meaning / retry |
 |---|---|---|
 | `E_AUTH_DENIED` | 401 | Missing/bad signature, credential, or body-hash mismatch; no auto-retry (5min auth backoff) |
-| `E_SESSION_UNKNOWN` | 409 | Unknown or superseded `session_id` (new `hello` supersede or Hub restart); node drops session and re-hellos immediately (no auth backoff) |
+| `E_SESSION_UNKNOWN` | 409 | Unknown or superseded `session_id` (new `hello` supersede or Hub restart); node drops session and re-hellos only after reconnect backoff with full jitter (1s→60s, seeded per node; **not** the 5min auth backoff) — no tight re-hello loop |
 | `E_REVOKED` | 403 | Credential/node/scope revoked; terminal until re-enrollment |
 | `E_INVITE_INVALID` | 400 | Unknown/malformed/hash mismatch invite; terminal for that invite |
 | `E_INVITE_EXPIRED` | 410 | TTL elapsed; terminal |
@@ -194,7 +237,7 @@ All Hub→node responses and poll-delivered messages are signed per §2 (`X-Flee
 | `E_NOT_FOUND` | 404 | No-oracle denial or unavailable target (existing shape) |
 | `E_BUDGET_EXCEEDED` | 413 | Body/page/budget cap exceeded |
 | `E_BODY_TOO_LARGE` | 413 | Oversized message/body |
-| `E_RATE_LIMITED` | 429 | Consumer rate (30/min), per-source join attempts (5/min), or concurrent poll (>1 per credential); retry after backoff |
+| `E_RATE_LIMITED` | 429 | Consumer rate (30/min), per-source join attempts (5/min), per-credential `hello`/supersede (≤2/min, N=2; sets credential `suspect` flag), or concurrent poll (>1 per credential); retry after backoff |
 | `E_REQUEST_UNKNOWN` | 404 | Unknown `request_id`/kind; no work |
 | `E_REQUEST_EXPIRED` | 410 | Request TTL (20s) elapsed |
 | `E_QUEUE_FULL` | 503 | Hub pending-request queue cap (64) reached; retryable |
@@ -263,8 +306,21 @@ each in synthetic loopback with fake clocks.
   unauthenticated and pre-credential; a per-source cap (Tailscale `whois` peer or source IP;
   source identity is advisory rate-limit key only, never authentication) bounds invite-hash/
   DB lookup abuse by a compromised tagged node; beyond quota ⇒ `E_RATE_LIMITED` (429).
-- **Concurrent in-flight polls ≤1 per credential** — additional concurrent poll ⇒
-  `E_RATE_LIMITED` (429); pairs with the single serialized outbound request queue (§2).
+- **Per-credential `hello` rate limit ≤2/min with supersede hysteresis (N=2)** — at most 2
+  successful `hello` per credential per rolling 60s window (fake-clock testable). A `hello`
+  beyond that quota (including one that would supersede an active session after the quota is
+  spent) ⇒ `E_RATE_LIMITED` (429, `retry_after_s`), does **not** supersede or disturb the
+  active session, is audited (`event: hello_rate_limited`), and sets a per-credential `suspect`
+  flag surfaced in Hub status/audit (cleared only by explicit owner action — inspect, rotate,
+  or revoke; normal traffic continues). Every successful supersede is audited
+  (`event: session_supersede`). Pairs with the node's full-jitter reconnect backoff on
+  `E_SESSION_UNKNOWN` (§4) to bound hello-supersede churn from a stolen credential.
+- **Concurrent in-flight polls ≤1 per credential; rotation overlap** — an additional concurrent
+  poll ⇒ `E_RATE_LIMITED` (429); pairs with the single serialized outbound request queue per
+  credential (§2). During the 24h credential rotation overlap the node uses the new credential
+  for new polls and signed requests and drains the old; the node MUST keep at most one
+  concurrent in-flight poll **total** across active credentials (not one per credential) to
+  avoid double-delivery. Hub still enforces ≤1 per credential.
 
 ## 7. Compatibility rules
 
@@ -306,16 +362,20 @@ each in synthetic loopback with fake clocks.
    session_id/seq fails `E_AUTH_DENIED`; body-hash recompute is authoritative and header
    mismatch fails; Hub signature (`X-FleetWatch-Hub-Sig`) verifies on every Hub→node response
    (join_ack, hello_ack, heartbeat_ack, snapshot_ack, poll request/cancel/revocation_notice,
-   errors, 204); tampering any of status/method/path/node_key/session_id/protocol_version/
-   hub_seq/body/hub_id ⇒ node discards and reconnects; join_ack key must match pinned
+   errors, 204); signed `PROTOCOL_VERSION` mismatch on any non-hello response or signed
+   `STATUS` ≠ actual HTTP status ⇒ node discards and reconnects; tampering any of
+   status/method/path/node_key/session_id/protocol_version/hub_seq/body/hub_id ⇒ node discards
+   and reconnects; join_ack key must match pinned
    fingerprint; missing `cryptography` disables federation with doctor
    `E_FEDERATION_DISABLED`, core/plugin imports stay stdlib-only and Hermes unaffected.
 3. Replay/clock: `ts` outside ±120s rejected; nonce reuse within 10min rejected (atomic
    conditional insert: two concurrent identical nonces ⇒ exactly one accepted, other
    `E_REPLAY`); seq replay or non-monotonic rejected per session; new hello resets session seq
    and supersedes old session (late old-session requests ⇒ `E_SESSION_UNKNOWN`, node re-hellos
-   without false `E_REPLAY`); join ts/nonce replay rejected `E_REPLAY`; nonce expiry at 10min
-   fake clock; replayed/duplicate Hub `hub_seq` rejected at node.
+   only after full-jitter reconnect backoff, without false `E_REPLAY`); join ts/nonce replay
+   rejected `E_REPLAY`; nonce expiry at 10min
+   fake clock; replayed/duplicate Hub `hub_seq` rejected at node; node never lowers persisted
+   `last_hub_seq` and rejects any response with `hub_seq` ≤ persisted highest.
 4. Invite: hash-only storage (plaintext absent from DB/logs); single-use second use `E_INVITE_USED`;
    atomic invite CAS (two concurrent joins on one token ⇒ exactly one succeeds, other
    `E_INVITE_USED`); TTL 15min fake clock `E_INVITE_EXPIRED`; bound `node_key`/fingerprint
@@ -324,7 +384,10 @@ each in synthetic loopback with fake clocks.
    (lowercase hex, base64url key) verified against fixture; secrets never issued in tests
    (synthetic keys only).
 5. Rotation/revocation: 90d rotation with 24h overlap works; old credential stops after overlap;
-   revocation immediately rejects next Hub request and node observes within one 25s poll;
+   during overlap the node uses the new credential for new polls/requests, drains the old, and
+   keeps at most one concurrent in-flight poll total (no double-delivery; Hub still enforces
+   ≤1 per credential); revocation immediately rejects next Hub request and node observes within
+   one 25s poll;
    node stops auto-retry with 5min auth backoff; revoked state terminal.
 6. Poll/heartbeat/backoff: 25s long-poll hold, 10s connect/35s read deadlines, 30s heartbeat,
    stale at 90s, unreachable at 180s; disconnect retries with 1s→60s full jitter (seeded
@@ -337,7 +400,9 @@ each in synthetic loopback with fake clocks.
    request_full:true` (no error); page >256 KiB or >200 items paginates/truncates; pending
    queue 64 rejects with `E_QUEUE_FULL`; request TTL 20s `E_REQUEST_EXPIRED`; max nodes 16
    rejects enrollment; consumer 30 req/min `E_RATE_LIMITED`; join >5 attempts/min/source
-   `E_RATE_LIMITED`; second concurrent in-flight poll per credential `E_RATE_LIMITED`;
+   `E_RATE_LIMITED`; per-credential `hello`/supersede >2/min (3rd in rolling 60s, fake clock)
+   `E_RATE_LIMITED`, active session unchanged, credential `suspect` flag set and audited;
+   second concurrent in-flight poll per credential `E_RATE_LIMITED`;
    snapshot TTL 24h stale marker; audit retention 30d metadata only.
 8. Allowlist/redaction/read-only: empty default exports nothing (`unknown`, never `empty`);
    summary snapshot excludes bodies/comments/events/search; on-demand kinds only; consumer scope
@@ -358,8 +423,27 @@ each in synthetic loopback with fake clocks.
 12. Transport/tailnet non-tests: no real Tailscale/network in CI; M5d owner checklist owns the
     through-Serve 25s poll test, certificate renewal, Funnel status, grants/tests and whois
     checks.
+13. Hub backup-restore `hub_seq` rollback recovery (synthetic loopback + fake clocks): Hub
+    persists `hub_seq` in reservation blocks of 1,000 and fsyncs the block ceiling before
+    issuing values; simulate a metadata backup taken at counter C, advance Hub + node to
+    higher values, then restore the backup; next `join`/`hello`/`heartbeat` carrying node's
+    `last_hub_seq` > restored Hub counter causes Hub to fast-forward to
+    `max(reported, persisted) + 1,000`, persist/fsync **before** issuing `join_ack`/`hello_ack`,
+    and audit
+    `hub_seq_rollback_detected`; node accepts only a signed `hello_ack` with `hub_seq` >
+    its persisted highest (never a lower value) and updates `last_hub_seq` only after full
+    acceptance; repeated restore with fresh higher values recovers again; re-enrollment with a
+    new credential for the same `node_key` includes persisted `last_hub_seq` in the signed
+    join proof, fast-forwards via `join_ack`, and continues the counter (no reset to 1).
+14. Hello flooding / supersede DoS (synthetic loopback + fake clocks): per-credential `hello`
+    ≤2 per rolling 60s; 3rd hello within the window returns `E_RATE_LIMITED` (429), does not
+    supersede or disturb the active session, sets credential `suspect` flag and audits
+    `hello_rate_limited`; successful supersedes audit `session_supersede`; legitimate node
+    receiving `E_SESSION_UNKNOWN` uses seeded full-jitter backoff (no tight re-hello loop);
+    `suspect` flag persists until owner action (inspect/rotate/revoke), normal traffic
+    continues; a new hello after the window succeeds.
 
-## 10. Review resolution (REVIEW-M5A-CONTRACT-20261218)
+## 10. Review resolutions (REVIEW-M5A-CONTRACT-20261218 and REVIEW2-M5A-CONTRACT-20261218)
 
 Table-free mapping of review finding IDs to fixes in this revision (companion
 `m5-hub-federation.md` updated where noted):
@@ -374,8 +458,10 @@ Table-free mapping of review finding IDs to fixes in this revision (companion
   selected value; §7 clarified.
 - **P2-2** Join ts window + `(node_key, nonce)` cache in §2; test 3.
 - **P2-3** Atomic invite compare-and-set SQL in §2 and fed §3; test 4.
-- **P2-4** `***` artifact removed; `Authorization` format pinned (field order, quoting,
-  no-space/delimiter).
+- **P2-4** The `***` was a display artifact of text-rendering tools, never present in the
+  file; the real change is the `key_id`→`credential_id` field naming (plus `node_id`→`node_key`,
+  P2-5) and the pinned `Authorization` format (field order, double-quoting, no spaces,
+  delimiter, `session_id` field).
 - **P2-5** `node_id`/`NODE_ID` renamed to `node_key`/`NODE_KEY` in contract; explicit
   DESIGN.md §3.1 distinction note; fed goal 4 updated.
 - **P2-6** State machine adds `enrolling→unreachable` (15min timeout) and
@@ -398,3 +484,42 @@ Table-free mapping of review finding IDs to fixes in this revision (companion
 - **P3-10** Nonce cache atomic conditional insert specified (§2); test 3.
 - **P3-11** "no new listener" rephrased in fed §2 (no new MCP listener; separate Hub federation
   endpoint).
+
+### REVIEW2-M5A-CONTRACT-20261218 resolutions
+
+- **P1-NEW-1** Hub backup-restore `hub_seq` rollback: `hub_seq` is now persisted backup-safe
+  in the Hub's durable store with reservation blocks of 1,000 (block ceiling fsynced before
+  issuing values); every `join`/`hello`/`heartbeat` carries `last_hub_seq` (join proof included);
+  when reported `last_hub_seq` exceeds the Hub counter (e.g. after metadata backup restore), Hub
+  fast-forwards to `max(all reported, persisted) + 1,000` (safety gap), fsyncs before issuing
+  any response including `join_ack`/`hello_ack`, audits `hub_seq_rollback_detected`; node never
+  lowers its persisted `last_hub_seq` and never accepts `hub_seq` ≤ persisted highest; the only
+  explicit session re-trust path is a signed `hello_ack` with strictly higher `hub_seq`; §2
+  (hub_seq, schemas `hello`/`heartbeat`, join proof), §3, fed §3/§4/§6/§9/§10/§11; tests 2, 3,
+  4, 13.
+- **P2-NEW-1** Per-credential `hello` rate limit ≤2/min with supersede hysteresis (N=2):
+  over-quota `hello` ⇒ `E_RATE_LIMITED` (429, `retry_after_s`), does not supersede the active
+  session, sets credential `suspect` flag, audits `hello_rate_limited`/`session_supersede`;
+  node re-hellos after `E_SESSION_UNKNOWN` only with full-jitter reconnect backoff (1s→60s,
+  seeded), never a tight loop; §2, §4, §6; fed §3/§6/§9/§10/§11; tests 7, 14.
+- **P3-NEW-1** `hub_seq` re-enrollment: a new credential for the same `node_key` continues the
+  existing `(hub_id, node_key)` counter (never resets to 1); only the first `join_ack` starts
+  at 1; the join body/proof carries the node's persisted `last_hub_seq` so the Hub
+  fast-forwards before `join_ack`; node retains persisted `last_hub_seq`; §2, test 13.
+- **P3-NEW-2** Node verification wording fixed: signed METHOD/PATH match the sent request;
+  signed STATUS equals the actual HTTP response status code received (§2).
+- **P3-NEW-3** Signed `PROTOCOL_VERSION` check required on every non-hello response (matches
+  negotiated version from `hello_ack`; Hub `1.0` for `join_ack`), in addition to the
+  `hello_ack` body/range check (§2); tests 2.
+- **P3-NEW-4** Redundant `seq:1` removed from the `hello` body schema; `seq` is only in the
+  `Authorization` header (authoritative), consistent with other node→Hub messages (§3).
+- **P3-NEW-5** Identifier formats pinned: `session_id` 32 lower-hex CSPRNG (128-bit),
+  `hub_id`/`credential_id` stable opaque (UUID v4 or 32 lower-hex) (§2).
+- **P3-NEW-6** `/v1/cancel` inconsistency removed: Hub→node cancellation is only the signed
+  `cancel` message in a poll response; there is no node-callable `/v1/cancel` endpoint and
+  no `/v1/cancel` in the signed-response list (§1, §2, §3).
+- **P3-NEW-7** The `***` claim was a display artifact, never file content; §10 P2-4 corrected
+  to describe the real `key_id`→`credential_id` naming and pinned header format.
+- **P3-NEW-8** Rotation overlap dual-poll resolved: node uses the new credential for new
+  polls/requests and drains the old; at most one concurrent in-flight poll total across active
+  credentials (Hub still ≤1 per credential); §6, test 5; fed §3.

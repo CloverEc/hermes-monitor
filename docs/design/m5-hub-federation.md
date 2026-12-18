@@ -6,7 +6,7 @@ connection, no credential issuance, no Tailscale/service changes, no real-host i
 **Date:** 2026-12-18 (JST)
 **Branch:** `docs/m5-hub-design` (worktree `branches/m5d`; PR #35, Draft)
 **Base:** `origin/main` `3518cae0643fa192dbbe58132fdd462bb0f5825f`; design commit `d29f8d1`;
-frozen at `a1f3655` (review amendments applied on top; see contract §10)
+frozen at `a1f3655` (REVIEW and REVIEW2 amendments applied on top; see contract §10)
 **Normative wire/limits companion:** [`m5-contract.md`](m5-contract.md) — message schemas, auth
 header, error codes, state machine, provisional numbers, contract test list. If this document and
 the contract disagree, the contract is normative for wire format and numeric limits.
@@ -49,7 +49,7 @@ the contract disagree, the contract is normative for wire format and numeric lim
 1. **ONE Hub** (ThinkPad/Omarchy Linux primary; alternate) fronts its read-only data through the **existing FleetWatch MCP** — no additional MCP servers/entries. The common **read-only** `hub_*` tool family on that MCP (also CLI) enforces per-consumer scopes (consumer token/scopes: which nodes/boards/profiles, summary vs detail).
 2. Mac and Contabo run **Node plugin/bridge only** (no Hub role); ThinkPad itself is also a Node (separate install-unit identity; may colocate Hub + Node). Every Hermes may read allowed Hub info through the one common `hub_*` surface, never wider than the node-local allowlist.
 3. **Node→Hub outbound HTTPS only** (HTTP/1.1 long-poll + POST initial transport). No listening ports opened by FleetWatch on nodes; no SSH key distribution. Tailscale private network is network perimeter, **not trusted as sole authentication**.
-4. **App-level auth:** Ed25519 request signing (method, path, ts, nonce, sha256(body), node_key, credential_id, session_id, seq — see contract) and Hub Ed25519 signatures on every Hub→node response/message (Hub key fingerprint pinned at join, monotonic `hub_seq`, signed negotiated protocol version). `cryptography` is an **optional extra `federation`**; core and M4 plugin core path stay stdlib-only with lazy import. Absent library ⇒ federation disabled + clear doctor message; Hermes never affected.
+4. **App-level auth:** Ed25519 request signing (method, path, ts, nonce, sha256(body), node_key, credential_id, session_id, seq — see contract) and Hub Ed25519 signatures on every Hub→node response/message (Hub key fingerprint pinned at join, monotonic backup-safe `hub_seq` with node-reported `last_hub_seq` rollback detection/fast-forward, signed negotiated protocol version). `cryptography` is an **optional extra `federation`**; core and M4 plugin core path stay stdlib-only with lazy import. Absent library ⇒ federation disabled + clear doctor message; Hermes never affected.
 5. **Invites** single-use, short-lived, bound to `node_key` (FM-39) and Hub public-key fingerprint; stored hashed at Hub; revocation list; replay protection; `node_key` collision fail-closed (reject enrollment, no merge).
 6. **Allowlist empty by default, explicit allow only.** Node reports Kanban/agent **SUMMARY**; task details/comments/events, session lists, conversation history+search, and `session_relations` (delegation graph) are **ON-DEMAND**, paged, redacted at node, budgeted. Hub never stores full-text history (summary snapshots only, bounded TTL). Consumer scopes only narrow, never widen, the node allowlist.
 7. Honest partition semantics: unreachable/stale is distinct from stopped worker and from empty; no fabrication.
@@ -150,6 +150,9 @@ the contract disagree, the contract is normative for wire format and numeric lim
 - **Rotation:** per credential `credential_id`, public key, `not_before`, `not_after`,
   `rotated_from`, status. 90-day cadence with 24h overlap; new key signed by old key or owner
   initiated/approved at Hub; old credential becomes `superseded` and stops at overlap end.
+  During overlap the node uses the new credential for new polls/requests and drains the old,
+  keeping at most one concurrent in-flight poll total across active credentials (contract §6;
+  no double-delivery; Hub still enforces ≤1 per credential).
 - **Revocation:** Hub list entries `revocation_id`, `target_kind` (credential/node/node_scope),
   `target_id`, `revoked_at`, `reason_code`, `revoked_by`, monotonic `revocation_epoch`.
   Enforced immediately on next request at Hub; node receives coded `E_REVOKED`/auth failure and
@@ -227,7 +230,12 @@ the contract disagree, the contract is normative for wire format and numeric lim
   by the node credential key, and every Hub→node response/message (`join_ack`, `hello_ack`,
   `heartbeat_ack`, `snapshot_ack`, `request`, `cancel`, `revocation_notice`, errors, idle 204)
   is signed by the Hub Ed25519 key over the canonical string in contract §2, with monotonic
-  `hub_seq` replay protection and the negotiated `protocol_version` signed. End-to-end auth
+  `hub_seq` replay protection and the negotiated `protocol_version` signed. `hub_seq` is
+  persisted backup-safe in reservation blocks of 1,000 (block ceiling written/fsynced before
+  use); `hello`/`heartbeat` report `last_hub_seq`, and after a Hub metadata backup restore the
+  Hub fast-forwards beyond max reported `last_hub_seq` + 1,000 before issuing any response
+  (contract §2); nodes never accept a lower `hub_seq` (only a signed `hello_ack` with strictly
+  higher `hub_seq` re-trusts). End-to-end auth
   therefore holds even if the transport terminator (Tailscale Serve) misbehaves: it may drop
   or block traffic, but cannot forge or tamper messages or downgrade the negotiated version.
 
@@ -275,10 +283,14 @@ the contract disagree, the contract is normative for wire format and numeric lim
   (unused/used/revoked/expired), `used_at`, bound `node_key`/`home_rel`, bound Hub fingerprint,
   `minted_credential_id?`. **Credential:** `credential_id`, node scope, `public_key`, `algo`,
   `created_at`, `not_before`, `not_after?`, `rotated_from?`, `state`
-  (active/superseded/revoked). **Revocation list:** metadata as §3. **Audit event:** `event_id`,
-  `ts`, `actor`, `event` (invite_created/used/join/rotation/revocation/auth_fail/policy_denied),
+  (active/superseded/revoked), `suspect?` (set on per-credential `hello`/supersede flood;
+  cleared only by owner action). **Revocation list:** metadata as §3. **Audit event:** `event_id`,
+  `ts`, `actor`, `event` (invite_created/used/join/rotation/revocation/auth_fail/policy_denied/
+  session_supersede/hello_rate_limited/hub_seq_rollback_detected),
   node scope, `request_id?`, `code`, `peer_tailnet_hint?`; metadata-only, 30d retention; no
-  bodies/tokens/keys/PEM. **Snapshot store:** per node scope `revision`, `received_at`,
+  bodies/tokens/keys/PEM. Hub `hub_seq` counters are kept per `(hub_id, node_key)` in the
+  durable Hub store in reservation blocks of 1,000, block ceiling fsynced before use
+  (contract §2). **Snapshot store:** per node scope `revision`, `received_at`,
   `read_at`, redacted summary sections, `state`, `last_good_at`; TTL 24h. No full-text/history
   table.
 - **Paths (future; owner approves):** Hub data dir e.g. `~/.local/share/fleetwatch-hub/`
@@ -359,6 +371,14 @@ hermes fleetwatch doctor [--json]                   # includes federation-disabl
 - **Node offline / partition / follower:** Hub shows stale/unreachable + `last_good_at`/age,
   never `empty` or stopped without positive evidence; follower serves only leader cached
   snapshot (`stale`/`E_PARTIAL_NODE`) else `unreachable`, no fabricated rows.
+- **Hub backup restore / `hub_seq` rollback:** nodes report `last_hub_seq` in `hello`/`heartbeat`;
+  Hub fast-forwards persisted counter to `max(reported, persisted)+1,000` and fsyncs before
+  responding; nodes never accept a lower `hub_seq` and re-trust only via signed `hello_ack`
+  with strictly higher `hub_seq`; audited `hub_seq_rollback_detected` (contract §2, tests 3/13).
+- **Hello supersede flood / stolen credential:** per-credential `hello` ≤2/min (N=2);
+  over-quota ⇒ `E_RATE_LIMITED` (429), active session untouched, credential `suspect` flag +
+  audit; node re-hellos on `E_SESSION_UNKNOWN` only with full-jitter reconnect backoff
+  (contract §2 §6, test 14).
 - **Malicious Hub request / replay / stolen invite / protocol / clock / oversized:** node
   rejects unknown/out-of-policy with coded error, no shell/path/writes; Hub cannot widen
   policy; nonce/ts/seq/signature/invite checks audited; protocol mismatch ⇒ `incompatible`;
@@ -384,7 +404,8 @@ the phase scope; no network/tailnet in CI.
   replay protection; rotation/revocation APIs; bounded backoff; identity storage 0600; audit
   metadata; doctor message when federation extra absent. **Precondition:** v0.23.6/v1.0.2
   schema fixtures (sessions 34/35, Kanban `scheduled_until`) green.
-- Acceptance: contract test list in `m5-contract.md` §9 passes (invite single-use/15m/advisory
+- Acceptance: contract test list in `m5-contract.md` §9 passes (including hub_seq
+  backup-restore rollback recovery and hello-flood/supersede limits; invite single-use/15m/advisory
   binding/hash only; collision fail-closed; replay rejected; rotation overlap 24h; revocation
   immediate at Hub and ≤one poll at node; no node FleetWatch listener; no Hermes writes; outage
   fail-open; synthetic keys only; loopback/fake clocks; golden tests prove 18 tools and single
@@ -440,7 +461,7 @@ the phase scope; no network/tailnet in CI.
 1. **Hub host/topology:** DECISION — one Hub, ThinkPad/Omarchy Linux primary (alternate allowed), single Hub no HA; data dir default `~/.local/share/fleetwatch-hub/` 0700; disk cap/backup default residual (below). Rationale: owner decision 1; minimal ops.
 2. **Tailscale setup/features:** DECISION — Tailscale private network assumed; tagged `tag:fleetwatch-hub`/`tag:fleetwatch-node`; grants syntax with `tagOwners` + `ip: tcp:443`, policy tests, no allow-all default; no SSH keys; no Serve identity headers (unpopulated for tags); `tailscale whois --json` audit only; Serve binds Hub backend `127.0.0.1` (or direct TLS tailnet IP); Funnel denied/never used and explicitly verified; CT publication acknowledged; MagicDNS/HTTPS + non-sensitive name need owner approval.
 3. **Transport/dependency:** DECISION — outbound HTTPS HTTP/1.1 long-poll + POST; stdlib core; no WebSocket/HTTP2 in M5; provisional timeouts/sizes in contract §6 pending real-host approval; Serve long-poll UNVERIFIED with acceptance test. Rationale: node outbound-only, minimal install.
-4. **Credential scheme:** DECISION — Ed25519 app-layer request signing with `cryptography` as optional extra `federation` (lazy import; absent ⇒ federation disabled/doctor message); Hub Ed25519 signing of all Hub→node responses with Hub key pinned at join and monotonic `hub_seq`; session-scoped `seq` with session_id in every request header and fresh session per reconnect; HMAC-SHA256 rejected/fallback only (secret-at-Hub and distribution drawbacks); rotation 90d, 24h overlap; nonce cache 10m, ±120s window, monotonic seq. Rationale: owner decision 3.
+4. **Credential scheme:** DECISION — Ed25519 app-layer request signing with `cryptography` as optional extra `federation` (lazy import; absent ⇒ federation disabled/doctor message); Hub Ed25519 signing of all Hub→node responses with Hub key pinned at join and monotonic backup-safe `hub_seq` (reservation blocks of 1,000; node-reported `last_hub_seq` triggers fast-forward to max reported + 1,000 before any response; node never accepts lower, re-trusts only via signed `hello_ack` with higher seq; re-enrollment continues counter); session-scoped `seq` with session_id in every request header and fresh session per reconnect; HMAC-SHA256 rejected/fallback only (secret-at-Hub and distribution drawbacks); rotation 90d, 24h overlap (new credential used, at most one concurrent poll total); nonce cache 10m, ±120s window, monotonic seq. Rationale: owner decision 3.
 5. **Enrollment policy:** DECISION — invites single-use, 15m TTL, stored hashed, bound to `node_key` + Hub fingerprint; replay protection; collisions fail-closed (reject/no merge); re-enrollment requires new invite; metadata-only audit; manual approval default residual below. Rationale: owner decision 4.
 6. **Local allowlist scope:** DECISION — empty default; explicit allow only; snapshot = Kanban/agent summary only; task detail/comments/events, session list/messages/search, `session_relations` (delegation graph) on-demand only; redacted at node; budgets/page caps in contract §6; per-node values set by owner at install (residual below).
 7. **Hub persistence/read surface:** DECISION — no full-text history; summary snapshots only ≤24h TTL; audit metadata 30d; no on-demand response cache; read surface = existing MCP `hub_*` tools + CLI; ThinkPad also Node as separate unit. Rationale: owner decisions 1, 5.
@@ -450,12 +471,12 @@ the phase scope; no network/tailnet in CI.
 11. **Partition UX:** DECISION — connected/stale (>90s)/unreachable (>180s)/revoked/incompatible via contract state machine; always `last_good_at`/age; never empty/stopped without evidence; alerts/notifications not in M5.
 12. **Version support matrix:** DECISION — protocol major/minor negotiation via `hello.protocol_versions:[min,max]` and single signed `hello_ack.protocol_version` (no downgrade below node min); no common ⇒ `E_PROTOCOL_UNSUPPORTED`; additive-only within v1; breaking requires major + owner approval; Hermes v0.23.6 vs v1.0.2 rows in §8; Contabo runtime UNVERIFIED until host check.
 13. **Fetch-to-Hermes path:** DECISION — one common read-only `hub_*` surface on existing FleetWatch MCP (plus CLI), consumer token/scopes narrow-only to nodes/boards/profiles and summary/detail; per-consumer gates preserved and intersected with node allowlist. Rationale: owner decisions 1, 5.
-14. **Fail-open budgets:** DECISION — provisional values in contract §6: queue ≤64 pending requests/TTL 20s, snapshot ≤64 KiB, page ≤256 KiB/≤200 items, poll 25s, heartbeat 30s, backoff 1s→60s full jitter, auth backoff 5min, rate 30/min/consumer, max nodes 16; validated in synthetic loopback with fake clocks; real-host values need owner approval at install. Rationale: owner decision 7.
+14. **Fail-open budgets:** DECISION — provisional values in contract §6: queue ≤64 pending requests/TTL 20s, snapshot ≤64 KiB, page ≤256 KiB/≤200 items, poll 25s, heartbeat 30s, backoff 1s→60s full jitter, auth backoff 5min, rate 30/min/consumer, per-credential hello/supersede ≤2/min (N=2; over-quota sets credential `suspect`), max nodes 16; validated in synthetic loopback with fake clocks; real-host values need owner approval at install. Rationale: owner decision 7.
 
 ### 11.2 Residual owner questions (essential only; each has a recommended default)
 
 1. **R1 — Tailscale admin changes:** approve MagicDNS + HTTPS certs, canonical grants/`tagOwners` + policy tests, Funnel verification, non-sensitive Hub name. *Default: approve all; Serve on 127.0.0.1; `tailscale funnel status` empty; no Funnel.*
-2. **R2 — Hub backup/disk cap:** exact data dir, disk cap, backup retention. *Default: `~/.local/share/fleetwatch-hub/`, 512 MiB cap, daily metadata backup 7 days.*
+2. **R2 — Hub backup/disk cap:** exact data dir, disk cap, backup retention. *Default: `~/.local/share/fleetwatch-hub/`, 512 MiB cap, daily metadata backup 7 days; Hub store includes backup-safe `hub_seq` counters (reservation blocks + node-reported rollback fast-forward, contract §2), so a restore self-heals without re-enrollment.*
 3. **R3 — Initial allowlists/scopes:** which boards/profiles each node exports and which consumers see which nodes/boards/profiles (summary vs detail). *Default: empty export until owner names them; one consumer per Hermes profile, summary-only.*
 4. **R4 — Join approval policy:** auto-accept valid bound invite vs manual per-join approval. *Default: manual approval at Hub for M5d/first install; revisit after validation.*
 5. **R5 — Real-host validation window:** approve read-only Contabo v1.0.2 checks (schema 35, Tailscale/DERP, Python/`cryptography`) and the 25s Serve long-poll test. *Default: run M5d/M8 checklist, no writes/installs, record results first.*
