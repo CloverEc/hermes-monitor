@@ -7,6 +7,12 @@ The native Hermes plugin directory must be self-contained: Hermes installs the
 hand; ``--check`` is the parity gate used by tests and CI and fails on any drifted,
 missing or extra file.
 
+The top-level ``federation/`` package is intentionally NOT vendored: M5 federation is a
+manual-start hub/node surface that depends on the optional ``cryptography`` extra, while
+the native plugin must stay a stdlib-only package (the plugin entrypoint never imports
+federation).  Excluding the whole directory here keeps the vendored tree at its pre-M5
+file set and prevents the optional dependency from leaking into the plugin path.
+
 Usage:
     python scripts/vendor_plugin.py            # regenerate plugin/hermes_fleetwatch
     python scripts/vendor_plugin.py --check    # compare only; exit 1 when drifted
@@ -24,12 +30,16 @@ SOURCE = REPO_ROOT / "src" / "hermes_fleetwatch"
 DEST = REPO_ROOT / "plugin" / "hermes_fleetwatch"
 
 IGNORED_NAMES = ("__pycache__", "*.pyc", "*.pyo", ".DS_Store")
+#: Top-level source directories excluded from the stdlib-only plugin vendor copy.
+EXCLUDED_TOP_LEVEL = frozenset({"federation"})
 
 
 def _ignore(_directory: str, names: list[str]) -> set[str]:
     ignored: set[str] = set()
     for name in names:
         if name == "__pycache__" or name.endswith((".pyc", ".pyo")) or name == ".DS_Store":
+            ignored.add(name)
+        if name in EXCLUDED_TOP_LEVEL:
             ignored.add(name)
     return ignored
 
@@ -44,6 +54,8 @@ def _tree(root: Path) -> dict[str, Path]:
             continue
         rel = path.relative_to(root)
         if any(part == "__pycache__" for part in rel.parts):
+            continue
+        if rel.parts and rel.parts[0] in EXCLUDED_TOP_LEVEL:
             continue
         if path.suffix in {".pyc", ".pyo"} or path.name == ".DS_Store":
             continue
