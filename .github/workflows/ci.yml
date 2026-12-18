@@ -120,21 +120,25 @@ jobs:
           import xml.etree.ElementTree as ET
 
           root = ET.parse("federation-junit.xml").getroot()
-          suite = root.find("testsuite") if root.tag == "testsuites" else root
-          tests = int(suite.attrib["tests"])
-          skipped = int(suite.attrib["skipped"])
-          failures = int(suite.attrib["failures"])
-          errors = int(suite.attrib["errors"])
-          print(
-              f"federation tests: {tests}, skipped: {skipped}, "
-              f"failures: {failures}, errors: {errors}"
-          )
+          # Count only federation test modules: a module-level skip of an unrelated file
+          # (e.g. an HTTP-transport sweep without the mcp SDK) is reported by pytest even
+          # under -m federation, but it is not a federation test.
+          cases = [
+              c for c in root.iter("testcase") if "test_federation" in c.attrib.get("classname", "")
+          ]
+          skipped = [c.attrib["name"] for c in cases if c.find("skipped") is not None]
+          failed = [
+              c.attrib["name"]
+              for c in cases
+              if c.find("failure") is not None or c.find("error") is not None
+          ]
+          print(f"federation tests: {len(cases)}, skipped: {len(skipped)}, failed: {len(failed)}")
           if skipped:
-              raise SystemExit(f"federation selection must not skip any tests: {skipped}")
-          if failures or errors:
-              raise SystemExit(f"federation selection failed: {failures} failures, {errors} errors")
-          if tests < 18:
-              raise SystemExit(f"expected >= 18 federation tests, ran {tests}")
+              raise SystemExit(f"federation tests must not be skipped: {skipped}")
+          if failed:
+              raise SystemExit(f"federation tests failed: {failed}")
+          if len(cases) < 18:
+              raise SystemExit(f"expected >= 18 federation tests, ran {len(cases)}")
           PY
 
   mcp:
