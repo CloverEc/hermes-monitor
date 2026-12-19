@@ -10,6 +10,12 @@ real-host values need owner approval at install**.
 statement. Any change after this freeze requires a REVIEW pass and a contract version bump
 before M5b may adopt it.
 
+> **Additive extension pointer (not part of frozen v1.0 text):** the proposed contract
+> v1.1 delta is `docs/design/m5-contract-v1.1-delta.md` (status: proposal pending
+> `REVIEW-M5C-CONTRACT-20261219`, not frozen). It extends this v1.0 text additively for
+> sessions/consumers negotiated at `1.1`; v1.0 remains authoritative and unchanged for
+> `1.0` sessions. No v1.0 section is edited, relaxed, or removed by that delta.
+
 ## 1. Transport and endpoints
 
 - Base: `https://<hub-fqdn>/v1` (Tailscale Serve terminates TLS and forwards to Hub on
