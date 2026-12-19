@@ -113,6 +113,41 @@ The demo ends with `E_ALLOWLIST_DENIED` for the on-demand `task_detail` response
 the default export allowlist is empty (default deny); add explicit `export.kinds` in the
 config to exercise allowed detail kinds.
 
+## M5c slice 5: Hub serve, MCP bridge, restored hub_seq, unit templates
+
+Added as narrow, explicit, synthetic-loopback surfaces (still manual-start only):
+
+- **Hub serve (`hermes-fleetwatch federation serve --config PATH`, alias `hub`)** – one
+  foreground HTTPS listener with mandatory mutual TLS. It requires explicit absolute
+  paths in config for `hub.key_file` (mode 0600 JSON `{"seed": "<64 lowercase hex>"}`),
+  `hub.tls_cert_file`, `hub.tls_key_file`, `hub.tls_client_ca_file`, and
+  `consumer.auth_file`, plus `hub.consumers.<consumer_id>` scope definitions
+  (`nodes`, `boards`, `profiles`, `kinds`, `max_detail`, optional `rate_limit_per_min`).
+  Bind defaults to loopback `127.0.0.1`; a non-loopback `listen_host` is refused unless
+  `--allow-non-loopback` is passed. There is no plain-HTTP or client-cert-optional mode.
+  Node protocol routes are delegated unchanged to `HubCore.handle`.
+- **Local consumer bridge endpoint (`POST /v1/consumer/query`)** – authenticated by the
+  mode-0600 consumer bearer token plus the mutual-TLS client certificate, and pin-checked
+  by the `X-FleetWatch-Hub-Fingerprint` response header. This is a local synthetic bridge
+  surface, NOT part of the frozen node↔Hub wire contract. It returns one ordinary M5c
+  envelope; invalid/revoked tokens get an HTTP 401 coded refusal.
+- **MCP bridge** – `hermes-fleetwatch-mcp --consumer-config PATH` now builds an HTTP
+  `hub_query` provider. Explicit `--consumer-tls-ca`, `--consumer-tls-cert`,
+  `--consumer-tls-key`, and optional `--consumer-timeout-s` supply the client mTLS
+  material (no implicit paths/env discovery). Missing/invalid TLS material fails every
+  `node_key` call closed with `E_AUTH_CONFIG_INVALID`; an unreachable Hub yields
+  `unreachable` (`E_TRANSPORT_UNAVAILABLE`, `value:null`), never `empty` and never a
+  local read. The 18-tool inventory and local calls without `node_key` are unchanged.
+- **`hub_seq` persistence/restore** – the Hub persists its identity (`hub_id` and signing
+  key fingerprint) in SQLite metadata. Restart with the same store restores the same
+  `hub_id` and keeps per-node counters monotonic; a mismatched explicit `hub_id` or a
+  different keypair against existing state is refused (`ConfigError`) instead of silently
+  resetting counters.
+- **Service-unit templates (text only)** – `hermes-fleetwatch federation template
+  --config ABS_PATH --format launchd|systemd` renders a launchd plist or systemd user
+  unit to stdout. Nothing is installed, no file is written, and no service command is
+  ever executed.
+
 ## Explicitly NOT done in M5b (M5c scope)
 
 - **No real connection.** No HTTP/HTTPS/TLS transport, no DNS discovery, no remote Hub

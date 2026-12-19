@@ -140,6 +140,10 @@ CREATE TABLE IF NOT EXISTS cursor_replay (
     expires_at INTEGER NOT NULL,
     PRIMARY KEY (cid, jti)
 );
+CREATE TABLE IF NOT EXISTS hub_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
 """
 
 _PENDING_META_KEYS = {
@@ -436,6 +440,20 @@ class HubStore:
     def nonce_count(self) -> int:
         with self._lock:
             return int(self._conn.execute("SELECT COUNT(*) FROM nonces").fetchone()[0])
+
+    # -- persisted Hub identity (hub_seq namespace restore) --------------
+    def meta_get(self, key: str) -> str | None:
+        with self._lock:
+            row = self._conn.execute("SELECT value FROM hub_meta WHERE key=?", (key,)).fetchone()
+            return str(row["value"]) if row is not None else None
+
+    def meta_set(self, key: str, value: str) -> None:
+        with self._tx() as conn:
+            conn.execute(
+                "INSERT INTO hub_meta(key, value) VALUES (?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (key, value),
+            )
 
     # -- hub_seq counters ------------------------------------------------
     def counter_get(self, hub_id: str, node_key: str) -> tuple[int, int]:
