@@ -1,6 +1,6 @@
 # M5 Federation Wire Contract v1.1 Delta (M5c)
 
-Status: **v1.1 frozen pending owner ack** (docs only; owner-approved direction, Plan A;
+Status: **v1.1 frozen; owner ack received 2026-12-19** (docs only; owner-approved direction, Plan A;
 independent review `REVIEW-M5C-CONTRACT-20261219` completed with all eight required
 changes applied — see §14).
 Date: 2026-12-19 (JST).
@@ -1275,14 +1275,14 @@ to complete §11 before declaring v1.1 adopted.
 
 ## 14. Review status and freeze rule
 
-Status: **v1.1 frozen pending owner ack**. Independent review
+Status: **v1.1 frozen; owner ack received 2026-12-19** (Plan A, docs stacked on PR #35). Independent review
 `REVIEW-M5C-CONTRACT-20261219` returned APPROVE_WITH_CHANGES with eight required textual
 changes; all eight (RC-1..RC-8) are applied in this revision, with new numeric caps
 recorded as proposed defaults and mirrored in the §11 conformance checklist. The text is
 frozen as v1.1 pending owner acknowledgement (`owner ack`); it becomes fully adopted
 only on that ack, per the v1.0 freeze rule, and any further textual change requires a
-new review pass. Until owner ack, M5c/M5b implementations must still not treat these
-sections as approved contract; no real-host, credential, network or MCP access is
+new review pass. Owner ack is recorded: implementations may treat these sections as the approved contract.
+No real-host, credential, network or MCP access is
 authorised. The v1.0 contract remains frozen and in force unchanged. The only edit to
 the frozen v1.0 file remains the additive pointer note. Reviewers should verify:
 additive-only relation to v1.0 (§3), exact JSON fields/caps/paging (§5), state matrix
