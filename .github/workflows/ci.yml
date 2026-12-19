@@ -116,8 +116,8 @@ jobs:
               if "::" in line
           ]
           print(f"collected federation tests: {len(ids)}")
-          if len(ids) < 59:
-              raise SystemExit(f"expected >= 59 federation tests, collected {len(ids)}")
+          if len(ids) < 62:
+              raise SystemExit(f"expected >= 62 federation tests, collected {len(ids)}")
           PY
       - name: pytest (federation marker only, no skips allowed)
         run: |
@@ -146,8 +146,8 @@ jobs:
               raise SystemExit(f"federation tests must not be skipped: {skipped}")
           if failed:
               raise SystemExit(f"federation tests failed: {failed}")
-          if len(cases) < 59:
-              raise SystemExit(f"expected >= 59 federation tests, ran {len(cases)}")
+          if len(cases) < 62:
+              raise SystemExit(f"expected >= 62 federation tests, ran {len(cases)}")
           PY
 
   mcp:
