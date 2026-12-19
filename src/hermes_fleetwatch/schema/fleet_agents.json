@@ -78,6 +78,13 @@
    "cursor": {
     "type": "string",
     "description": "Opaque next_cursor from a previous page of the same query."
+   },
+   "node_key": {
+    "type": [
+     "string",
+     "null"
+    ],
+    "description": "Federated node_key of a joined node. When set, the read is fetched on demand through the Hub query surface; omitted keeps the local read unchanged."
    }
   },
   "required": [],

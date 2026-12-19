@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any, Final
 
 from .errors import FederationError
-from .limits import PAGE_MAX_ITEMS
+from .limits import PAGE_MAX_ITEMS, VALID_PROTOCOL_VERSIONS
 
 NODE_TO_HUB_TYPES: Final = frozenset(
     {"join", "hello", "heartbeat", "snapshot", "snapshot_delta", "response", "error"}
@@ -24,7 +24,7 @@ HUB_TO_NODE_TYPES: Final = frozenset(
 )
 ALL_TYPES: Final = NODE_TO_HUB_TYPES | HUB_TO_NODE_TYPES
 
-REQUEST_KINDS: Final = frozenset(
+V10_REQUEST_KINDS: Final = frozenset(
     {
         "task_detail",
         "task_comments",
@@ -35,8 +35,68 @@ REQUEST_KINDS: Final = frozenset(
         "session_relations",
     }
 )
+V11_REQUEST_KINDS: Final = frozenset(
+    {
+        "boards_list",
+        "tasks_list",
+        "agents_list",
+        "workers_list",
+        "task_summary",
+        "agent_summary",
+        "session_detail",
+    }
+)
+REQUEST_KINDS: Final = V10_REQUEST_KINDS | V11_REQUEST_KINDS
+#: v1.1 kinds that page under a consumer `fwq2` continuation token.
+V11_LISTING_KINDS: Final = frozenset({"boards_list", "tasks_list", "agents_list", "workers_list"})
 
-RESPONSE_STATES: Final = frozenset({"ok", "stale", "unreachable", "empty", "unknown"})
+RESPONSE_STATES: Final = frozenset({"ok", "stale", "unreachable", "empty", "unknown", "stopped"})
+V10_RESPONSE_STATES: Final = frozenset({"ok", "stale", "unreachable", "empty", "unknown"})
+
+
+def protocol_range(value: Any, field: str = "protocol_versions") -> tuple[str, str]:
+    """Validate a contiguous v1.0-wire ``[min, max]`` version range."""
+    if not (isinstance(value, list) and len(value) == 2 and all(isinstance(v, str) for v in value)):
+        raise FederationError("E_SCHEMA_MISMATCH", f"{field} must be [min, max]")
+    low, high = value[0], value[1]
+    if low not in VALID_PROTOCOL_VERSIONS or high not in VALID_PROTOCOL_VERSIONS:
+        raise FederationError("E_SCHEMA_MISMATCH", f"{field} contains an unknown version")
+    if VALID_PROTOCOL_VERSIONS.index(low) > VALID_PROTOCOL_VERSIONS.index(high):
+        raise FederationError("E_SCHEMA_MISMATCH", f"{field} must be ascending")
+    return low, high
+
+
+def highest_common(peer_range: tuple[str, str], local_range: tuple[str, str]) -> str | None:
+    """Highest protocol version present in both contiguous ranges."""
+    peer = set(
+        VALID_PROTOCOL_VERSIONS[
+            VALID_PROTOCOL_VERSIONS.index(peer_range[0]) : VALID_PROTOCOL_VERSIONS.index(
+                peer_range[1]
+            )
+            + 1
+        ]
+    )
+    local = set(
+        VALID_PROTOCOL_VERSIONS[
+            VALID_PROTOCOL_VERSIONS.index(local_range[0]) : VALID_PROTOCOL_VERSIONS.index(
+                local_range[1]
+            )
+            + 1
+        ]
+    )
+    common = peer & local
+    if not common:
+        return None
+    return max(common, key=VALID_PROTOCOL_VERSIONS.index)
+
+
+def kinds_for_version(version: str) -> frozenset[str]:
+    return V10_REQUEST_KINDS if version == "1.0" else REQUEST_KINDS
+
+
+def states_for_version(version: str) -> frozenset[str]:
+    return V10_RESPONSE_STATES if version == "1.0" else RESPONSE_STATES
+
 
 _REQUIRED: Final[dict[str, tuple[str, ...]]] = {
     "join": (
@@ -188,13 +248,22 @@ def validate_message(obj: Any, *, direction: str | None = None) -> dict[str, Any
                 "E_SCHEMA_MISMATCH", "snapshot_delta.removed must be a list of strings"
             )
     if mtype == "hello":
-        versions = obj.get("protocol_versions")
-        if not (
-            isinstance(versions, list)
-            and len(versions) == 2
-            and all(isinstance(v, str) for v in versions)
+        protocol_range(obj.get("protocol_versions"), "hello.protocol_versions")
+    if mtype == "join" and "protocol_versions" in obj:
+        protocol_range(obj.get("protocol_versions"), "join.protocol_versions")
+    if mtype == "response":
+        worker_state = obj.get("worker_state")
+        if worker_state is not None and worker_state not in (
+            "active_claim",
+            "stopped",
+            "unknown",
+            "unavailable",
         ):
-            raise FederationError("E_SCHEMA_MISMATCH", "hello.protocol_versions must be [min, max]")
+            raise FederationError("E_SCHEMA_MISMATCH", "unknown worker_state")
+        if obj.get("state") == "stopped" or worker_state == "stopped":
+            evidence = obj.get("stop_evidence")
+            if not isinstance(evidence, dict) or not evidence:
+                raise FederationError("E_SCHEMA_MISMATCH", "stopped requires durable stop_evidence")
     return obj
 
 

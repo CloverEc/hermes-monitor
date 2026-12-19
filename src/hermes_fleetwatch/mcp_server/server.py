@@ -131,6 +131,7 @@ def build_server(
     host: str | None = None,
     port: int | None = None,
     tmp_root: Path | None = None,
+    hub_query: Any = None,
 ) -> FastMCP:
     """Construct (but do not start) the MCP server with every published tool bound to ``cfg``."""
     http = cfg.http
@@ -203,6 +204,7 @@ def build_server(
         since: str | None = None,
         until: str | None = None,
         include_archived: bool = False,
+        node_key: str | None = None,
     ) -> dict[str, Any]:
         return tool_impl.sessions_list_document(
             cfg,
@@ -214,6 +216,8 @@ def build_server(
             since=since,
             until=until,
             include_archived=include_archived,
+            node_key=node_key,
+            hub_query=hub_query,
         )
 
     @server.tool(
@@ -237,6 +241,7 @@ def build_server(
         content_offset: int | None = None,
         content_limit: int | None = None,
         content_token: str | None = None,
+        node_key: str | None = None,
     ) -> dict[str, Any]:
         return tool_impl.session_messages_document(
             cfg,
@@ -255,6 +260,8 @@ def build_server(
             content_offset=content_offset,
             content_limit=content_limit,
             content_token=content_token,
+            node_key=node_key,
+            hub_query=hub_query,
         )
 
     @server.tool(
@@ -276,6 +283,7 @@ def build_server(
         tools: str | None = None,
         max_chars: int | None = None,
         include_inactive: bool = False,
+        node_key: str | None = None,
     ) -> dict[str, Any]:
         return tool_impl.session_search_document(
             cfg,
@@ -292,6 +300,8 @@ def build_server(
             tools=tools,
             max_chars=max_chars,
             include_inactive=include_inactive,
+            node_key=node_key,
+            hub_query=hub_query,
         )
 
     @server.tool(
@@ -299,8 +309,12 @@ def build_server(
         description=documents["fleet_session_relations"]["description"],
         annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False),
     )
-    def fleet_session_relations(profile: str, session: str) -> dict[str, Any]:
-        return tool_impl.session_relations_document(cfg, profile, session)
+    def fleet_session_relations(
+        profile: str, session: str, node_key: str | None = None
+    ) -> dict[str, Any]:
+        return tool_impl.session_relations_document(
+            cfg, profile, session, node_key=node_key, hub_query=hub_query
+        )
 
     @server.tool(
         name="fleet_usage",
@@ -365,6 +379,7 @@ def build_server(
         order: Literal["asc", "desc"] | None = None,
         limit: int | None = None,
         cursor: str | None = None,
+        node_key: str | None = None,
     ) -> dict[str, Any]:
         return tool_impl.agents_document(
             cfg,
@@ -382,6 +397,8 @@ def build_server(
             order=order or "desc",
             limit=limit,
             cursor=cursor,
+            node_key=node_key,
+            hub_query=hub_query,
         )
 
     @server.tool(
@@ -437,8 +454,10 @@ def build_server(
         description=documents["fleet_boards"]["description"],
         annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False),
     )
-    def fleet_boards() -> dict[str, Any]:
-        return tool_impl.kanban_boards_document(cfg, tmp_root=tmp_root)
+    def fleet_boards(node_key: str | None = None) -> dict[str, Any]:
+        return tool_impl.kanban_boards_document(
+            cfg, tmp_root=tmp_root, node_key=node_key, hub_query=hub_query
+        )
 
     @server.tool(
         name="fleet_tasks",
@@ -451,6 +470,8 @@ def build_server(
         assignee: str | None = None,
         limit: int | None = None,
         offset: int = 0,
+        cursor: str | None = None,
+        node_key: str | None = None,
     ) -> dict[str, Any]:
         return tool_impl.kanban_tasks_document(
             cfg,
@@ -459,7 +480,10 @@ def build_server(
             assignee=assignee,
             limit=limit,
             offset=offset,
+            cursor=cursor,
             tmp_root=tmp_root,
+            node_key=node_key,
+            hub_query=hub_query,
         )
 
     @server.tool(
@@ -467,8 +491,10 @@ def build_server(
         description=documents["fleet_task_detail"]["description"],
         annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False),
     )
-    def fleet_task_detail(board: str, task_id: str) -> dict[str, Any]:
-        return tool_impl.kanban_task_detail_document(cfg, board, task_id, tmp_root=tmp_root)
+    def fleet_task_detail(board: str, task_id: str, node_key: str | None = None) -> dict[str, Any]:
+        return tool_impl.kanban_task_detail_document(
+            cfg, board, task_id, tmp_root=tmp_root, node_key=node_key, hub_query=hub_query
+        )
 
     @server.tool(
         name="fleet_task_comments",
@@ -482,6 +508,8 @@ def build_server(
         limit: int | None = None,
         include_body: bool = False,
         offset: int = 0,
+        cursor: str | None = None,
+        node_key: str | None = None,
     ) -> dict[str, Any]:
         return tool_impl.kanban_task_comments_document(
             cfg,
@@ -492,6 +520,9 @@ def build_server(
             include_body=include_body,
             offset=offset,
             tmp_root=tmp_root,
+            node_key=node_key,
+            cursor=cursor,
+            hub_query=hub_query,
         )
 
     @server.tool(
@@ -505,6 +536,8 @@ def build_server(
         since: int | None = None,
         limit: int | None = None,
         offset: int = 0,
+        cursor: str | None = None,
+        node_key: str | None = None,
     ) -> dict[str, Any]:
         return tool_impl.kanban_task_events_document(
             cfg,
@@ -514,6 +547,9 @@ def build_server(
             limit=limit,
             offset=offset,
             tmp_root=tmp_root,
+            node_key=node_key,
+            cursor=cursor,
+            hub_query=hub_query,
         )
 
     @server.tool(
@@ -525,6 +561,7 @@ def build_server(
         board: str | None = None,
         profile: str | None = None,
         limit: int | None = None,
+        node_key: str | None = None,
     ) -> dict[str, Any]:
         return tool_impl.kanban_workers_document(
             cfg,
@@ -532,6 +569,8 @@ def build_server(
             profile=profile,
             limit=limit,
             tmp_root=tmp_root,
+            node_key=node_key,
+            hub_query=hub_query,
         )
 
     @server.tool(
@@ -604,6 +643,15 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
         help="HTTP bind port (default: http.port in config, else 8765)",
     )
     parser.add_argument(
+        "--consumer-config",
+        default=None,
+        metavar="PATH",
+        help=(
+            "explicit absolute path to the dedicated mode-0600 FleetWatch consumer-auth "
+            "file (no env/profile discovery)"
+        ),
+    )
+    parser.add_argument(
         "--auth-env",
         default=None,
         metavar="VAR",
@@ -650,6 +698,24 @@ def main(argv: Sequence[str] | None = None, *, environ: Mapping[str, str] | None
     except ConfigError as exc:
         print(f"hermes-fleetwatch-mcp: config error: {exc}", file=sys.stderr)
         return EXIT_CONFIG
+
+    consumer_auth: Any = None
+    if getattr(args, "consumer_config", None):
+        try:
+            from hermes_fleetwatch.federation.consumer_auth import load_consumer_auth
+            from hermes_fleetwatch.federation.errors import FederationError as _FedError
+        except Exception:
+            print(
+                "hermes-fleetwatch-mcp: E_FEDERATION_DISABLED: federation extra is unavailable",
+                file=sys.stderr,
+            )
+            return EXIT_CONFIG
+        try:
+            consumer_auth = load_consumer_auth(args.consumer_config)
+        except _FedError as exc:
+            # Reason is generic and token-free by construction; never echo the token.
+            print(f"hermes-fleetwatch-mcp: {exc.code}: {exc.reason}", file=sys.stderr)
+            return EXIT_CONFIG
 
     requested = args.transport
     if requested == "http":  # documented alias, DESIGN §6.2
@@ -704,6 +770,12 @@ def main(argv: Sequence[str] | None = None, *, environ: Mapping[str, str] | None
         }
         if plan:
             summary["http"] = plan
+        if consumer_auth is not None:
+            summary["consumer"] = {
+                "configured": True,
+                "consumer_id": consumer_auth.consumer_id,
+                "protocol_versions": list(consumer_auth.protocol_versions),
+            }
         print(json.dumps(summary, indent=2))
         return 0
 
