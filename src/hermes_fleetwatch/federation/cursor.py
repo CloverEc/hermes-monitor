@@ -312,10 +312,16 @@ def load_keyring_file(path: str | Path) -> CursorKeyring:
         st = os.lstat(target)
     except OSError as exc:
         raise ValueError("cursor keyring file is missing or unreadable") from exc
-    if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
         raise ValueError("cursor keyring must be a regular file")
     if st.st_uid != os.geteuid() or stat.S_IMODE(st.st_mode) != 0o600:
         raise ValueError("cursor keyring must be owned by the process user with mode 0600")
+    try:
+        parent = os.lstat(target.parent)
+    except OSError as exc:
+        raise ValueError("cursor keyring file is unreadable") from exc
+    if not stat.S_ISDIR(parent.st_mode) or stat.S_IMODE(parent.st_mode) & 0o022:
+        raise ValueError("cursor keyring parent directory is group- or world-writable")
     if st.st_size > 16 * 1024:
         raise ValueError("cursor keyring file is too large")
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
@@ -359,3 +365,65 @@ def load_keyring_file(path: str | Path) -> CursorKeyring:
     if sum(1 for key in keyring.keys.values() if key.state == "active") > 1:
         raise ValueError("cursor keyring must have at most one active key")
     return keyring
+
+
+def keyring_document(keyring: CursorKeyring) -> dict[str, Any]:
+    """Serializable keyring document; callers decide whether it may leave memory."""
+    return {
+        "version": 1,
+        "keys": [
+            {"kid": key.kid, "key": b64url_encode(key.key), "state": key.state}
+            for key in keyring.keys.values()
+        ],
+    }
+
+
+def save_keyring_file(keyring: CursorKeyring, path: str | Path) -> None:
+    """Atomically persist a cursor keyring with mode 0600 (explicit path only)."""
+    target = Path(path)
+    if not target.is_absolute():
+        raise ValueError("cursor keyring path must be absolute")
+    parent = target.parent
+    try:
+        parent_st = os.lstat(parent)
+    except OSError as exc:
+        raise ValueError("cursor keyring directory is missing or unreadable") from exc
+    if not stat.S_ISDIR(parent_st.st_mode) or stat.S_IMODE(parent_st.st_mode) & 0o022:
+        raise ValueError("cursor keyring parent directory is group- or world-writable")
+    try:
+        existing = os.lstat(target)
+    except FileNotFoundError:
+        existing = None
+    except OSError as exc:
+        raise ValueError("cursor keyring file is unreadable") from exc
+    if existing is not None:
+        if stat.S_ISLNK(existing.st_mode) or not stat.S_ISREG(existing.st_mode):
+            raise ValueError("cursor keyring must be a regular file")
+        if existing.st_uid != os.geteuid() or stat.S_IMODE(existing.st_mode) != 0o600:
+            raise ValueError("cursor keyring must be owned by the process user with mode 0600")
+    raw = json.dumps(keyring_document(keyring), sort_keys=True, separators=(",", ":")).encode(
+        "utf-8"
+    )
+    if len(raw) > 16 * 1024:
+        raise ValueError("cursor keyring file is too large")
+    tmp = parent / f".{target.name}.{secrets.token_hex(8)}.tmp"
+    fd = -1
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "wb") as handle:
+            fd = -1
+            handle.write(raw)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, target)
+        os.chmod(target, 0o600)
+    except OSError as exc:
+        raise ValueError("cursor keyring file could not be written") from exc
+    finally:
+        if fd >= 0:
+            os.close(fd)
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass

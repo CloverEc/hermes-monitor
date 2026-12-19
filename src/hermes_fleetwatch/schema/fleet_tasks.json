@@ -27,6 +27,13 @@
         "minimum": 0,
         "description": "Rows to skip, newest first; continue with next_offset from the previous page."
       },
+      "cursor": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "description": "Opaque federated continuation token (fwq2) returned as next_cursor when node_key is set; omitted on local reads and first pages."
+      },
       "node_key": {
         "type": [
           "string",

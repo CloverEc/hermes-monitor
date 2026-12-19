@@ -7,6 +7,7 @@ profiles implicitly.
 
 from __future__ import annotations
 
+import os
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
@@ -21,9 +22,12 @@ from .limits import (
     PAGE_MAX_ITEMS,
     SNAPSHOT_MAX_BYTES,
     SNAPSHOT_TTL_S,
+    SUPPORTED_PROTOCOL_VERSIONS,
 )
+from .schemas import protocol_range
 
-_ALLOWED_TOP = {"enabled", "hub", "node", "export", "limits", "storage"}
+_ALLOWED_TOP = {"enabled", "consumer", "hub", "node", "export", "limits", "storage"}
+_ALLOWED_CONSUMER = {"auth_file"}
 _ALLOWED_HUB = {
     "id",
     "hub_id",
@@ -38,6 +42,8 @@ _ALLOWED_HUB = {
     "snapshot_ttl_s",
     "audit_retention_days",
     "consumers",
+    "cursor_keyring_file",
+    "protocol_versions",
 }
 _ALLOWED_NODE = {
     "node_key",
@@ -106,6 +112,12 @@ class FederationConfig:
     max_nodes: int = MAX_NODES
     snapshot_ttl_s: int = SNAPSHOT_TTL_S
     audit_retention_days: int = 30
+    consumer_auth_file: str = ""
+    cursor_keyring_file: str = ""
+    protocol_versions: tuple[str, str] = (
+        SUPPORTED_PROTOCOL_VERSIONS[0],
+        SUPPORTED_PROTOCOL_VERSIONS[-1],
+    )
     hub_public_key: str = field(default="", repr=False)
 
     @classmethod
@@ -118,11 +130,13 @@ class FederationConfig:
         else:
             _reject_unknown(root, _ALLOWED_TOP, "$")
             section = root
+        consumer = _mapping(section.get("consumer", {}), "$.federation.consumer")
         hub = _mapping(section.get("hub", {}), "$.federation.hub")
         node = _mapping(section.get("node", {}), "$.federation.node")
         export = _mapping(section.get("export", {}), "$.federation.export")
         limits = _mapping(section.get("limits", {}), "$.federation.limits")
         budgets = _mapping(export.get("budgets", {}), "$.federation.export.budgets")
+        _reject_unknown(consumer, _ALLOWED_CONSUMER, "$.federation.consumer")
         _reject_unknown(hub, _ALLOWED_HUB, "$.federation.hub")
         _reject_unknown(node, _ALLOWED_NODE, "$.federation.node")
         _reject_unknown(export, _ALLOWED_EXPORT, "$.federation.export")
@@ -135,6 +149,17 @@ class FederationConfig:
             value = m.get(key, default)
             if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
                 raise ConfigError(f"{path}.{key} must be a positive integer")
+            return value
+
+        def _abs_path(m: Mapping[str, Any], key: str, path: str) -> str:
+            # Explicit absolute paths only: no ~ expansion, env lookup or relative guess.
+            value = m.get(key)
+            if value is None:
+                return ""
+            if not isinstance(value, str) or not value or not os.path.isabs(value):
+                raise ConfigError(f"{path}.{key} must be an absolute path")
+            if ".." in value.split("/"):
+                raise ConfigError(f"{path}.{key} must not contain '..'")
             return value
 
         hub_id = str(hub.get("id", hub.get("hub_id", "")) or "")
@@ -164,6 +189,21 @@ class FederationConfig:
                 "$.federation.node.hub_url must be https:// "
                 "(plain http is allowed only on 127.0.0.1 test loopback)"
             )
+        consumer_auth_file = _abs_path(consumer, "auth_file", "$.federation.consumer")
+        cursor_keyring_file = _abs_path(hub, "cursor_keyring_file", "$.federation.hub")
+        raw_versions = hub.get("protocol_versions")
+        if raw_versions is None:
+            versions = (
+                SUPPORTED_PROTOCOL_VERSIONS[0],
+                SUPPORTED_PROTOCOL_VERSIONS[-1],
+            )
+        else:
+            try:
+                versions = protocol_range(raw_versions, "protocol_versions")
+            except FederationError as exc:
+                raise ConfigError(
+                    "$.federation.hub.protocol_versions must be [min, max] of known versions"
+                ) from exc
         return cls(
             enabled=bool(section.get("enabled", False)),
             hub_id=hub_id,
@@ -194,6 +234,9 @@ class FederationConfig:
             max_nodes=_int(hub, "max_nodes", MAX_NODES, "$.federation.hub"),
             snapshot_ttl_s=_int(hub, "snapshot_ttl_s", SNAPSHOT_TTL_S, "$.federation.hub"),
             audit_retention_days=_int(hub, "audit_retention_days", 30, "$.federation.hub"),
+            consumer_auth_file=consumer_auth_file,
+            cursor_keyring_file=cursor_keyring_file,
+            protocol_versions=versions,
             hub_public_key="",
         )
 

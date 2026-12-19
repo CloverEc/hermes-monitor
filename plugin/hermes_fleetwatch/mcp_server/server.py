@@ -470,6 +470,7 @@ def build_server(
         assignee: str | None = None,
         limit: int | None = None,
         offset: int = 0,
+        cursor: str | None = None,
         node_key: str | None = None,
     ) -> dict[str, Any]:
         return tool_impl.kanban_tasks_document(
@@ -479,6 +480,7 @@ def build_server(
             assignee=assignee,
             limit=limit,
             offset=offset,
+            cursor=cursor,
             tmp_root=tmp_root,
             node_key=node_key,
             hub_query=hub_query,
@@ -641,6 +643,15 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
         help="HTTP bind port (default: http.port in config, else 8765)",
     )
     parser.add_argument(
+        "--consumer-config",
+        default=None,
+        metavar="PATH",
+        help=(
+            "explicit absolute path to the dedicated mode-0600 FleetWatch consumer-auth "
+            "file (no env/profile discovery)"
+        ),
+    )
+    parser.add_argument(
         "--auth-env",
         default=None,
         metavar="VAR",
@@ -687,6 +698,24 @@ def main(argv: Sequence[str] | None = None, *, environ: Mapping[str, str] | None
     except ConfigError as exc:
         print(f"hermes-fleetwatch-mcp: config error: {exc}", file=sys.stderr)
         return EXIT_CONFIG
+
+    consumer_auth: Any = None
+    if getattr(args, "consumer_config", None):
+        try:
+            from hermes_fleetwatch.federation.consumer_auth import load_consumer_auth
+            from hermes_fleetwatch.federation.errors import FederationError as _FedError
+        except Exception:
+            print(
+                "hermes-fleetwatch-mcp: E_FEDERATION_DISABLED: federation extra is unavailable",
+                file=sys.stderr,
+            )
+            return EXIT_CONFIG
+        try:
+            consumer_auth = load_consumer_auth(args.consumer_config)
+        except _FedError as exc:
+            # Reason is generic and token-free by construction; never echo the token.
+            print(f"hermes-fleetwatch-mcp: {exc.code}: {exc.reason}", file=sys.stderr)
+            return EXIT_CONFIG
 
     requested = args.transport
     if requested == "http":  # documented alias, DESIGN §6.2
@@ -741,6 +770,12 @@ def main(argv: Sequence[str] | None = None, *, environ: Mapping[str, str] | None
         }
         if plan:
             summary["http"] = plan
+        if consumer_auth is not None:
+            summary["consumer"] = {
+                "configured": True,
+                "consumer_id": consumer_auth.consumer_id,
+                "protocol_versions": list(consumer_auth.protocol_versions),
+            }
         print(json.dumps(summary, indent=2))
         return 0
 

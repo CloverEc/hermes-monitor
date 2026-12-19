@@ -21,14 +21,15 @@ from urllib.parse import parse_qs, urlsplit
 
 from . import canonical
 from .clock import Clock, SystemClock
-from .config import FederationConfig
+from .config import ConfigError, FederationConfig
+from .consumer_auth import load_consumer_auth
 from .crypto import (
     KeyPair,
     fingerprint_public_key,
     public_key_bytes,
     verify_signature,
 )
-from .cursor import CursorKeyring
+from .cursor import CursorKeyring, load_keyring_file
 from .cursor import issue_token as issue_cursor_token
 from .cursor import verify_token as verify_cursor_token
 from .errors import FederationError, error_payload
@@ -159,21 +160,49 @@ class HubCore:
         hub_keypair: KeyPair,
         store_path: str | Path | None = None,
         clock: Clock | None = None,
+        hub_id: str | None = None,
         poll_waiter: Callable[[float], None] | None = None,
     ) -> HubCore:
+        """Hub start path: explicit config plus mode-0600 keyring/consumer auth.
+
+        No implicit path discovery is performed: the cursor keyring file must be named
+        explicitly in Hub config, and a configured consumer-auth file is validated once
+        at startup (its token is not retained in the Hub process).
+        """
         cfg.require_enabled()
-        path = store_path or (Path(cfg.state_dir) / "hub.sqlite" if cfg.state_dir else None)
-        if path is None:
-            raise FederationError("E_FEDERATION_DISABLED", "explicit hub.state_dir is required")
+        if not cfg.cursor_keyring_file:
+            raise ConfigError(
+                "$.federation.hub.cursor_keyring_file is required for Hub startup "
+                "(explicit absolute path; no implicit keyring generation)"
+            )
+        try:
+            keyring = load_keyring_file(cfg.cursor_keyring_file)
+        except ValueError as exc:
+            raise ConfigError(f"invalid cursor keyring: {exc}") from exc
+        if cfg.consumer_auth_file:
+            load_consumer_auth(cfg.consumer_auth_file)
+        if store_path is None:
+            if cfg.state_dir:
+                state_dir = Path(cfg.state_dir)
+                if not state_dir.is_dir():
+                    raise ConfigError(
+                        "$.federation.hub.state_dir must be an existing directory "
+                        "(the Hub does not create state directories implicitly)"
+                    )
+                store_path = state_dir / "hub.sqlite3"
+            else:
+                store_path = ":memory:"
         return cls(
             hub_keypair=hub_keypair,
-            store_path=path,
+            store_path=store_path,
             clock=clock,
-            hub_id=cfg.hub_id or None,
+            hub_id=hub_id or cfg.hub_id or None,
             poll_waiter=poll_waiter,
             snapshot_ttl_s=cfg.snapshot_ttl_s,
             max_nodes=cfg.max_nodes,
             invite_ttl_s=cfg.invite_ttl_s,
+            cursor_keyring=keyring,
+            protocol_versions=cfg.protocol_versions,
         )
 
     # -- invites ---------------------------------------------------------
@@ -1654,6 +1683,45 @@ class HubCore:
 
     def consumer_identity(self, token: str) -> str:
         return str(self._consumer_lookup(token)["consumer_id"])
+
+    def consumer_id_for_audit(self, token: str) -> str | None:
+        """Resolve consumer id for audit only; never raises and never reveals the token."""
+        try:
+            token_hash = _sha256_hex(token.encode("utf-8"))
+            consumer = self.store.consumer_get_by_hash(token_hash)
+        except Exception:
+            return None
+        if consumer is None:
+            return None
+        value = consumer.get("consumer_id")
+        return str(value) if isinstance(value, str) else None
+
+    def audit_query(
+        self,
+        *,
+        token: str,
+        node_key: str,
+        kind: str,
+        outcome: str,
+        code: str | None,
+        bytes_count: int,
+    ) -> None:
+        """Audit one Hub query: metadata only (never content bodies or tokens)."""
+        consumer_id = self.consumer_id_for_audit(token)
+        self.store.audit_add(
+            ts=self.now(),
+            hub_id=self.hub_id,
+            event="hub_query",
+            node_key=node_key or None,
+            detail={
+                "consumer_id": consumer_id if consumer_id is not None else "unknown",
+                "node": node_key,
+                "kind": kind,
+                "outcome": outcome,
+                "code": code,
+                "bytes": max(0, int(bytes_count)),
+            },
+        )
 
     def revoke_consumer(self, consumer_id: str, reason: str = "revoked") -> int:
         """Revoke a consumer identity; its requests fail E_CONSUMER_REVOKED immediately."""

@@ -15,7 +15,9 @@ from pathlib import Path
 from typing import Any
 
 from .config import ConfigError, FederationConfig
+from .consumer_auth import ConsumerAuth, load_consumer_auth
 from .crypto import crypto_available, disabled_reason, keypair_from_seed, public_key_b64url
+from .cursor import CursorKeyring, load_keyring_file, save_keyring_file
 from .errors import FederationError
 from .hub import HubCore
 from .node import NodeClient, synthetic_identity
@@ -37,7 +39,9 @@ def add_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None
             "No background service or listener is created."
         ),
     )
-    group = federation.add_subparsers(dest="federation_command", metavar="{status,demo,doctor}")
+    group = federation.add_subparsers(
+        dest="federation_command", metavar="{status,demo,doctor,keyring}"
+    )
     status = group.add_parser(
         "status", help="validate explicit federation config and crypto availability"
     )
@@ -56,6 +60,22 @@ def add_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None
         help="optional JSON config file; validated when given",
     )
     doctor.add_argument("--json", action="store_true", dest="json_output")
+    keyring = group.add_parser(
+        "keyring",
+        help="rotate or revoke keys in the explicit mode-0600 Hub cursor keyring",
+    )
+    keyring_group = keyring.add_subparsers(dest="keyring_command", metavar="{rotate,revoke}")
+    rotate = keyring_group.add_parser(
+        "rotate", help="create a new active key; previous active becomes verify-only"
+    )
+    rotate.add_argument("--config", metavar="PATH", help="explicit JSON config file (required)")
+    rotate.add_argument("--json", action="store_true", dest="json_output")
+    revoke = keyring_group.add_parser(
+        "revoke", help="immediately remove a cursor key (outstanding tokens fail closed)"
+    )
+    revoke.add_argument("--config", metavar="PATH", help="explicit JSON config file (required)")
+    revoke.add_argument("--kid", metavar="KID", required=True, help="cursor key id to revoke")
+    revoke.add_argument("--json", action="store_true", dest="json_output")
 
 
 def _load_config(path: str | None) -> FederationConfig:
@@ -96,6 +116,15 @@ def doctor_document() -> dict[str, Any]:
 def run_status(config_path: str | None) -> dict[str, Any]:
     cfg = _load_config(config_path)
     report = doctor_document()
+    consumer_auth: ConsumerAuth | None = None
+    if cfg.consumer_auth_file:
+        consumer_auth = load_consumer_auth(cfg.consumer_auth_file)
+    keyring: CursorKeyring | None = None
+    if cfg.cursor_keyring_file:
+        try:
+            keyring = load_keyring_file(cfg.cursor_keyring_file)
+        except ValueError as exc:
+            raise ConfigError(f"invalid cursor keyring: {exc}") from exc
     out = {
         "schema_version": 1,
         "federation": "disabled" if not report["enabled"] else "available",
@@ -104,6 +133,19 @@ def run_status(config_path: str | None) -> dict[str, Any]:
         "hub_fingerprint_configured": bool(cfg.hub_fingerprint),
         "hub_url_configured": bool(cfg.hub_url),
         "state_dir_configured": bool(cfg.state_dir),
+        "consumer_auth_configured": bool(cfg.consumer_auth_file),
+        "consumer_auth_valid": consumer_auth is not None,
+        "consumer_auth_consumer_id": consumer_auth.consumer_id if consumer_auth else None,
+        "cursor_keyring_configured": bool(cfg.cursor_keyring_file),
+        "cursor_keyring_valid": keyring is not None,
+        "cursor_keyring_active_kid": (
+            next(
+                (key.kid for key in keyring.keys.values() if key.state == "active"),
+                None,
+            )
+            if keyring is not None
+            else None
+        ),
         "export": {
             "boards": list(cfg.export_boards),
             "sessions": list(cfg.export_sessions),
@@ -115,6 +157,68 @@ def run_status(config_path: str | None) -> dict[str, Any]:
         out["code"] = "E_FEDERATION_DISABLED"
         out["reason"] = report["detail"]
     return out
+
+
+def _require_keyring_path(cfg: FederationConfig) -> str:
+    if not cfg.cursor_keyring_file:
+        raise ConfigError("$.federation.hub.cursor_keyring_file is required for keyring commands")
+    return cfg.cursor_keyring_file
+
+
+def _load_keyring(cfg: FederationConfig) -> CursorKeyring:
+    path = _require_keyring_path(cfg)
+    try:
+        return load_keyring_file(path)
+    except ValueError as exc:
+        raise ConfigError(f"invalid cursor keyring: {exc}") from exc
+
+
+def _save_keyring(cfg: FederationConfig, keyring: CursorKeyring) -> None:
+    try:
+        save_keyring_file(keyring, _require_keyring_path(cfg))
+    except ValueError as exc:
+        raise ConfigError(f"invalid cursor keyring: {exc}") from exc
+
+
+def _keyring_summary(keyring: CursorKeyring) -> dict[str, Any]:
+    keys = [
+        {"kid": key.kid, "state": key.state}
+        for key in sorted(keyring.keys.values(), key=lambda item: item.kid)
+    ]
+    active = [key.kid for key in keyring.keys.values() if key.state == "active"]
+    return {"keys": keys, "active_kid": active[0] if active else None}
+
+
+def run_keyring_rotate(config_path: str | None) -> dict[str, Any]:
+    cfg = _load_config(config_path)
+    cfg.require_enabled()
+    keyring = _load_keyring(cfg)
+    new_key = keyring.rotate()
+    _save_keyring(cfg, keyring)
+    document: dict[str, Any] = {
+        "schema_version": 1,
+        "rotated": True,
+        "new_kid": new_key.kid,
+    }
+    document.update(_keyring_summary(keyring))
+    return document
+
+
+def run_keyring_revoke(config_path: str | None, kid: str) -> dict[str, Any]:
+    cfg = _load_config(config_path)
+    cfg.require_enabled()
+    keyring = _load_keyring(cfg)
+    try:
+        keyring.revoke(kid)
+    except ValueError as exc:
+        raise ConfigError("unknown cursor key id") from exc
+    _save_keyring(cfg, keyring)
+    document: dict[str, Any] = {
+        "schema_version": 1,
+        "revoked_kid": kid,
+    }
+    document.update(_keyring_summary(keyring))
+    return document
 
 
 def _synthetic_key(seed_label: str) -> Any:
@@ -188,8 +292,11 @@ def run_demo(config_path: str | None) -> dict[str, Any]:
 
 def run(args: argparse.Namespace) -> int:
     command = getattr(args, "federation_command", None)
-    if command not in {"status", "demo", "doctor"}:
-        print("error: federation needs one of status|demo|doctor", file=sys.stderr)
+    if command not in {"status", "demo", "doctor", "keyring"}:
+        print(
+            "error: federation needs one of status|demo|doctor|keyring",
+            file=sys.stderr,
+        )
         return EXIT_CONFIG
     try:
         if command == "doctor":
@@ -199,6 +306,17 @@ def run(args: argparse.Namespace) -> int:
             document: dict[str, Any] = doctor_document()
         elif command == "status":
             document = run_status(getattr(args, "config", None))
+        elif command == "keyring":
+            keyring_command = getattr(args, "keyring_command", None)
+            if keyring_command == "rotate":
+                document = run_keyring_rotate(getattr(args, "config", None))
+            elif keyring_command == "revoke":
+                document = run_keyring_revoke(
+                    getattr(args, "config", None), getattr(args, "kid", "")
+                )
+            else:
+                print("error: federation keyring needs rotate|revoke", file=sys.stderr)
+                return EXIT_CONFIG
         else:
             document = run_demo(getattr(args, "config", None))
     except ConfigError as exc:

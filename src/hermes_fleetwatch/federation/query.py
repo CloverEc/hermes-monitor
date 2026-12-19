@@ -140,7 +140,7 @@ def _safe_code(state: str, code: Any, reason: str, value: Any) -> tuple[str, str
     raw_code = code if isinstance(code, str) else None
     if state == "empty":
         return "empty", None, reason, value
-    if raw_code in _NOT_FOUND_LOCAL:
+    if raw_code in _NOT_FOUND_LOCAL and value is None:
         return "unknown", "E_NOT_FOUND", "not found", None
     if state == "unknown" and raw_code is None:
         return "unknown", "E_NOT_FOUND", "not found", None
@@ -1274,6 +1274,37 @@ class HubQueryClient:
 
     # -- public API ------------------------------------------------------
     def query(self, tool: str, node_key: str, args: Mapping[str, Any]) -> dict[str, Any]:
+        envelope = self._query(tool, node_key, args)
+        kind = TOOL_KINDS.get(tool, "unknown")
+        safe_node = node_key if isinstance(node_key, str) else ""
+        try:
+            payload_bytes = len(
+                json.dumps(
+                    envelope,
+                    sort_keys=True,
+                    separators=(",", ":"),
+                    ensure_ascii=False,
+                    default=str,
+                ).encode("utf-8")
+            )
+        except Exception:
+            payload_bytes = 0
+        try:
+            self.hub.audit_query(
+                token=self._token,
+                node_key=safe_node,
+                kind=kind,
+                outcome=str(envelope.get("state") or "unknown"),
+                code=envelope.get("code") if isinstance(envelope.get("code"), str) else None,
+                bytes_count=payload_bytes,
+            )
+        except Exception:
+            # Audit must not turn a coded refusal into an unhandled crash, but it is
+            # still attempted for every query outcome (including denials/revocations).
+            pass
+        return envelope
+
+    def _query(self, tool: str, node_key: str, args: Mapping[str, Any]) -> dict[str, Any]:
         if tool not in TOOL_KINDS:
             return self._envelope(
                 node_key,
@@ -1617,7 +1648,9 @@ class HubQueryClient:
             raw_code = None
         if raw_code in _NOT_FOUND_LOCAL or (state == "unknown" and raw_code is None):
             if is_v11:
-                raw_code, reason, value = "E_NOT_FOUND", "not found", None
+                raw_code = "E_NOT_FOUND"
+                if value is None:
+                    reason, value = "not found", None
             else:
                 return self._not_found(node_key, signal)
         if state not in ("ok", "stale", "unreachable", "empty", "unknown", "stopped"):
@@ -1675,7 +1708,7 @@ class HubQueryClient:
                 "unreachable": "E_TRANSPORT_UNAVAILABLE",
                 "unknown": "E_INTERNAL",
             }[state]
-        if state in ("stale", "unreachable", "unknown") and is_v11:
+        if state in ("stale", "unreachable", "unknown") and is_v11 and node_state != "connected":
             value = None
             has_more = False
             next_token = None
