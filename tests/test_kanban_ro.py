@@ -1239,7 +1239,8 @@ def test_v107_scheduled_status_and_scheduled_until(tmp_path: Path) -> None:
         board_dir = home / "kanban" / "boards" / slug
         board_dir.mkdir(parents=True)
         (board_dir / "board.json").write_text(json.dumps({"slug": slug}), encoding="utf-8")
-        schema = SCHEMA.replace("    completed_at INTEGER,\n", "    completed_at INTEGER,\n" + extra)
+        marker = "    completed_at INTEGER,\n"
+        schema = SCHEMA.replace(marker, marker + extra)
         conn = _create_db(board_dir / "kanban.db", schema=schema)
         _ins(
             conn,
