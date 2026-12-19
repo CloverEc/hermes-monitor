@@ -8,6 +8,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -239,25 +240,27 @@ def _validator_runtime_python() -> str | None:
         return override
     hermes = shutil.which("hermes")
     if hermes:
-        probe_home = Path(os.environ.get("TMPDIR", "/tmp")) / "fw-hermes-probe-home"
-        env = dict(os.environ)
-        env["HERMES_HOME"] = str(probe_home)
-        try:
-            done = subprocess.run(
-                [hermes, "--print-runtime-command"],
-                capture_output=True,
-                text=True,
-                timeout=30,
-                env=env,
-                check=False,
-            )
-            if done.returncode == 0 and done.stdout.strip().startswith("["):
-                command = json.loads(done.stdout.strip())
-                candidate = Path(command[0])
-                if candidate.is_file():
-                    return str(candidate)
-        except (OSError, ValueError, subprocess.SubprocessError):
-            pass
+        # Unique throwaway HERMES_HOME per probe: a fixed path collides when tests
+        # run in parallel (pytest-xdist, CI shards, local concurrent invocations).
+        with tempfile.TemporaryDirectory(prefix="fw-hermes-probe-home-") as probe_dir:
+            env = dict(os.environ)
+            env["HERMES_HOME"] = probe_dir
+            try:
+                done = subprocess.run(
+                    [hermes, "--print-runtime-command"],
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                    env=env,
+                    check=False,
+                )
+                if done.returncode == 0 and done.stdout.strip().startswith("["):
+                    command = json.loads(done.stdout.strip())
+                    candidate = Path(command[0])
+                    if candidate.is_file():
+                        return str(candidate)
+            except (OSError, ValueError, subprocess.SubprocessError):
+                pass
     candidates = sorted((Path.home() / ".hermes" / "tools").glob("python-*/bin/python3"))
     if candidates:
         return str(candidates[-1])
@@ -316,3 +319,31 @@ def test_hermes_validator_accepts_temp_copy(tmp_path: Path) -> None:
     ):
         assert checks.get(required) is True, report
     assert report["warnings"] == []
+
+
+def test_validator_probe_home_is_unique_per_call(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    capture = tmp_path / "probe-homes.txt"
+    fake_hermes = tmp_path / "hermes"
+    fake_hermes.write_text(
+        "#!/bin/sh\n"
+        'printf \'%s\\n\' "$HERMES_HOME" >> "$FW_PROBE_CAPTURE"\n'
+        'printf \'["%s"]\\n\' "$FW_FAKE_PYTHON"\n',
+        encoding="utf-8",
+    )
+    fake_hermes.chmod(0o755)
+    monkeypatch.delenv("HERMES_VALIDATE_PYTHON", raising=False)
+    monkeypatch.setenv("FW_PROBE_CAPTURE", str(capture))
+    monkeypatch.setenv("FW_FAKE_PYTHON", sys.executable)
+    monkeypatch.setattr(
+        shutil, "which", lambda name: str(fake_hermes) if name == "hermes" else None
+    )
+
+    assert _validator_runtime_python() == sys.executable
+    assert _validator_runtime_python() == sys.executable
+
+    homes = [Path(line) for line in capture.read_text(encoding="utf-8").splitlines() if line]
+    assert len(homes) == 2
+    assert homes[0] != homes[1]
+    assert all(not home.exists() for home in homes)
