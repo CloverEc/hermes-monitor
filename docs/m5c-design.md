@@ -47,15 +47,21 @@ approved. We therefore implement Hub routing **inside the existing tools**:
 | `fleet_session_messages` | `node_key` | `session_messages` |
 | `fleet_session_search` | `node_key` | `session_search` |
 | `fleet_session_relations` | `node_key` | `session_relations` |
+| `fleet_boards` | `node_key` | `boards_list` (v1.1) |
+| `fleet_tasks` | `node_key` | `tasks_list` (v1.1) |
+| `fleet_agents` | `node_key` | `agents_list` (v1.1) |
+| `fleet_workers` | `node_key` | `workers_list` (v1.1) |
 
-Semantics: when `node_key` is omitted (or empty) the tool behaves **exactly** as before
-(local read, default path). When `node_key` is supplied and Hub query is enabled the call
-is routed to that joined node over the Hub. When `node_key` is supplied but Hub query is
-not configured/enabled, the call returns a coded `E_FEDERATION_DISABLED` envelope and
+The original M5c design only covered the seven v1.0 kinds; adopting contract v1.1
+(§3 Q2/Q3) expanded on-demand routing to the four listing kinds above. Semantics: when
+`node_key` is omitted (or empty) the tool behaves **exactly** as before (local read,
+default path). When `node_key` is supplied and Hub query is enabled the call is routed
+to that joined node over the Hub. When `node_key` is supplied but Hub query is not
+configured/enabled, the call returns a coded `E_FEDERATION_DISABLED` envelope and
 never falls back to a local read.
 
 This keeps `TOOL_NAMES` at 18 (golden test `assert len(TOOL_NAMES) == 18` untouched) and
-only adds optional properties to seven published `inputSchema` documents and matching
+only adds optional properties to eleven published `inputSchema` documents and matching
 Python keyword arguments (`signature_drift` and byte-equality descriptor tests stay
 honest). This is a deliberate deviation from M5a's `hub_*` naming; see open question Q1.
 

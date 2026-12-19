@@ -47,6 +47,7 @@ from hermes_fleetwatch.mcp_server.auth import (
     resolve_http_auth,
 )
 from hermes_fleetwatch.mcp_server.tools import TOOL_NAMES
+from tests.test_schemas import NODE_KEY_TOOLS
 from tests.test_sessions import BASE, Home
 
 SCHEMA_DIR = Path(server_mod.__file__).resolve().parents[1] / "schema"
@@ -3134,6 +3135,43 @@ def test_hub_query_route_is_default_off_and_inventory_unchanged(
     assert payload["value"] is None
     assert payload["node_key"] == "a" * 32
     assert "sessions" not in payload["value"] if isinstance(payload.get("value"), dict) else True
+
+
+def test_hub_query_explicit_null_node_key_keeps_local_path(cfg: Config, tmp_path: Path) -> None:
+    """An explicit ``{"node_key": null}`` is omitted: local read, provider untouched."""
+    calls: list[tuple[str, str, dict[str, Any]]] = []
+
+    class FakeProvider:
+        def query(self, tool: str, node_key: str, args: dict[str, Any]) -> dict[str, Any]:
+            calls.append((tool, node_key, args))
+            raise AssertionError("provider must not be called when node_key is null")
+
+    args_by_tool: dict[str, dict[str, Any]] = {
+        "fleet_task_detail": {"board": "alpha", "task_id": "t1"},
+        "fleet_task_comments": {"board": "alpha", "task_id": "t1"},
+        "fleet_task_events": {"board": "alpha", "task_id": "t1"},
+        "fleet_sessions": {"profile": "alpha"},
+        "fleet_session_messages": {"profile": "alpha", "session": "s1"},
+        "fleet_session_search": {"profile": "alpha", "query": "hello"},
+        "fleet_session_relations": {"profile": "alpha", "session": "s2"},
+        "fleet_boards": {},
+        "fleet_tasks": {"board": "alpha"},
+        "fleet_agents": {},
+        "fleet_workers": {},
+    }
+    assert set(args_by_tool) == set(NODE_KEY_TOOLS)
+    server = server_mod.build_server(cfg, tmp_root=tmp_path / "scratch", hub_query=FakeProvider())
+    for name, base_args in args_by_tool.items():
+        is_error, omitted, _ = _run(server, name, dict(base_args))
+        assert is_error is False, name
+        assert omitted.get("code") != "E_FEDERATION_DISABLED", name
+        is_error, explicit_null, _ = _run(server, name, {**base_args, "node_key": None})
+        assert is_error is False, name
+        assert explicit_null.get("code") != "E_FEDERATION_DISABLED", name
+        assert {k: v for k, v in explicit_null.items() if k != "read_at"} == {
+            k: v for k, v in omitted.items() if k != "read_at"
+        }, name
+    assert calls == []
 
 
 def test_hub_query_routes_through_injected_provider_and_redacts(

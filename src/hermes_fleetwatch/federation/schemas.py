@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any, Final
 
 from .errors import FederationError
-from .limits import PAGE_MAX_ITEMS
+from .limits import PAGE_MAX_ITEMS, VALID_PROTOCOL_VERSIONS
 
 NODE_TO_HUB_TYPES: Final = frozenset(
     {"join", "hello", "heartbeat", "snapshot", "snapshot_delta", "response", "error"}
@@ -52,8 +52,6 @@ V11_LISTING_KINDS: Final = frozenset({"boards_list", "tasks_list", "agents_list"
 
 RESPONSE_STATES: Final = frozenset({"ok", "stale", "unreachable", "empty", "unknown", "stopped"})
 V10_RESPONSE_STATES: Final = frozenset({"ok", "stale", "unreachable", "empty", "unknown"})
-
-VALID_PROTOCOL_VERSIONS: Final = ("1.0", "1.1")
 
 
 def protocol_range(value: Any, field: str = "protocol_versions") -> tuple[str, str]:

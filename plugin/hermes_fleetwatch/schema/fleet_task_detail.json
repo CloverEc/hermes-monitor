@@ -13,7 +13,7 @@
         "description": "Exact kanban task id to read from that board."
       },
       "node_key": {
-        "type": "string",
+        "type": ["string", "null"],
         "description": "Federated node_key of a joined node. When set, the read is fetched on demand through the Hub (Hub query must be configured; default off). When absent, the existing local read path is unchanged."
       }
     },

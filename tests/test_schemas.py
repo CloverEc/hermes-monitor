@@ -80,6 +80,22 @@ ALL_TOOLS = (
     + IDENTITY_TOOLS
 )
 
+#: M5c additive optional Hub-routing ``node_key`` parameter carriers (7 v1.0 kinds and
+#: 4 v1.1 listing kinds). All must accept an explicit JSON ``null`` as ``str | None``.
+NODE_KEY_TOOLS = (
+    "fleet_task_detail",
+    "fleet_task_comments",
+    "fleet_task_events",
+    "fleet_sessions",
+    "fleet_session_messages",
+    "fleet_session_search",
+    "fleet_session_relations",
+    "fleet_boards",
+    "fleet_tasks",
+    "fleet_agents",
+    "fleet_workers",
+)
+
 
 def _load(name: str) -> dict:
     return json.loads((SCHEMA_DIR / f"{name}.json").read_text(encoding="utf-8"))
@@ -377,6 +393,16 @@ def test_boards_takes_no_arguments() -> None:
     assert schema["properties"]["node_key"]["type"] == ["string", "null"]
     assert "required" not in schema
     assert schema["additionalProperties"] is False
+
+
+@pytest.mark.parametrize("name", NODE_KEY_TOOLS)
+def test_node_key_schema_accepts_explicit_null(name: str) -> None:
+    """Every Hub-routing tool publishes ``node_key`` as optional ``string|null``."""
+    schema = _load(name)["inputSchema"]
+    prop = schema["properties"]["node_key"]
+    assert prop["type"] == ["string", "null"], name
+    assert "node_key" not in schema.get("required", []), name
+    assert schema["additionalProperties"] is False, name
 
 
 def test_tasks_requires_board_and_caps_limit_at_500() -> None:

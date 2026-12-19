@@ -1636,7 +1636,6 @@ class HubQueryClient:
             )
         if node_state in ("stale", "unreachable") and state != "ok":
             state = node_state
-            code = "E_STALE_BUDGET" if node_state == "stale" else "E_TRANSPORT_TIMEOUT"
             reason = "node state is " + node_state
             if is_v11:
                 value = None
