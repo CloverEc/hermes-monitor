@@ -131,6 +131,7 @@ def build_server(
     host: str | None = None,
     port: int | None = None,
     tmp_root: Path | None = None,
+    hub_query: Any = None,
 ) -> FastMCP:
     """Construct (but do not start) the MCP server with every published tool bound to ``cfg``."""
     http = cfg.http
@@ -203,6 +204,7 @@ def build_server(
         since: str | None = None,
         until: str | None = None,
         include_archived: bool = False,
+        node_key: str | None = None,
     ) -> dict[str, Any]:
         return tool_impl.sessions_list_document(
             cfg,
@@ -214,6 +216,8 @@ def build_server(
             since=since,
             until=until,
             include_archived=include_archived,
+            node_key=node_key,
+            hub_query=hub_query,
         )
 
     @server.tool(
@@ -237,6 +241,7 @@ def build_server(
         content_offset: int | None = None,
         content_limit: int | None = None,
         content_token: str | None = None,
+        node_key: str | None = None,
     ) -> dict[str, Any]:
         return tool_impl.session_messages_document(
             cfg,
@@ -255,6 +260,8 @@ def build_server(
             content_offset=content_offset,
             content_limit=content_limit,
             content_token=content_token,
+            node_key=node_key,
+            hub_query=hub_query,
         )
 
     @server.tool(
@@ -276,6 +283,7 @@ def build_server(
         tools: str | None = None,
         max_chars: int | None = None,
         include_inactive: bool = False,
+        node_key: str | None = None,
     ) -> dict[str, Any]:
         return tool_impl.session_search_document(
             cfg,
@@ -292,6 +300,8 @@ def build_server(
             tools=tools,
             max_chars=max_chars,
             include_inactive=include_inactive,
+            node_key=node_key,
+            hub_query=hub_query,
         )
 
     @server.tool(
@@ -299,8 +309,12 @@ def build_server(
         description=documents["fleet_session_relations"]["description"],
         annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False),
     )
-    def fleet_session_relations(profile: str, session: str) -> dict[str, Any]:
-        return tool_impl.session_relations_document(cfg, profile, session)
+    def fleet_session_relations(
+        profile: str, session: str, node_key: str | None = None
+    ) -> dict[str, Any]:
+        return tool_impl.session_relations_document(
+            cfg, profile, session, node_key=node_key, hub_query=hub_query
+        )
 
     @server.tool(
         name="fleet_usage",
@@ -365,6 +379,7 @@ def build_server(
         order: Literal["asc", "desc"] | None = None,
         limit: int | None = None,
         cursor: str | None = None,
+        node_key: str | None = None,
     ) -> dict[str, Any]:
         return tool_impl.agents_document(
             cfg,
@@ -382,6 +397,8 @@ def build_server(
             order=order or "desc",
             limit=limit,
             cursor=cursor,
+            node_key=node_key,
+            hub_query=hub_query,
         )
 
     @server.tool(
@@ -437,8 +454,10 @@ def build_server(
         description=documents["fleet_boards"]["description"],
         annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False),
     )
-    def fleet_boards() -> dict[str, Any]:
-        return tool_impl.kanban_boards_document(cfg, tmp_root=tmp_root)
+    def fleet_boards(node_key: str | None = None) -> dict[str, Any]:
+        return tool_impl.kanban_boards_document(
+            cfg, tmp_root=tmp_root, node_key=node_key, hub_query=hub_query
+        )
 
     @server.tool(
         name="fleet_tasks",
@@ -451,6 +470,8 @@ def build_server(
         assignee: str | None = None,
         limit: int | None = None,
         offset: int = 0,
+        cursor: str | None = None,
+        node_key: str | None = None,
     ) -> dict[str, Any]:
         return tool_impl.kanban_tasks_document(
             cfg,
@@ -459,7 +480,10 @@ def build_server(
             assignee=assignee,
             limit=limit,
             offset=offset,
+            cursor=cursor,
             tmp_root=tmp_root,
+            node_key=node_key,
+            hub_query=hub_query,
         )
 
     @server.tool(
@@ -467,8 +491,10 @@ def build_server(
         description=documents["fleet_task_detail"]["description"],
         annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False),
     )
-    def fleet_task_detail(board: str, task_id: str) -> dict[str, Any]:
-        return tool_impl.kanban_task_detail_document(cfg, board, task_id, tmp_root=tmp_root)
+    def fleet_task_detail(board: str, task_id: str, node_key: str | None = None) -> dict[str, Any]:
+        return tool_impl.kanban_task_detail_document(
+            cfg, board, task_id, tmp_root=tmp_root, node_key=node_key, hub_query=hub_query
+        )
 
     @server.tool(
         name="fleet_task_comments",
@@ -482,6 +508,8 @@ def build_server(
         limit: int | None = None,
         include_body: bool = False,
         offset: int = 0,
+        cursor: str | None = None,
+        node_key: str | None = None,
     ) -> dict[str, Any]:
         return tool_impl.kanban_task_comments_document(
             cfg,
@@ -492,6 +520,9 @@ def build_server(
             include_body=include_body,
             offset=offset,
             tmp_root=tmp_root,
+            node_key=node_key,
+            cursor=cursor,
+            hub_query=hub_query,
         )
 
     @server.tool(
@@ -505,6 +536,8 @@ def build_server(
         since: int | None = None,
         limit: int | None = None,
         offset: int = 0,
+        cursor: str | None = None,
+        node_key: str | None = None,
     ) -> dict[str, Any]:
         return tool_impl.kanban_task_events_document(
             cfg,
@@ -514,6 +547,9 @@ def build_server(
             limit=limit,
             offset=offset,
             tmp_root=tmp_root,
+            node_key=node_key,
+            cursor=cursor,
+            hub_query=hub_query,
         )
 
     @server.tool(
@@ -525,6 +561,7 @@ def build_server(
         board: str | None = None,
         profile: str | None = None,
         limit: int | None = None,
+        node_key: str | None = None,
     ) -> dict[str, Any]:
         return tool_impl.kanban_workers_document(
             cfg,
@@ -532,6 +569,8 @@ def build_server(
             profile=profile,
             limit=limit,
             tmp_root=tmp_root,
+            node_key=node_key,
+            hub_query=hub_query,
         )
 
     @server.tool(
@@ -548,9 +587,9 @@ def build_server(
     return server
 
 
-def run_stdio(cfg: Config, *, tmp_root: Path | None = None) -> None:
+def run_stdio(cfg: Config, *, tmp_root: Path | None = None, hub_query: Any = None) -> None:
     """Serve over stdio until stdin closes."""
-    build_server(cfg, tmp_root=tmp_root).run(_TRANSPORT_STDIO)
+    build_server(cfg, tmp_root=tmp_root, hub_query=hub_query).run(_TRANSPORT_STDIO)
 
 
 def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
@@ -604,6 +643,40 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
         help="HTTP bind port (default: http.port in config, else 8765)",
     )
     parser.add_argument(
+        "--consumer-config",
+        default=None,
+        metavar="PATH",
+        help=(
+            "explicit absolute path to the dedicated mode-0600 FleetWatch consumer-auth "
+            "file (no env/profile discovery); enables the Hub HTTP bridge provider"
+        ),
+    )
+    parser.add_argument(
+        "--consumer-tls-ca",
+        default=None,
+        metavar="PATH",
+        help="explicit absolute path to the CA certificate pinning the Hub TLS boundary",
+    )
+    parser.add_argument(
+        "--consumer-tls-cert",
+        default=None,
+        metavar="PATH",
+        help="explicit absolute path to the mutual-TLS client certificate",
+    )
+    parser.add_argument(
+        "--consumer-tls-key",
+        default=None,
+        metavar="PATH",
+        help="explicit absolute path to the mutual-TLS client private key",
+    )
+    parser.add_argument(
+        "--consumer-timeout-s",
+        type=float,
+        default=30.0,
+        metavar="SECONDS",
+        help="Hub bridge query timeout in seconds (default: 30)",
+    )
+    parser.add_argument(
         "--auth-env",
         default=None,
         metavar="VAR",
@@ -651,6 +724,49 @@ def main(argv: Sequence[str] | None = None, *, environ: Mapping[str, str] | None
         print(f"hermes-fleetwatch-mcp: config error: {exc}", file=sys.stderr)
         return EXIT_CONFIG
 
+    consumer_auth: Any = None
+    if getattr(args, "consumer_config", None):
+        try:
+            from hermes_fleetwatch.federation.consumer_auth import load_consumer_auth
+            from hermes_fleetwatch.federation.errors import FederationError as _FedError
+        except Exception:
+            print(
+                "hermes-fleetwatch-mcp: E_FEDERATION_DISABLED: federation extra is unavailable",
+                file=sys.stderr,
+            )
+            return EXIT_CONFIG
+        try:
+            consumer_auth = load_consumer_auth(args.consumer_config)
+        except _FedError as exc:
+            # Reason is generic and token-free by construction; never echo the token.
+            print(f"hermes-fleetwatch-mcp: {exc.code}: {exc.reason}", file=sys.stderr)
+            return EXIT_CONFIG
+
+    hub_query: Any = None
+    if consumer_auth is not None:
+        timeout_s = float(getattr(args, "consumer_timeout_s", 30.0) or 0.0)
+        if not timeout_s > 0:
+            print(
+                "hermes-fleetwatch-mcp: config error: --consumer-timeout-s must be positive",
+                file=sys.stderr,
+            )
+            return EXIT_CONFIG
+        try:
+            from hermes_fleetwatch.federation.bridge import build_http_bridge
+        except Exception:
+            print(
+                "hermes-fleetwatch-mcp: E_FEDERATION_DISABLED: federation bridge unavailable",
+                file=sys.stderr,
+            )
+            return EXIT_CONFIG
+        hub_query = build_http_bridge(
+            consumer_auth,
+            ca_file=getattr(args, "consumer_tls_ca", None),
+            cert_file=getattr(args, "consumer_tls_cert", None),
+            key_file=getattr(args, "consumer_tls_key", None),
+            timeout_s=timeout_s,
+        )
+
     requested = args.transport
     if requested == "http":  # documented alias, DESIGN §6.2
         requested = _TRANSPORT_HTTP
@@ -694,7 +810,7 @@ def main(argv: Sequence[str] | None = None, *, environ: Mapping[str, str] | None
             }
 
     if args.check:
-        server = build_server(cfg, host=args.host, port=args.port)
+        server = build_server(cfg, host=args.host, port=args.port, hub_query=hub_query)
         summary = {
             "server": "hermes-fleetwatch",
             "version": __version__,
@@ -704,15 +820,23 @@ def main(argv: Sequence[str] | None = None, *, environ: Mapping[str, str] | None
         }
         if plan:
             summary["http"] = plan
+        if consumer_auth is not None:
+            summary["consumer"] = {
+                "configured": True,
+                "consumer_id": consumer_auth.consumer_id,
+                "protocol_versions": list(consumer_auth.protocol_versions),
+            }
+        if hub_query is not None:
+            summary["hub_bridge"] = hub_query.summary()
         print(json.dumps(summary, indent=2))
         return 0
 
     if transport == _TRANSPORT_HTTP:
         assert auth is not None  # resolved above, shared with --check
-        _serve_http(cfg, auth, args, tmp_root=None)
+        _serve_http(cfg, auth, args, tmp_root=None, hub_query=hub_query)
         return 0
 
-    run_stdio(cfg)
+    run_stdio(cfg, hub_query=hub_query)
     return 0
 
 
@@ -741,13 +865,18 @@ def _declared_tools(server: FastMCP) -> list[Any]:
 
 
 def _serve_http(
-    cfg: Config, auth: HttpAuth, args: argparse.Namespace, *, tmp_root: Path | None
+    cfg: Config,
+    auth: HttpAuth,
+    args: argparse.Namespace,
+    *,
+    tmp_root: Path | None,
+    hub_query: Any = None,
 ) -> None:
     import uvicorn
 
     host = args.host or cfg.http.host
     port = args.port if args.port is not None else cfg.http.port
-    server = build_server(cfg, host=host, port=port, tmp_root=tmp_root)
+    server = build_server(cfg, host=host, port=port, tmp_root=tmp_root, hub_query=hub_query)
     app: Any = server.streamable_http_app()
     if auth.token is not None:
         app = BearerAuthMiddleware(app, auth.token)

@@ -17,6 +17,13 @@
         "minimum": 1,
         "maximum": 500,
         "description": "Claims per board (default 100, clamped at the 500-row hard cap; the clamp is reported as limit_clamped, not an error)."
+      },
+      "node_key": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "description": "Federated node_key of a joined node. When set, the read is fetched on demand through the Hub query surface; omitted keeps the local read unchanged."
       }
     },
     "required": [],

@@ -48,7 +48,7 @@ def build_parser() -> argparse.ArgumentParser:
         prog="hermes-fleetwatch",
         description="Read-only, token-free monitoring for Hermes Agent.",
     )
-    sub = parser.add_subparsers(dest="command", metavar="{snapshot,findings,sessions}")
+    sub = parser.add_subparsers(dest="command", metavar="{snapshot,findings,sessions,federation}")
     snap = sub.add_parser("snapshot", help="read one local HERMES_HOME and print JSON")
     _add_source_args(snap)
     snap.add_argument("--out", metavar="FILE", help="write the snapshot to FILE")
@@ -91,6 +91,15 @@ def build_parser() -> argparse.ArgumentParser:
     findings.add_argument("--json", action="store_true", dest="json_output", help="compact JSON")
 
     _add_sessions_parser(sub)
+    try:
+        from hermes_fleetwatch.federation.cli import add_parser as _add_federation_parser
+    except Exception:
+        # Fail open (contract test 9): federation is optional and manual-start.  The
+        # vendored plugin copy omits it (ImportError), and a broken optional install
+        # must not break core snapshot/findings/sessions commands or raise into callers.
+        pass
+    else:
+        _add_federation_parser(sub)
     return parser
 
 
@@ -197,13 +206,18 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.command == "sessions":
         return _run_sessions(args)
+    if args.command == "federation":
+        from hermes_fleetwatch.federation.cli import run as _run_federation
+
+        return _run_federation(args)
 
     if args.command not in {"snapshot", "findings"}:
         print(
             "error: a subcommand is required; try "
             "'hermes-fleetwatch snapshot --homes <HERMES_HOME>', "
-            "'hermes-fleetwatch findings --homes <HERMES_HOME>' or "
-            "'hermes-fleetwatch sessions list --home <HERMES_HOME> --profile <NAME>'",
+            "'hermes-fleetwatch findings --homes <HERMES_HOME>', "
+            "'hermes-fleetwatch sessions list --home <HERMES_HOME> --profile <NAME>' or "
+            "'hermes-fleetwatch federation status --config <FILE>'",
             file=sys.stderr,
         )
         return EXIT_CONFIG
