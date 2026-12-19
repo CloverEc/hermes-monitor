@@ -280,6 +280,7 @@ def test_agents_payload_keys_match_collector() -> None:
 def test_agents_params_are_the_closed_design_set() -> None:
     """§6.6.3 lists the agent parameters exhaustively; extension is a design change."""
     schema = _load("fleet_agents")["inputSchema"]
+    # ``node_key`` is the M5c additive optional Hub-routing parameter, not a local filter.
     assert set(schema["properties"]) == {
         "node",
         "profile",
@@ -295,6 +296,7 @@ def test_agents_params_are_the_closed_design_set() -> None:
         "order",
         "limit",
         "cursor",
+        "node_key",
     }
     assert schema["additionalProperties"] is False
     assert set(schema["properties"]["state"]["items"]["enum"]) == {
@@ -370,7 +372,9 @@ def test_provider_limits_params_are_the_closed_design_set() -> None:
 def test_boards_takes_no_arguments() -> None:
     """``fleet_boards`` publishes the allowlist, so there is nothing for a caller to scope."""
     schema = _load("fleet_boards")["inputSchema"]
-    assert schema["properties"] == {}
+    # ``node_key`` is the M5c additive optional Hub-routing parameter, not a scope filter.
+    assert set(schema["properties"]) == {"node_key"}
+    assert schema["properties"]["node_key"]["type"] == ["string", "null"]
     assert "required" not in schema
     assert schema["additionalProperties"] is False
 
@@ -428,7 +432,8 @@ def test_task_detail_declares_the_excerpt_and_count_contract() -> None:
 def test_workers_params_are_the_kanban_scope_set() -> None:
     """Claims are scoped by board/profile; the 500-row cap matches ``read_workers``."""
     schema = _load("fleet_workers")["inputSchema"]
-    assert set(schema["properties"]) == {"board", "profile", "limit"}
+    # ``node_key`` is the M5c additive optional Hub-routing parameter, not a local filter.
+    assert set(schema["properties"]) == {"board", "profile", "limit", "node_key"}
     assert schema["properties"]["limit"]["maximum"] == 500
     assert schema["properties"]["limit"]["minimum"] == 1
     assert schema["additionalProperties"] is False
