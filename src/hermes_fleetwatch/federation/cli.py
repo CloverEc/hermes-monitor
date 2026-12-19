@@ -45,7 +45,8 @@ def add_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None
         ),
     )
     group = federation.add_subparsers(
-        dest="federation_command", metavar="{status,demo,doctor,keyring,serve,template}"
+        dest="federation_command",
+        metavar="{status,demo,doctor,keyring,serve,template,hub-init,node-init,invite,join,node-run,revoke}",
     )
     status = group.add_parser(
         "status", help="validate explicit federation config and crypto availability"
@@ -132,6 +133,149 @@ def add_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None
         "--working-directory", default=None, dest="working_directory", help="working directory"
     )
     template.add_argument("--json", action="store_true", dest="json_output")
+
+    hub_init = group.add_parser(
+        "hub-init",
+        help="write an explicit Hub config, key, keyring, consumer auth and local TLS (0600)",
+        description=(
+            "Manual setup helper. Writes only to the explicit paths supplied; refuses to "
+            "overwrite existing files; never installs packages or starts a service."
+        ),
+    )
+    hub_init.add_argument("--config", metavar="PATH", required=True, help="new Hub config (0600)")
+    hub_init.add_argument("--state-dir", metavar="DIR", required=True, help="new/explicit 0700 dir")
+    hub_init.add_argument("--hub-id", metavar="ID", required=True)
+    hub_init.add_argument("--listen-host", default="127.0.0.1", metavar="HOST")
+    hub_init.add_argument("--listen-port", type=int, required=True, metavar="PORT")
+    hub_init.add_argument("--consumer-id", metavar="ID", required=True)
+    hub_init.add_argument(
+        "--node-key",
+        action="append",
+        default=[],
+        dest="node_keys",
+        metavar="HEX32",
+        help="authorized node_key (repeatable)",
+    )
+    hub_init.add_argument(
+        "--board",
+        action="append",
+        default=[],
+        dest="boards",
+        metavar="SLUG",
+        help="consumer/node board scope (repeatable)",
+    )
+    hub_init.add_argument(
+        "--profile",
+        action="append",
+        default=[],
+        dest="profiles",
+        metavar="SLUG",
+        help="consumer/node profile scope (repeatable)",
+    )
+    hub_init.add_argument(
+        "--kind",
+        action="append",
+        default=[],
+        dest="kinds",
+        metavar="KIND",
+        help="override export/consumer kinds (default: all request kinds)",
+    )
+    hub_init.add_argument("--tls-dir", metavar="DIR", required=True, help="new/explicit TLS dir")
+    hub_init.add_argument(
+        "--tls-hostname",
+        action="append",
+        default=[],
+        dest="tls_hostnames",
+        metavar="DNS",
+        help="extra DNS SAN for the generated server cert (repeatable)",
+    )
+    hub_init.add_argument(
+        "--consumer-hub-url",
+        default=None,
+        metavar="URL",
+        help="https:// URL under /v1 written into consumer auth (default loopback:port/v1)",
+    )
+    hub_init.add_argument(
+        "--consumer-rate-limit",
+        type=int,
+        default=None,
+        dest="consumer_rate_limit_per_min",
+        metavar="N",
+        help="consumer requests per rolling 60s (contract default 30; pilot may use 240)",
+    )
+    hub_init.add_argument("--json", action="store_true", dest="json_output")
+
+    node_init_parser = group.add_parser(
+        "node-init",
+        help="write one explicit node federation config and core config (0600)",
+        description="Manual node setup helper; writes only explicit paths and refuses overwrite.",
+    )
+    node_init_parser.add_argument("--config", metavar="PATH", required=True)
+    node_init_parser.add_argument("--core-config", metavar="PATH", required=True)
+    node_init_parser.add_argument("--identity", metavar="PATH", required=True)
+    node_init_parser.add_argument("--node-key", metavar="HEX32", required=True)
+    node_init_parser.add_argument("--home-rel", metavar="REL", required=True)
+    node_init_parser.add_argument("--hub-url", metavar="URL", required=True)
+    node_init_parser.add_argument("--hub-fingerprint", metavar="FP", required=True)
+    node_init_parser.add_argument("--hub-id", metavar="ID", default=None)
+    node_init_parser.add_argument("--home", metavar="HERMES_HOME", required=True)
+    node_init_parser.add_argument("--board", action="append", default=[], dest="boards")
+    node_init_parser.add_argument("--profile", action="append", default=[], dest="profiles")
+    node_init_parser.add_argument("--kind", action="append", default=[], dest="kinds")
+    node_init_parser.add_argument("--heartbeat-interval-s", type=int, default=None)
+    node_init_parser.add_argument("--json", action="store_true", dest="json_output")
+
+    invite = group.add_parser(
+        "invite",
+        help="create one single-use invite and write it to an explicit mode-0600 file",
+        description="Manual Hub-side invite helper. The token is written only to --out.",
+    )
+    invite.add_argument("--config", metavar="PATH", required=True)
+    invite.add_argument("--out", metavar="PATH", required=True)
+    invite.add_argument("--node-key", metavar="HEX32", default=None)
+    invite.add_argument("--home-rel", metavar="REL", default=None)
+    invite.add_argument("--ttl-s", type=int, default=None)
+    invite.add_argument("--json", action="store_true", dest="json_output")
+
+    join = group.add_parser(
+        "join",
+        help="enroll one node over explicit mutual TLS and write its 0600 identity",
+        description="Manual node-side join helper. No listener is opened; no services.",
+    )
+    join.add_argument("--config", metavar="PATH", required=True)
+    join.add_argument("--invite-file", metavar="PATH", required=True)
+    join.add_argument("--ca-file", metavar="PATH", required=True)
+    join.add_argument("--cert-file", metavar="PATH", required=True)
+    join.add_argument("--key-file", metavar="PATH", required=True)
+    join.add_argument("--hostname", metavar="NAME", default="fleetwatch-node")
+    join.add_argument("--json", action="store_true", dest="json_output")
+
+    node_run = group.add_parser(
+        "node-run",
+        help="run one foreground node loop (hello, heartbeat, poll; no listener)",
+        description=(
+            "Manual foreground node loop. Reads local homes from --core-config and answers "
+            "Hub on-demand requests within the configured export allowlist; Ctrl-C stops it."
+        ),
+    )
+    node_run.add_argument("--config", metavar="PATH", required=True)
+    node_run.add_argument("--core-config", metavar="PATH", required=True)
+    node_run.add_argument("--ca-file", metavar="PATH", required=True)
+    node_run.add_argument("--cert-file", metavar="PATH", required=True)
+    node_run.add_argument("--key-file", metavar="PATH", required=True)
+    node_run.add_argument("--json", action="store_true", dest="json_output")
+
+    revoke = group.add_parser(
+        "revoke",
+        help="revoke one Hub-side node, credential or consumer at the explicit Hub state path",
+        description="Manual Hub-side revocation helper; writes only the Hub's SQLite state.",
+    )
+    revoke.add_argument("--config", metavar="PATH", required=True)
+    revoke.add_argument("--node-key", metavar="HEX32", default=None)
+    revoke.add_argument("--credential-id", metavar="ID", default=None)
+    revoke.add_argument("--consumer-id", metavar="ID", default=None)
+    revoke.add_argument("--reason", metavar="TEXT", default="revoked")
+    revoke.add_argument("--json", action="store_true", dest="json_output")
 
 
 def _load_config(path: str | None) -> FederationConfig:
@@ -441,9 +585,16 @@ def run(args: argparse.Namespace) -> int:
         "hub",
         "template",
         "service-template",
+        "hub-init",
+        "node-init",
+        "invite",
+        "join",
+        "node-run",
+        "revoke",
     }:
         print(
-            "error: federation needs one of status|demo|doctor|keyring|serve|template",
+            "error: federation needs one of status|demo|doctor|keyring|serve|template|"
+            "hub-init|node-init|invite|join|node-run|revoke",
             file=sys.stderr,
         )
         return EXIT_CONFIG
@@ -457,11 +608,89 @@ def run(args: argparse.Namespace) -> int:
             else:
                 print(template_doc["unit"], end="")
             return EXIT_OK
-        if command == "doctor":
+        if command == "hub-init":
+            from .provision import init_hub
+
+            document = init_hub(
+                config_path=args.config,
+                state_dir=args.state_dir,
+                hub_id=args.hub_id,
+                listen_host=args.listen_host,
+                listen_port=args.listen_port,
+                consumer_id=args.consumer_id,
+                node_keys=args.node_keys,
+                boards=args.boards,
+                profiles=args.profiles,
+                kinds=args.kinds or None,
+                tls_dir=args.tls_dir,
+                tls_hostnames=args.tls_hostnames,
+                consumer_hub_url=args.consumer_hub_url,
+                consumer_rate_limit_per_min=args.consumer_rate_limit_per_min,
+            )
+        elif command == "node-init":
+            from .provision import node_init
+
+            document = node_init(
+                config_path=args.config,
+                core_config_path=args.core_config,
+                identity_path=args.identity,
+                node_key=args.node_key,
+                home_rel=args.home_rel,
+                hub_url=args.hub_url,
+                hub_fingerprint=args.hub_fingerprint,
+                home=args.home,
+                boards=args.boards,
+                profiles=args.profiles,
+                kinds=args.kinds or None,
+                hub_id=args.hub_id,
+                heartbeat_interval_s=args.heartbeat_interval_s,
+            )
+        elif command == "invite":
+            from .provision import create_invite
+
+            document = create_invite(
+                args.config,
+                args.out,
+                node_key=args.node_key,
+                home_rel=args.home_rel,
+                ttl_s=args.ttl_s,
+            )
+        elif command == "join":
+            from .provision import join_node
+
+            document = join_node(
+                args.config,
+                invite_file=args.invite_file,
+                ca_file=args.ca_file,
+                cert_file=args.cert_file,
+                key_file=args.key_file,
+                hostname=args.hostname,
+            )
+        elif command == "node-run":
+            from .provision import run_node
+
+            document = run_node(
+                args.config,
+                args.core_config,
+                ca_file=args.ca_file,
+                cert_file=args.cert_file,
+                key_file=args.key_file,
+            )
+        elif command == "revoke":
+            from .provision import revoke
+
+            document = revoke(
+                args.config,
+                node_key=args.node_key,
+                credential_id=args.credential_id,
+                consumer_id=args.consumer_id,
+                reason=args.reason,
+            )
+        elif command == "doctor":
             config_path = getattr(args, "config", None)
             if config_path:
                 _load_config(config_path)
-            document: dict[str, Any] = doctor_document()
+            document = doctor_document()
         elif command == "status":
             document = run_status(getattr(args, "config", None))
         elif command == "keyring":
