@@ -1,9 +1,14 @@
 """Manual-start federation CLI commands (inert unless explicitly invoked).
 
-Commands refuse to run without an explicit config file.  They never install a service,
-never bind a listening socket, and never read Hermes profiles or ambient environment
-configuration.  The synthetic demo uses in-memory SQLite and synthetic Ed25519 keys
-only; it is a protocol walkthrough, not a production enrollment tool.
+Commands refuse to run without an explicit config file and never read Hermes profiles or
+ambient environment configuration.  Diagnostic/demo/keyring commands never bind a
+listening socket; only the explicit foreground ``federation serve`` command opens a
+Hub listener, and it requires explicit mode-0600 key/TLS paths, mutual TLS, and
+loopback binding by default (non-loopback is refused unless ``--allow-non-loopback``).
+Service-unit templates are rendered to stdout as text only: nothing is installed and
+no service command is ever executed.  The synthetic demo uses in-memory SQLite and
+synthetic Ed25519 keys only; it is a protocol walkthrough, not a production enrollment
+tool.
 """
 
 from __future__ import annotations
@@ -40,7 +45,7 @@ def add_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None
         ),
     )
     group = federation.add_subparsers(
-        dest="federation_command", metavar="{status,demo,doctor,keyring}"
+        dest="federation_command", metavar="{status,demo,doctor,keyring,serve,template}"
     )
     status = group.add_parser(
         "status", help="validate explicit federation config and crypto availability"
@@ -76,6 +81,57 @@ def add_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None
     revoke.add_argument("--config", metavar="PATH", help="explicit JSON config file (required)")
     revoke.add_argument("--kid", metavar="KID", required=True, help="cursor key id to revoke")
     revoke.add_argument("--json", action="store_true", dest="json_output")
+    serve = group.add_parser(
+        "serve",
+        aliases=["hub"],
+        help="run the Hub HTTPS/mTLS listener in the foreground (manual start only)",
+        description=(
+            "Explicit foreground Hub listener with mandatory mutual TLS. Binds loopback "
+            "by default; non-loopback requires --allow-non-loopback. Never installs a "
+            "service or a background daemon."
+        ),
+    )
+    serve.add_argument("--config", metavar="PATH", help="explicit JSON config file (required)")
+    serve.add_argument(
+        "--allow-non-loopback",
+        action="store_true",
+        dest="allow_non_loopback",
+        help="explicitly allow binding a non-loopback listen address",
+    )
+    serve.add_argument("--json", action="store_true", dest="json_output")
+    template = group.add_parser(
+        "template",
+        aliases=["service-template"],
+        help="render a launchd/systemd user service-unit TEMPLATE text (never installed)",
+        description=(
+            "Render a service-unit template to stdout only. No file is written, no service "
+            "command is run, and nothing is installed."
+        ),
+    )
+    template.add_argument("--config", metavar="PATH", help="explicit JSON config file (required)")
+    template.add_argument(
+        "--format",
+        choices=("launchd", "systemd"),
+        required=True,
+        dest="template_format",
+        help="unit template format",
+    )
+    template.add_argument(
+        "--executable",
+        default="hermes-fleetwatch",
+        help="executable name/path written into the rendered unit (default: hermes-fleetwatch)",
+    )
+    template.add_argument(
+        "--label",
+        default="com.fleetwatch.federation.hub",
+        help="launchd Label (default: com.fleetwatch.federation.hub)",
+    )
+    template.add_argument("--stdout", default=None, dest="stdout_path", help="launchd log path")
+    template.add_argument("--stderr", default=None, dest="stderr_path", help="launchd log path")
+    template.add_argument(
+        "--working-directory", default=None, dest="working_directory", help="working directory"
+    )
+    template.add_argument("--json", action="store_true", dest="json_output")
 
 
 def _load_config(path: str | None) -> FederationConfig:
@@ -290,15 +346,117 @@ def run_demo(config_path: str | None) -> dict[str, Any]:
         hub.close()
 
 
+def _serve_command(args: argparse.Namespace) -> int:
+    from .serve import create_hub_server
+
+    cfg = _load_config(getattr(args, "config", None))
+    cfg.require_enabled()
+    hub, server = create_hub_server(
+        cfg,
+        allow_non_loopback=bool(getattr(args, "allow_non_loopback", False)),
+    )
+    try:
+        server.start()
+        startup = {
+            "schema_version": 1,
+            "service": "hub",
+            "listening": True,
+            "host": server.host,
+            "port": server.port,
+            "loopback": server.host.startswith("127."),
+            "tls": "mutual",
+            "hub_id": hub.hub_id,
+            "hub_fingerprint": hub.hub_fingerprint,
+            "consumer_id": (
+                load_consumer_auth(cfg.consumer_auth_file).consumer_id
+                if cfg.consumer_auth_file
+                else None
+            ),
+        }
+        print(
+            json.dumps(
+                startup,
+                sort_keys=True,
+                indent=None if getattr(args, "json_output", False) else 2,
+            ),
+            flush=True,
+        )
+        server.serve_forever()
+    finally:
+        server.stop()
+        hub.close()
+    return EXIT_OK
+
+
+def run_service_template(args: argparse.Namespace) -> dict[str, Any]:
+    """Render one service-unit template text; never writes or installs anything."""
+    from .templates import (
+        render_launchd_plist,
+        render_systemd_user_unit,
+        service_command,
+    )
+
+    raw_config = getattr(args, "config", None)
+    if not raw_config or not isinstance(raw_config, str) or not raw_config.startswith("/"):
+        raise ConfigError("--config PATH must be an explicit absolute path for service templates")
+    if ".." in raw_config.split("/"):
+        raise ConfigError("--config PATH must not contain '..'")
+    cfg = _load_config(raw_config)
+    cfg.require_enabled()
+    command = service_command(
+        raw_config, executable=getattr(args, "executable", None) or "hermes-fleetwatch"
+    )
+    fmt = getattr(args, "template_format", None)
+    if fmt == "launchd":
+        unit = render_launchd_plist(
+            command,
+            label=getattr(args, "label", "com.fleetwatch.federation.hub"),
+            stdout_path=getattr(args, "stdout_path", None),
+            stderr_path=getattr(args, "stderr_path", None),
+            working_directory=getattr(args, "working_directory", None),
+        )
+    elif fmt == "systemd":
+        unit = render_systemd_user_unit(
+            command,
+            working_directory=getattr(args, "working_directory", None),
+        )
+    else:
+        raise ConfigError("--format must be launchd or systemd")
+    return {
+        "schema_version": 1,
+        "format": fmt,
+        "installed": False,
+        "unit": unit,
+    }
+
+
 def run(args: argparse.Namespace) -> int:
     command = getattr(args, "federation_command", None)
-    if command not in {"status", "demo", "doctor", "keyring"}:
+    if command not in {
+        "status",
+        "demo",
+        "doctor",
+        "keyring",
+        "serve",
+        "hub",
+        "template",
+        "service-template",
+    }:
         print(
-            "error: federation needs one of status|demo|doctor|keyring",
+            "error: federation needs one of status|demo|doctor|keyring|serve|template",
             file=sys.stderr,
         )
         return EXIT_CONFIG
     try:
+        if command in {"serve", "hub"}:
+            return _serve_command(args)
+        if command in {"template", "service-template"}:
+            template_doc = run_service_template(args)
+            if getattr(args, "json_output", False):
+                print(json.dumps(template_doc, sort_keys=True, indent=2))
+            else:
+                print(template_doc["unit"], end="")
+            return EXIT_OK
         if command == "doctor":
             config_path = getattr(args, "config", None)
             if config_path:
