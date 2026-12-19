@@ -1,8 +1,8 @@
 """In-process Hub core for M5 federation protocol v1.0.
 
 Synthetic loopback only: this module exposes ``handle(HttpRequest) -> HttpResponse`` and
-never opens a socket.  Loopback HTTP (test-only) wraps it in ``loopback.py``; real
-deployment transport/TLS is M5d/M5e work and is NOT implemented here.
+never opens a socket.  Loopback HTTP (test-only) wraps it in ``loopback.py``; the manual
+foreground HTTPS/mTLS listener lives in ``serve.py`` (explicit start only).
 """
 
 from __future__ import annotations
@@ -128,10 +128,22 @@ class HubCore:
             else (SUPPORTED_PROTOCOL_VERSIONS[0], SUPPORTED_PROTOCOL_VERSIONS[-1])
         )
         self.hub_keypair = hub_keypair
-        self.hub_id = hub_id or uuid.uuid4().hex
         self.hub_public_key = hub_keypair.public_b64
         self.hub_fingerprint = fingerprint_public_key(self.hub_public_key)
         self.store = HubStore(store_path)
+        stored_id = self.store.meta_get("hub_id")
+        stored_fp = self.store.meta_get("hub_fingerprint")
+        if stored_id is not None and hub_id is not None and hub_id != stored_id:
+            self.store.close()
+            raise ConfigError("hub_id does not match persisted Hub state")
+        if stored_fp is not None and stored_fp != self.hub_fingerprint:
+            self.store.close()
+            raise ConfigError("hub keypair does not match persisted Hub state")
+        self.hub_id = stored_id or hub_id or uuid.uuid4().hex
+        if stored_id is None:
+            self.store.meta_set("hub_id", self.hub_id)
+        if stored_fp is None:
+            self.store.meta_set("hub_fingerprint", self.hub_fingerprint)
         self.poll_waiter = poll_waiter
         self.snapshot_ttl_s = snapshot_ttl_s
         self.max_nodes = max_nodes
