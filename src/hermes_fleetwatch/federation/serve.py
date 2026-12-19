@@ -320,10 +320,13 @@ class _ServeHandler(BaseHTTPRequestHandler):
         tool = obj.get("tool")
         node_key = obj.get("node_key")
         args = obj.get("args", {})
-        if not isinstance(tool, str) or not tool or not isinstance(node_key, str):
+        if not isinstance(tool, str) or not tool or not isinstance(node_key, str) or not node_key:
             self._respond(
                 400,
-                {"error": "E_SCHEMA_MISMATCH", "reason": "tool and node_key must be strings"},
+                {
+                    "error": "E_SCHEMA_MISMATCH",
+                    "reason": "tool and node_key must be non-empty strings",
+                },
             )
             return
         if not isinstance(args, dict):

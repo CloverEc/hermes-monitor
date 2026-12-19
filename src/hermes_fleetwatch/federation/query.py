@@ -1330,11 +1330,9 @@ class HubQueryClient:
         except _QueryError as exc:
             return self._envelope(node_key, _SIGNALS[tool], None, "unknown", exc.code, exc.reason)
         except FederationError as exc:
-            code = exc.code
-            if code == "E_ALLOWLIST_DENIED" and kind in V11_REQUEST_KINDS:
-                code = "E_NOT_FOUND"
-                exc = FederationError(code, "not found")
-            return self._envelope(node_key, _SIGNALS[tool], None, "unknown", code, exc.reason)
+            if exc.code in ("E_NOT_FOUND", "E_ALLOWLIST_DENIED"):
+                return self._not_found(node_key, _SIGNALS[tool])
+            return self._envelope(node_key, _SIGNALS[tool], None, "unknown", exc.code, exc.reason)
         page = (
             None
             if (

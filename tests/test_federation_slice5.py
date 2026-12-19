@@ -27,6 +27,7 @@ from hermes_fleetwatch.federation.config import ConfigError, FederationConfig
 from hermes_fleetwatch.federation.consumer_auth import ConsumerAuth
 from hermes_fleetwatch.federation.crypto import keypair_from_seed
 from hermes_fleetwatch.federation.cursor import CursorKeyring, save_keyring_file
+from hermes_fleetwatch.federation.errors import FederationError
 from hermes_fleetwatch.federation.hub import HubCore
 from hermes_fleetwatch.federation.loopback import LoopbackHttpTransport
 from hermes_fleetwatch.federation.node import (
@@ -35,6 +36,7 @@ from hermes_fleetwatch.federation.node import (
     NodeIdentity,
     synthetic_identity,
 )
+from hermes_fleetwatch.federation.query import HubQueryClient
 from hermes_fleetwatch.federation.schemas import REQUEST_KINDS
 from hermes_fleetwatch.federation.serve import (
     HubServeServer,
@@ -49,7 +51,14 @@ from hermes_fleetwatch.federation.templates import (
     service_command,
 )
 from hermes_fleetwatch.mcp_server import server as server_mod
-from tests.test_federation_query import CONSUMER_TOKEN, NODE_A, SECRET, T0, _build_env
+from tests.test_federation_query import (
+    CONSUMER_TOKEN,
+    NODE_A,
+    SECRET,
+    T0,
+    _build_env,
+    _core_fields,
+)
 from tests.test_mcp_server import _run
 
 CONSUMER_ID = "slice5-consumer"
@@ -210,6 +219,157 @@ def _serve_config(
     path = tmp_path / "federation.json"
     path.write_text(json.dumps(raw), encoding="utf-8")
     return path
+
+
+OTHER_CONSUMER_TOKEN = "synthetic-other-consumer-token-not-real"
+
+
+def _start_serve(
+    tmp_path: Path, consumers: dict[str, Any] | None = None
+) -> tuple[dict[str, Path], HubCore, HubServeServer]:
+    tls = _tls_files(tmp_path)
+    config_path = _serve_config(tmp_path, tls, consumers=consumers)
+    cfg = FederationConfig.from_mapping(json.loads(config_path.read_text(encoding="utf-8")))
+    hub, server = create_hub_server(cfg, clock=FakeClock(T0), query_timeout_s=0.5)
+    server.start()
+    return tls, hub, server
+
+
+def _post_consumer_query(
+    server: HubServeServer,
+    tls: dict[str, Path],
+    payload: Any,
+    *,
+    token: str = CONSUMER_TOKEN,
+) -> tuple[int, dict[str, Any]]:
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.load_verify_locations(str(tls["ca"]))
+    context.load_cert_chain(str(tls["client_cert"]), str(tls["client_key"]))
+    context.check_hostname = True
+    context.verify_mode = ssl.CERT_REQUIRED
+    conn = http.client.HTTPSConnection("127.0.0.1", server.port, timeout=5, context=context)
+    try:
+        conn.request(
+            "POST",
+            "/v1/consumer/query",
+            body=json.dumps(payload),
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {token}",
+            },
+        )
+        response = conn.getresponse()
+        raw = response.read()
+        return response.status, json.loads(raw.decode("utf-8"))
+    finally:
+        conn.close()
+
+
+@pytest.mark.federation
+def test_consumer_query_denied_v10_kind_is_not_found(tmp_path: Path) -> None:
+    kinds = sorted(set(REQUEST_KINDS) - {"task_detail"})
+    consumers = {
+        CONSUMER_ID: {
+            "nodes": [NODE_A],
+            "boards": ["alpha"],
+            "profiles": ["alpha"],
+            "max_detail": "on-demand",
+            "kinds": kinds,
+        }
+    }
+    tls, hub, server = _start_serve(tmp_path, consumers)
+    try:
+        hub.register_consumer(
+            "slice5-lookup-consumer",
+            OTHER_CONSUMER_TOKEN,
+            {
+                "nodes": [NODE_A],
+                "boards": ["alpha"],
+                "profiles": ["alpha"],
+                "max_detail": "on-demand",
+                "kinds": list(REQUEST_KINDS),
+            },
+        )
+        payload = {
+            "tool": "fleet_task_detail",
+            "node_key": NODE_A,
+            "args": {"board": "alpha", "task_id": "t1"},
+        }
+        status, denied = _post_consumer_query(server, tls, payload)
+        assert status == 200
+        assert denied["state"] == "unknown" and denied["code"] == "E_NOT_FOUND"
+        assert denied["reason"] == "not found" and denied["value"] is None
+        assert "E_ALLOWLIST_DENIED" not in json.dumps(denied)
+
+        # No-oracle: a denied v1.0 kind is indistinguishable from a missing board.
+        missing_payload = {
+            "tool": "fleet_task_detail",
+            "node_key": NODE_A,
+            "args": {"board": "beta", "task_id": "t1"},
+        }
+        status2, missing = _post_consumer_query(
+            server, tls, missing_payload, token=OTHER_CONSUMER_TOKEN
+        )
+        assert status2 == 200
+        assert _core_fields(denied) == _core_fields(missing)
+    finally:
+        server.stop()
+        hub.close()
+
+
+@pytest.mark.federation
+def test_consumer_query_canonicalizes_v10_builder_allowlist_denied(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tls = _tls_files(tmp_path)
+    config_path = _serve_config(tmp_path, tls)
+    cfg = FederationConfig.from_mapping(json.loads(config_path.read_text(encoding="utf-8")))
+    hub, server = create_hub_server(cfg, clock=FakeClock(T0), query_timeout_s=0.5)
+
+    def deny(*_args: Any, **_kwargs: Any) -> Any:
+        raise FederationError("E_ALLOWLIST_DENIED", "consumer scope does not permit task_detail")
+
+    monkeypatch.setattr(HubQueryClient, "_build_query", deny)
+    server.start()
+    try:
+        payload = {
+            "tool": "fleet_task_detail",
+            "node_key": NODE_A,
+            "args": {"board": "alpha", "task_id": "t1"},
+        }
+        status, denied = _post_consumer_query(server, tls, payload)
+        assert status == 200
+        assert _core_fields(denied) == (
+            "unknown",
+            "E_NOT_FOUND",
+            "not found",
+            None,
+            f"hub/{NODE_A}",
+        )
+        assert "E_ALLOWLIST_DENIED" not in json.dumps(denied)
+        assert "scope does not permit" not in json.dumps(denied)
+    finally:
+        server.stop()
+        hub.close()
+
+
+@pytest.mark.federation
+def test_consumer_query_rejects_empty_node_key_at_serve(tmp_path: Path) -> None:
+    tls, hub, server = _start_serve(tmp_path)
+    try:
+        payload = {
+            "tool": "fleet_task_detail",
+            "node_key": "",
+            "args": {"board": "alpha", "task_id": "t1"},
+        }
+        status, body = _post_consumer_query(server, tls, payload)
+        assert status == 400
+        assert body["error"] == "E_SCHEMA_MISMATCH"
+        assert body["reason"] == "tool and node_key must be non-empty strings"
+        assert CONSUMER_TOKEN not in json.dumps(body)
+    finally:
+        server.stop()
+        hub.close()
 
 
 @pytest.mark.federation
