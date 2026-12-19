@@ -301,6 +301,8 @@ Token/cost aggregation and the agent inventory are specified in
 [`docs/fleet-usage.md`](docs/fleet-usage.md); the configured-provider inventory and why
 provider limits cannot be observed are in
 [`docs/fleet-providers.md`](docs/fleet-providers.md).
+The M5 Hub/Tailscale federation design (proposal only, not implemented or approved) is in
+[`docs/design/m5-hub-federation.md`](docs/design/m5-hub-federation.md).
 
 ## Ops update (M3.3)
 
