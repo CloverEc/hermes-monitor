@@ -20,7 +20,7 @@ from .errors import FederationError
 from .schemas import protocol_range
 
 _CONSUMER_ID_RE: Final = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$")
-_FINGERPRINT_RE: Final = re.compile(r"^[0-9a-f]{16,128}$")
+_FINGERPRINT_RE: Final = re.compile(r"^(?:sha256:)?[0-9a-f]{16,128}$")
 _EXACT_KEYS: Final = {
     "version",
     "hub_url",

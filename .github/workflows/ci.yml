@@ -64,10 +64,11 @@ jobs:
         # The QA-001 profile-scope module drives tools through the MCP client surface
         # (tests.test_mcp_server._call), so it belongs to the extra-guarded group like
         # the server suite itself; the mcp job below runs it in the full suite.
-        # tests/test_federation_v11.py, tests/test_federation_slice3.py and
-        # tests/test_federation_slice5.py import the MCP server and tests.test_mcp_server._run
-        # at module scope, so the core job must ignore them (marker deselection alone cannot
-        # prevent the import error); the federation job below runs them with both extras.
+        # tests/test_federation_v11.py, tests/test_federation_slice3.py,
+        # tests/test_federation_slice5.py and tests/test_federation_slice6.py import the
+        # MCP server (and mcp SDK helpers) at module scope, so the core job must ignore
+        # them (marker deselection alone cannot prevent the import error); the federation
+        # job below runs them with both extras.
         # Core tests (including federation-disabled proofs) run without cryptography;
         # tests needing the optional federation extra are deselected, never skipped.
         run: >-
@@ -78,6 +79,7 @@ jobs:
           --ignore=tests/test_federation_v11.py
           --ignore=tests/test_federation_slice3.py
           --ignore=tests/test_federation_slice5.py
+          --ignore=tests/test_federation_slice6.py
 
   federation:
     name: federation (${{ matrix.os }}, py${{ matrix.python }})
@@ -116,8 +118,8 @@ jobs:
               if "::" in line
           ]
           print(f"collected federation tests: {len(ids)}")
-          if len(ids) < 62:
-              raise SystemExit(f"expected >= 62 federation tests, collected {len(ids)}")
+          if len(ids) < 67:
+              raise SystemExit(f"expected >= 67 federation tests, collected {len(ids)}")
           PY
       - name: pytest (federation marker only, no skips allowed)
         run: |
@@ -146,8 +148,8 @@ jobs:
               raise SystemExit(f"federation tests must not be skipped: {skipped}")
           if failed:
               raise SystemExit(f"federation tests failed: {failed}")
-          if len(cases) < 62:
-              raise SystemExit(f"expected >= 62 federation tests, ran {len(cases)}")
+          if len(cases) < 67:
+              raise SystemExit(f"expected >= 67 federation tests, ran {len(cases)}")
           PY
 
   mcp:
