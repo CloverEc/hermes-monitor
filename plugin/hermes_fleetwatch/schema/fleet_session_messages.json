@@ -73,6 +73,10 @@
         "type": "string",
         "pattern": "^[0-9a-f]{16}$",
         "description": "Opaque token from a previous chunk; exactly 16 lowercase hex characters. A SHA-256 prefix over the domain-tagged (fm44-redacted-v1), fully-redacted publishable representation of the stored body, never the raw row: a visible edit or a redaction-policy change makes it stale, while a difference redaction erases does not. A mismatch answers E_CONTENT_STALE: restart from content_offset 0. Shorter or non-hex tokens are rejected as E_PARSE."
+      },
+      "node_key": {
+       "type": ["string", "null"],
+       "description": "Federated node_key of a joined node. When set, the read is fetched on demand through the Hub (Hub query must be configured; default off). When absent, the existing local read path is unchanged."
       }
     },
     "required": ["profile", "session"],

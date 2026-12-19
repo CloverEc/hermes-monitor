@@ -7,8 +7,9 @@ from __future__ import annotations
 
 from typing import Final
 
-PROTOCOL_VERSION: Final = "1.0"
-SUPPORTED_PROTOCOL_VERSIONS: Final = ("1.0",)
+PROTOCOL_VERSION: Final = "1.1"
+SUPPORTED_PROTOCOL_VERSIONS: Final = ("1.0", "1.1")
+VALID_PROTOCOL_VERSIONS: Final = ("1.0", "1.1")
 
 # Transport / cadence
 LONG_POLL_WAIT_S: Final = 25
@@ -31,8 +32,30 @@ SUSPECT_CLEAR_S: Final = 600
 SUSPECT_THRESHOLD: Final = 3
 
 # Replay / clocks
-CLOCK_SKEW_S: Final = 120
+CLOCK_SKEW_S: Final = 30  # v1.1 RC-1: replay-store expiry is cad + CLOCK_SKEW_S
 NONCE_CACHE_S: Final = 600  # 10 min > 2 * CLOCK_SKEW_S
+
+# v1.1 continuation tokens (fwq2)
+CURSOR_TTL_S: Final = 900
+CURSOR_MAX_CHAIN_S: Final = 3600
+CURSOR_ROTATION_OVERLAP_S: Final = 1200
+CURSOR_MAX_TOKEN_LEN: Final = 4096
+CURSOR_MAX_NODE_CHARS: Final = 2048
+
+# v1.1 content caps
+TASK_PAGE_BUDGET_BYTES: Final = 65536
+NEW_VALUE_BUDGET_BYTES: Final = 65536
+MAX_TITLE_CHARS: Final = 250
+MAX_SESSION_TITLE_CHARS: Final = 200
+MAX_LABEL_ENTRIES: Final = 16
+MAX_LABEL_CHARS: Final = 64
+MAX_AGENT_LIST_ENTRIES: Final = 16
+MAX_AGENT_LIST_KEY_CHARS: Final = 32
+MAX_AGENT_LIST_VALUE_CHARS: Final = 128
+MAX_WHY_ENTRIES: Final = 8
+MAX_WHY_CHARS: Final = 80
+MAX_REDACTION_ENTRIES: Final = 8
+MAX_REDACTION_CHARS: Final = 200
 
 # Enrollment / credentials
 INVITE_TTL_S: Final = 900
@@ -64,6 +87,8 @@ HUB_CAPABILITIES: Final = (
     "continuation",
     "session_search",
     "session_relations",
+    "v11_kinds",
+    "stopped_state",
 )
 
 #: Limits table returned in hello_ack/join_ack.

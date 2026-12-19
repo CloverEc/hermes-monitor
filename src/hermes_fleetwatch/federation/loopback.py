@@ -83,13 +83,21 @@ class _LoopbackServer(ThreadingHTTPServer):
 class LoopbackHubServer:
     """Owns a 127.0.0.1-only ephemeral HTTP server for tests/manual synthetic demos."""
 
-    def __init__(self, hub: Any, *, host: str = _ALLOWED_HOST, port: int = 0) -> None:
+    def __init__(
+        self,
+        hub: Any,
+        *,
+        host: str = _ALLOWED_HOST,
+        port: int = 0,
+        ssl_context: Any = None,
+    ) -> None:
         if host != _ALLOWED_HOST:
             raise ValueError("loopback server may bind only 127.0.0.1")
         if port != 0:
             # Ephemeral-only keeps parallel tests from colliding and avoids implying a service.
             raise ValueError("loopback server uses an ephemeral port (port=0)")
         self.hub = hub
+        self._ssl_context = ssl_context
         self._server: _LoopbackServer | None = None
         self._thread: threading.Thread | None = None
         self.host = host
@@ -99,6 +107,8 @@ class LoopbackHubServer:
         if self._server is not None:
             return self
         server = _LoopbackServer((self.host, 0), self.hub)
+        if self._ssl_context is not None:
+            server.socket = self._ssl_context.wrap_socket(server.socket, server_side=True)
         self.port = int(server.server_address[1])
         thread = threading.Thread(
             target=server.serve_forever,
@@ -115,7 +125,8 @@ class LoopbackHubServer:
     def base_url(self) -> str:
         if self.port is None:
             raise RuntimeError("loopback server is not started")
-        return f"http://{self.host}:{self.port}"
+        scheme = "https" if self._ssl_context is not None else "http"
+        return f"{scheme}://{self.host}:{self.port}"
 
     def stop(self) -> None:
         server = self._server
@@ -139,14 +150,16 @@ class LoopbackHubServer:
 class LoopbackHttpTransport:
     """HTTP/1.1 client transport restricted to a 127.0.0.1 loopback server."""
 
-    def __init__(self, base_url: str, *, timeout: float = 35.0) -> None:
+    def __init__(self, base_url: str, *, timeout: float = 35.0, ssl_context: Any = None) -> None:
         parsed = urlsplit(base_url)
-        if parsed.scheme != "http":
-            raise ValueError("loopback transport requires http://127.0.0.1:<port>")
+        if parsed.scheme not in ("http", "https"):
+            raise ValueError("loopback transport requires http(s)://127.0.0.1:<port>")
         if parsed.hostname != _ALLOWED_HOST:
             raise ValueError("loopback transport may connect only to 127.0.0.1")
         if parsed.port is None:
             raise ValueError("loopback transport requires an explicit port")
+        self.scheme = parsed.scheme
+        self._ssl_context = ssl_context
         self.host = _ALLOWED_HOST
         self.port = int(parsed.port)
         self.timeout = float(timeout)
@@ -156,7 +169,12 @@ class LoopbackHttpTransport:
         if not isinstance(path, str) or not path.startswith("/"):
             raise ValueError("request path must start with '/'")
         self.requests.append((method.upper(), path))
-        conn = http.client.HTTPConnection(self.host, self.port, timeout=self.timeout)
+        if self.scheme == "https":
+            conn: http.client.HTTPConnection = http.client.HTTPSConnection(
+                self.host, self.port, timeout=self.timeout, context=self._ssl_context
+            )
+        else:
+            conn = http.client.HTTPConnection(self.host, self.port, timeout=self.timeout)
         try:
             conn.request(method.upper(), path, body=bytes(body), headers=dict(headers))
             response = conn.getresponse()

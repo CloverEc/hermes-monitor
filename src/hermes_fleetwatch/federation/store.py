@@ -55,7 +55,8 @@ CREATE TABLE IF NOT EXISTS credentials (
     retire_at INTEGER,
     revoked_at INTEGER,
     rotated_from TEXT,
-    suspect_until INTEGER NOT NULL DEFAULT 0
+    suspect_until INTEGER NOT NULL DEFAULT 0,
+    protocol_version TEXT NOT NULL DEFAULT '1.0'
 );
 CREATE INDEX IF NOT EXISTS idx_credentials_node ON credentials(node_key);
 CREATE TABLE IF NOT EXISTS sessions (
@@ -65,7 +66,8 @@ CREATE TABLE IF NOT EXISTS sessions (
     seq_last INTEGER NOT NULL DEFAULT 0,
     active INTEGER NOT NULL DEFAULT 1,
     created_at INTEGER NOT NULL,
-    last_seen_at INTEGER NOT NULL
+    last_seen_at INTEGER NOT NULL,
+    protocol_version TEXT NOT NULL DEFAULT '1.0'
 );
 CREATE INDEX IF NOT EXISTS idx_sessions_cred ON sessions(credential_id);
 CREATE TABLE IF NOT EXISTS nonces (
@@ -129,7 +131,14 @@ CREATE TABLE IF NOT EXISTS consumers (
     consumer_id TEXT PRIMARY KEY,
     token_hash TEXT NOT NULL UNIQUE,
     scopes TEXT NOT NULL,
-    rate_limit_per_min INTEGER NOT NULL DEFAULT 30
+    rate_limit_per_min INTEGER NOT NULL DEFAULT 30,
+    state TEXT NOT NULL DEFAULT 'active'
+);
+CREATE TABLE IF NOT EXISTS cursor_replay (
+    cid TEXT NOT NULL,
+    jti TEXT NOT NULL,
+    expires_at INTEGER NOT NULL,
+    PRIMARY KEY (cid, jti)
 );
 """
 
@@ -176,6 +185,22 @@ class HubStore:
             pass
         with self._lock:
             self._conn.executescript(_SCHEMA)
+            self._migrate()
+
+    def _migrate(self) -> None:
+        """Additive v1.1 column migrations for stores created by v1.0."""
+        columns = {
+            "credentials": {"protocol_version": "TEXT NOT NULL DEFAULT '1.0'"},
+            "sessions": {"protocol_version": "TEXT NOT NULL DEFAULT '1.0'"},
+            "consumers": {"state": "TEXT NOT NULL DEFAULT 'active'"},
+        }
+        for table, wanted in columns.items():
+            existing = {
+                row[1] for row in self._conn.execute(f"PRAGMA table_info({table})").fetchall()
+            }
+            for column, ddl in wanted.items():
+                if column not in existing:
+                    self._conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
 
     def close(self) -> None:
         with self._lock:
@@ -281,13 +306,14 @@ class HubStore:
         public_key: str,
         created_at: int,
         rotated_from: str | None = None,
+        protocol_version: str = "1.0",
     ) -> None:
         with self._tx() as conn:
             conn.execute(
                 "INSERT INTO credentials(credential_id, node_key, public_key, state, "
-                "created_at, rotated_from) "
-                "VALUES (?, ?, ?, 'active', ?, ?)",
-                (credential_id, node_key, public_key, created_at, rotated_from),
+                "created_at, rotated_from, protocol_version) "
+                "VALUES (?, ?, ?, 'active', ?, ?, ?)",
+                (credential_id, node_key, public_key, created_at, rotated_from, protocol_version),
             )
 
     def credential_get(self, credential_id: str) -> dict[str, Any] | None:
@@ -309,7 +335,7 @@ class HubStore:
             ]
 
     def credential_update(self, credential_id: str, **fields: Any) -> None:
-        allowed = {"state", "retire_at", "revoked_at", "suspect_until"}
+        allowed = {"state", "retire_at", "revoked_at", "suspect_until", "protocol_version"}
         bad = set(fields) - allowed
         if bad:
             raise ValueError(f"unexpected credential fields: {sorted(bad)}")
@@ -345,14 +371,21 @@ class HubStore:
             ]
 
     def session_create(
-        self, *, session_id: str, credential_id: str, node_key: str, seq_last: int, now: int
+        self,
+        *,
+        session_id: str,
+        credential_id: str,
+        node_key: str,
+        seq_last: int,
+        now: int,
+        protocol_version: str = "1.0",
     ) -> None:
         with self._tx() as conn:
             conn.execute(
                 "INSERT INTO sessions(session_id, credential_id, node_key, seq_last, active, "
-                "created_at, last_seen_at) "
-                "VALUES (?, ?, ?, ?, 1, ?, ?)",
-                (session_id, credential_id, node_key, seq_last, now, now),
+                "created_at, last_seen_at, protocol_version) "
+                "VALUES (?, ?, ?, ?, 1, ?, ?, ?)",
+                (session_id, credential_id, node_key, seq_last, now, now, protocol_version),
             )
 
     def session_deactivate_all(self, credential_id: str) -> int:
@@ -674,6 +707,26 @@ class HubStore:
             out = dict(row)
             out["scopes"] = json.loads(out["scopes"])
             return out
+
+    def consumer_revoke(self, consumer_id: str, state: str = "revoked") -> int:
+        with self._tx() as conn:
+            cur = conn.execute(
+                "UPDATE consumers SET state = ? WHERE consumer_id = ?", (state, consumer_id)
+            )
+            return cur.rowcount
+
+    def cursor_jti_consume(self, cid: str, jti: str, expires_at: int, now: int) -> bool:
+        """Atomically mark (cid, jti) consumed; False on duplicate or race."""
+        with self._tx() as conn:
+            conn.execute("DELETE FROM cursor_replay WHERE expires_at < ?", (now,))
+            try:
+                conn.execute(
+                    "INSERT INTO cursor_replay(cid, jti, expires_at) VALUES (?, ?, ?)",
+                    (cid, jti, expires_at),
+                )
+            except sqlite3.IntegrityError:
+                return False
+            return True
 
 
 def _metadata_only(obj: dict[str, Any]) -> dict[str, Any]:
