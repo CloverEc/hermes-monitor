@@ -544,4 +544,166 @@ claim liveness/lifecycle that the durable columns do not prove.
 | `workers_list` | none | `board`, `profile`, `task_id`, `run_id`, `include_stopped` | worker row + board row | 200 | 64 KiB |
 | `session_detail` | `profile`, `session_id` | none | one session row | 1 | 64 KiB |
 
+## 6. State vocabulary and state matrix (additive)
+
+### 6.1 Envelope state enum
+
+v1.0 states and their meanings are unchanged: `ok`, `stale`, `unreachable`, `empty`,
+`unknown`. v1.1 adds exactly one envelope state:
+
+**`stopped`** — positive, durable evidence that the specifically targeted worker run
+has ended in a recorded terminal/stopped state (§5.5). It is an outcome state, not an
+error: `code` is `null`, `value` carries the stopped worker row with `worker_state:
+"stopped"` and `stop_evidence`, and it is legal only on a v1.1 session and only for a
+target-specific `workers_list` request. It is never a default, never a fallback for a
+failed/empty read, and never produced from cached data while the node is stale,
+unreachable, disconnected, revoked, or incompatible.
+
+Formal enum for v1.1: `ok | stale | unreachable | empty | unknown | stopped`.
+
+The distinctions below are normative and boundary-tested:
+
+| State | Positive meaning | May carry rows/value? | `code` | Must never be used for |
+| --- | --- | --- | --- | --- |
+| `ok` | Connected node completed the read and at least one item was found (or a single object was found); all returned rows are valid. | Yes | `null` (unless the v1.0 partial-page rule explicitly applies; new kinds keep `null` when at least one row is valid) | A failed/denied/disabled read, a target miss, a timeout, or a stale cache. |
+| `empty` | Connected node completed a **successful zero-row** list read; no item exists in the requested, allowlisted scope; all counts that exist are genuinely zero; `has_more:false`, `next_cursor:null`, `live:true`. A successful never-match filter (including a hidden-profile filter whose answer must be indistinguishable from a never-matching name) is this ordinary empty page, not an unavailable source. | Yes, with empty kind-specific list (`boards`/`tasks`/`agents`/`workers: []`), `count:0`; single-object kinds never use `empty` | `null` | A disabled/unavailable/denied/revoked/incompatible source, empty export allowlist, or a single-object miss. |
+| `stopped` | Connected v1.1 node returned positive durable terminal worker evidence for the targeted `task_id`/`run_id`. | Yes, stopped worker row + `stop_evidence`; no `next_cursor` | `null` | Silence, missing heartbeat, claim expiry, PID absence, unread board, timeout, stale/unreachable node, unfiltered list, or v1.0 session. |
+| `stale` | The Hub knows the node's live state is stale (last heartbeat age ≥90 s and <180 s, or the node marks its own source stale), or a bounded freshness window has elapsed. Snapshot reads may show `last_good_at`; new on-demand summary/detail reads are not answered from cache. | No value for new v1.1 kinds (`value:null`); snapshot metadata only under v1.0 snapshot rules | `E_STALE_BUDGET` (or the node's canonical existing stale code) | Fresh data, `empty`, `stopped`, or an unqualified success. |
+| `unreachable` | The node/session cannot be reached or the whole requested source cannot be read (disconnected, no active session, poll/request timeout, queue full, board database absent/unreadable, transport failure). A list may still include readable rows with per-row states and the worst row state/code; the whole-read failure carries `value:null`. | Only partial-list rows with explicit row states; never fabricated zero counts | e.g. `E_TRANSPORT_UNAVAILABLE`, `E_UNAVAILABLE`, `E_NOT_FOUND`, `E_REQUEST_EXPIRED`, `E_QUEUE_FULL`, `E_PARTIAL_NODE` | A completed zero-row read, a `stopped` target, or a successful cached answer. |
+| `unknown` | The answer cannot be established: missing/denied target (no-oracle `E_NOT_FOUND`), revoked node/consumer, incompatible protocol, disabled kanban/federation, invalid consumer auth config, schema/internal/parse/scope-ambiguous failure, or invalid continuation token. | No `value` (`null`) for whole-answer failures; no fabricated rows | `E_NOT_FOUND`, `E_REVOKED`, `E_CONSUMER_REVOKED`, `E_PROTOCOL_VERSION_MISMATCH`, `E_CURSOR_INVALID`, `E_KANBAN_DISABLED`, `E_KANBAN_SCOPE_AMBIGUOUS`, `E_SCHEMA_MISMATCH`, `E_INTERNAL`, `E_FEDERATION_DISABLED`, `E_AUTH_CONFIG_INVALID`, `E_AUTH_DENIED` | `empty`, `stopped`, or a local fallback result. |
+
+`unknown` covers both "not established" and "denied/missing" because no-oracle requires
+an unauthorised resource to be indistinguishable from a missing one. It is never
+rendered as an empty list.
+
+### 6.2 Additive envelope fields
+
+- Optional `live` boolean on v1.1 envelopes: `true` only when the answer came from a
+  currently connected node/session; `false` when the Hub produced the answer from
+  staleness, unreachability, revocation, incompatibility, or fail-closed suppression.
+  A v1.1 node/Hub MAY omit it; a v1.1 Hub MUST include it on consumer-visible envelopes
+  for new kinds. v1.0 peers ignore it as an unknown optional field.
+- Optional `last_good_at` integer Unix seconds: set only when a cached last-good
+  **metadata** snapshot exists and the top-level state is `stale` or `unreachable` (or
+  on v1.0 snapshot success as already allowed). It never promotes a response to `ok`,
+  `empty` or `stopped`; for the new on-demand kinds `value` remains `null` while
+  `last_good_at` is advisory metadata only. On revoked/incompatible responses it is
+  `null` (no cached value is surfaced).
+
+### 6.3 Hub state composition (fail-closed order)
+
+The Hub evaluates overrides in this fixed order and stops at the first applicable rule;
+a lower rule never overrides a higher one:
+
+1. **Consumer authentication/scope**: invalid/revoked consumer, missing consumer config,
+   or v1.1 consumer not authorised → `unknown` with the appropriate code, `value:null`,
+   `live:false`; no node request is created or queued. A denied resource/kind/detail is
+   canonicalised to `unknown`/`E_NOT_FOUND`.
+2. **Version compatibility**: no common version or session/header mismatch →
+   `unknown`/`E_PROTOCOL_VERSION_MISMATCH`, `value:null`, `live:false`; no cached rows.
+3. **Node revocation**: revoked node/session → `unknown`/`E_REVOKED`, `value:null`,
+   `live:false`; no queueing, no cached rows, `last_good_at:null`.
+4. **Node transport/session availability**: no active session or disconnected →
+   `unreachable`/`E_TRANSPORT_UNAVAILABLE`, `value:null`, `live:false`; new requests are
+   not queued; cached rows are not returned (`last_good_at` advisory metadata only).
+5. **Freshness**: node stale (90–179 s) → `stale`/`E_STALE_BUDGET`, `value:null`,
+   `live:false` for new on-demand kinds; node unreachable (≥180 s) or request timeout/
+   queue full → `unreachable` with the canonical code, `value:null`, `live:false`.
+6. **Live node response**: pass through only a response that arrived on a connected
+   `1.1` session and passed signature/schema validation: `ok`, `empty`, `stopped`,
+   `stale`, `unreachable` or `unknown` exactly as its validated payload/evidence
+   supports. The Hub never upgrades a node `unknown`/`unreachable`/`stale` to `empty` or
+   `stopped`, never synthesises `stopped` from a missing row, and never fills `value`
+   for a non-ok state except the partial-list rule in §5.1/§6.4.
+7. **Disconnect during an in-flight request**: if the session drops, is revoked, or a
+   response is missing/invalid before the deadline, cancel/expire the request and
+   return `unreachable` (or `unknown`/`E_REVOKED` if revoked) with `value:null`; never
+   return `empty`/`stopped` and never return a partial page as complete (`has_more`
+   must be truthful and `next_cursor` absent on the error).
+
+For a `1.1` node response that carries `state:"stopped"` or `worker_state:"stopped"`
+without the full evidence object, or on a session negotiated `1.0`, the Hub treats the
+message as schema-mismatched/invalid: it does not accept the stopped state, does not map
+it to `empty`, and fails closed (`unknown`/`E_SCHEMA_MISMATCH`).
+
+### 6.4 State matrix (required conformance truth table)
+
+For new v1.1 kinds; `live` applies to v1.1 consumer envelopes. "Value" is `null` unless
+stated; partial list means readable rows may be present with per-row states while the
+top-level state/code is the worst row state.
+
+| # | Condition | Session | Top-level state | Code | Value | live | last_good_at |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 1 | Completed read, ≥1 row, no row errors | connected 1.1 | `ok` | `null` | rows | true | absent/null |
+| 2 | Completed list read, genuinely zero rows (board/tasks/agents/workers unfiltered, or an ordinary successful never-match filter) | connected 1.1 | `empty` | `null` | kind list `[]`, `count:0`, `has_more:false`, `next_cursor:null` | true | absent/null |
+| 3 | Single-object target (`task_summary`, `agent_summary`, `session_detail`, targeted worker) exists | connected 1.1 | `ok` | `null` | one object | true | absent/null |
+| 4 | Target missing **or** denied (board/task/agent/session/run) | connected 1.1 | `unknown` | `E_NOT_FOUND` | null | true | absent/null |
+| 5 | Consumer scope/allowlist denies a kind/detail/resource, or export allowlist empty | connected or local | `unknown` | `E_NOT_FOUND` | null | false or true as applicable | absent/null |
+| 6 | Targeted `workers_list` latest durable record positively terminal closed with `ended_at` and evidence, no later open claim | connected 1.1 | `stopped` | `null` | stopped worker row + `stop_evidence` | true | absent/null |
+| 7 | Targeted worker has an open durable claim (not proven alive) | connected 1.1 | `ok` | `null` | row `worker_state:"active_claim"`, `liveness_proven:false` | true | absent/null |
+| 8 | Targeted worker has an open/expired claim with no durable terminal record | connected 1.1 | `ok` | `null` | row `worker_state:"unknown"` | true | absent/null |
+| 9 | Unfiltered `workers_list` completed read, zero open claims and no included stopped rows | connected 1.1 | `empty` | `null` | workers `[]`, count 0, board entries `empty` with counts 0 | true | absent/null |
+| 10 | Board database absent for an allowlisted board (`tasks_list` whole target; per-row in lists) | connected 1.1 | `unreachable` (whole) / worst row | `E_NOT_FOUND` (absent) | null for whole; row counts `null` | true if node live, false if node unreachable | absent/null |
+| 11 | Board/source unreadable, corrupt schema, read error | connected 1.1 | `unreachable`/`unknown` | `E_UNAVAILABLE`/`E_SCHEMA_MISMATCH` | null; row counts null | true | absent/null |
+| 12 | Kanban disabled | connected 1.1 | `unknown` | `E_KANBAN_DISABLED` | null | true | absent/null |
+| 13 | Scope ambiguous across homes | connected 1.1 | `unknown` | `E_KANBAN_SCOPE_AMBIGUOUS` | null | true | absent/null |
+| 14 | Malformed params/response or internal error | connected 1.1 | `unknown` | `E_SCHEMA_MISMATCH`/`E_INTERNAL` | null | true | absent/null |
+| 15 | Node stale (90–179 s since heartbeat) | any | `stale` | `E_STALE_BUDGET` | null for new kinds | false | nullable metadata only |
+| 16 | Node no active session / disconnected (including during query) | none | `unreachable` | `E_TRANSPORT_UNAVAILABLE` | null | false | nullable metadata only |
+| 17 | Node unreachable ≥180 s, poll timeout, request expired, queue full | any | `unreachable` | `E_TRANSPORT_UNAVAILABLE` / `E_REQUEST_EXPIRED` / `E_QUEUE_FULL` | null | false | nullable metadata only |
+| 18 | Node revoked | any | `unknown` | `E_REVOKED` | null | false | null |
+| 19 | No common version / header-session mismatch / old peer `E_PROTOCOL_UNSUPPORTED` | any | `unknown` | `E_PROTOCOL_VERSION_MISMATCH` (or terminal `incompatible` classification locally) | null | false | null |
+| 20 | Consumer token revoked | consumer | `unknown` | `E_CONSUMER_REVOKED` | null | false | absent/null |
+| 21 | Consumer token missing/invalid | consumer | `unknown` | `E_AUTH_DENIED` | null | false | absent/null |
+| 22 | Continuation token malformed/tampered/expired/replayed/scope-mismatch/key retired | consumer | `unknown` | `E_CURSOR_INVALID` | null | false | absent/null |
+| 23 | Federation disabled locally while `node_key` supplied | local MCP | `unknown` | `E_FEDERATION_DISABLED` | null | false | absent/null |
+| 24 | Consumer auth file missing/bad mode/bad owner/symlink/invalid schema | local MCP | `unknown` | `E_AUTH_CONFIG_INVALID` | null | false | absent/null |
+| 25 | Partial list: some rows readable, some row `unreachable`/`unknown` | connected 1.1 | worst row state (`unreachable` > `unknown` > `stale` > `ok` > `empty`) | worst row's canonical code | readable rows + unread rows with null counts; tail dropped only if >64 KiB | true | absent/null |
+| 26 | Worker-stopped row seen on v1.0 session or evidence fields absent | v1.0 / malformed 1.1 | `unknown` | `E_SCHEMA_MISMATCH` (never accepted as `stopped`) | null | false | absent/null |
+| 27 | Snapshot last-good while node stale/unreachable | v1.0 snapshot or v1.1 metadata | `stale`/`unreachable` (never `ok`/`empty`/`stopped`) | relevant stale/unreachable code | only v1.0-allowed snapshot; new kinds null | false | set |
+
+Invariants (asserted by tests):
+
+- `empty` implies a connected node, a completed successful read, `live:true`,
+  `code:null`, zero items, and no error rows; unavailable/denied/revoked/incompatible/
+  disabled/empty-allowlist cases never produce it.
+- `stopped` implies a connected v1.1 node, targeted worker request, positive durable
+  evidence, `code:null`, and `live:true`; silence/timeout/staleness/unreachability never
+  produce it, and it never overrides a higher fail-closed rule.
+- `unknown` responses carry no fabricated rows or zero counts; `value` is `null` (or
+  partial-list rows only where row states are explicit and the top-level code is the
+  worst state).
+- Every row whose source was not read has `null` counts/timestamps; `0`/`{}`/`[]` is
+  reserved for a read that succeeded and found nothing.
+- A disconnect/revocation/timeout never turns a previously known page into `ok`,
+  `empty`, or `stopped`; it yields `unreachable`/`unknown` with `value:null` (or partial
+  rows with explicit row states only if already read and valid) and halts further
+  requests fail closed.
+
+## 7. Error codes (additive)
+
+v1.0 codes keep their v1.0 HTTP statuses, retryability and meanings. New codes are
+additive; `E_PROTOCOL_VERSION_MISMATCH`, `E_CONSUMER_REVOKED`, `E_CURSOR_INVALID`,
+`E_FEDERATION_DISABLED` and `E_AUTH_CONFIG_INVALID` are the only additions to the v1.1
+error surface. `E_REVOKED` is the consumer-visible classification for a revoked node as
+in existing M5c mapping.
+
+| Code | Boundary / HTTP | Retryable | Trigger | Consumer-visible envelope |
+| --- | --- | --- | --- | --- |
+| `E_PROTOCOL_VERSION_MISMATCH` | Hub↔node join/hello/response: HTTP 400; v1.1 error message; also mapped at consumer | No | Well-formed `protocol_versions` ranges with empty intersection, selected version outside range, selected version not highest common, or header vs signed `PROTOCOL_VERSION` vs session version mismatch. Distinct from `E_SCHEMA_MISMATCH` (malformed shape) and from v1.0 `E_PROTOCOL_UNSUPPORTED` (unknown/malformed header value on an older Hub). | `state:"unknown"`, `code:"E_PROTOCOL_VERSION_MISMATCH"`, `value:null`, `live:false`. Node marks `incompatible` terminal, no tight retry, no fallback. |
+| `E_PROTOCOL_UNSUPPORTED` | Existing v1.0 Hub: HTTP 400 | No | v1.0 Hub cannot accept a header/version it does not know (including a v1.1-only advertised value). | v1.1 node maps it to the same terminal `incompatible` classification, preserving that the wire code came from an old peer; never `empty` and never local fallback. |
+| `E_CONSUMER_REVOKED` | Hub consumer boundary: HTTP 401 | No | A previously issued consumer identity/token has been revoked or its consumer record is disabled. Checked before cursor or query work; no node request/queueing, no cached value. | `state:"unknown"`, `code:"E_CONSUMER_REVOKED"`, `value:null`, `live:false`. Uniform for revoked/missing consumer grant where revocation is known; invalid/unknown token uses `E_AUTH_DENIED` below. |
+| `E_AUTH_DENIED` | Hub consumer boundary and node auth: HTTP 401 | No | Invalid/unknown token, signature failure, or other authentication failure. | `state:"unknown"`, `code:"E_AUTH_DENIED"` (or `E_REVOKED` when a node is revoked as existing M5c does), `value:null`, `live:false`. |
+| `E_CURSOR_INVALID` | Hub consumer continuation boundary (and local MCP before enqueue): HTTP 400 when surfaced as an error; MCP envelope otherwise | No | Any continuation-token failure: wrong prefix/version, malformed encoding/JSON, MAC mismatch, tampered `kid`/`cid`/scope/`exp`/`jti`/node cursor, expired token, already-consumed JTI (replay), cross-consumer/cross-node/cross-profile/cross-board/cross-kind/params/limit mismatch, retired/revoked signing key, or consumer revoked after issue. Response shape and timing class are identical for all causes (no oracle). | `state:"unknown"`, `code:"E_CURSOR_INVALID"`, `value:null`, `live:false`, no node call is made. Caller restarts from page 1 with a fresh request; no partial data and no silent reissue. |
+| `E_FEDERATION_DISABLED` | Local FleetWatch MCP (existing M5c code) | No | `node_key` supplied while federation is disabled in explicit config; or consumer auth is unavailable while federation is enabled. Never falls back to a local read. | `state:"unknown"`, `code:"E_FEDERATION_DISABLED"`, `value:null`, `live:false`. |
+| `E_AUTH_CONFIG_INVALID` | Local startup/MCP (`LOAD` failure, not sent on node wire) | No | Dedicated consumer-auth file missing/unreadable, not a regular file, symlink, wrong owner, mode not exactly `0600`, parse/type/unknown-key violation, unsupported version, missing required key, or invalid field values; also an attempted Hermes config/auth discovery is not performed and its absence fails here if config is incomplete. | `state:"unknown"`, `code:"E_AUTH_CONFIG_INVALID"`, `value:null`, `live:false`; never continues with anonymous/local fallback, never logs the token. |
+| `E_REVOKED` | Consumer-visible mapping (existing M5c) | No | Node/session revoked; fail closed with no cached rows. | `state:"unknown"`, `code:"E_REVOKED"`, `value:null`, `live:false`, `last_good_at:null`. |
+| `E_NOT_FOUND` | Hub↔node/consumer: existing v1.0 status | No | Missing or denied resource/scope, including all no-oracle denials canonicalised from internal `E_ALLOWLIST_DENIED`/`E_FORBIDDEN`/`E_KANBAN_SCOPE_AMBIGUOUS`. | `state:"unknown"`, `code:"E_NOT_FOUND"`; reason is the canonical path-free `"not found"` (or existing reason only when it cannot distinguish denied from missing), `value:null`. |
+| `E_ALLOWLIST_DENIED` | Internal only (audit/event) | No | Consumer kind/detail/node/board/profile outside scope or node export allowlist. | MUST NOT appear raw on a v1.1 consumer wire response; canonicalised to `E_NOT_FOUND` with byte-identical shape to a missing resource. Audit may record the distinction locally. |
+| `E_STALE_BUDGET`, `E_PARTIAL_NODE`, `E_QUEUE_FULL`, `E_REQUEST_EXPIRED`, `E_TRANSPORT_UNAVAILABLE`, `E_RATE_LIMITED`, `E_SCHEMA_MISMATCH`, `E_INTERNAL`, `E_UNAVAILABLE`, `E_KANBAN_DISABLED`, `E_KANBAN_SCOPE_AMBIGUOUS`, `E_PARSE`, `E_BUDGET_EXCEEDED` | Existing v1.0/M5c semantics | As v1.0 | Unchanged; the state matrix §6.4 determines the envelope state/code for new kinds. | As v1.0 plus §6.4; never `empty`/`stopped` for error conditions. |
+
+No new code is introduced for worker-stopped: it is the envelope state `stopped` with
+`code:null` and mandatory positive evidence. An implementation MUST NOT emit
+`E_WORKER_STOPPED` or overload an existing error code for it.
+
 <!-- APPEND -->
