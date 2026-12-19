@@ -14,6 +14,8 @@ repository, `hermes-monitor`.
 - **License:** MIT
 - **Status:** M3a session history landed (read-only `sessions` CLI group; §5.9 list/messages/search/relations with keyset cursors) and M3b ships the read-only MCP server (`hermes-fleetwatch-mcp`, optional `[mcp]` extra) over the same facade. The ChatGPT/Tunnel walkthrough is M3c.
 - **Python:** 3.10+ (base install stdlib only; the MCP server is the optional `[mcp]` extra)
+- **Federation (M5b, synthetic only):** manual-start `hermes-fleetwatch federation status|demo|doctor`
+  over in-process/test-only loopback transports with the optional `[federation]` (`cryptography`) extra; no real connection, services, or real keys yet — see [docs/federation.md](docs/federation.md).
 
 ## What it monitors
 
