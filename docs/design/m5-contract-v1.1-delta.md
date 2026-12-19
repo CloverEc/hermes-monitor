@@ -1,7 +1,8 @@
 # M5 Federation Wire Contract v1.1 Delta (M5c)
 
-Status: **PROPOSED CONTRACT AMENDMENT — docs only** (owner-approved direction, Plan A;
-pending `REVIEW-M5C-CONTRACT-20261219` before freeze and before M5b/M5c adoption).
+Status: **v1.1 frozen pending owner ack** (docs only; owner-approved direction, Plan A;
+independent review `REVIEW-M5C-CONTRACT-20261219` completed with all eight required
+changes applied — see §14).
 Date: 2026-12-19 (JST).
 Contract version: **1.1**. Protocol version: **1.1**.
 Normative base: `docs/design/m5-contract.md` v1.0, frozen 2026-12-18 (JST).
@@ -217,11 +218,15 @@ only on a session negotiated at `1.1`:
   256 KiB page ceiling; see `TASK_PAGE_BUDGET_BYTES = 65536` and the boards/detail
   64 KiB guards). If a page would exceed 64 KiB, rows are dropped from the tail, the
   response has `truncated: true`, `has_more: true`, a non-null `next_cursor`, the count
-  of returned items in `count`, and `dropped` > 0 in the value's page metadata. A
+  of returned items in `count`, and `dropped` > 0 at the top level of `value` (alongside
+  the envelope's `truncated: true`, `has_more: true`, and non-null `next_cursor`). A
   truncation that returns at least one row is not an error state and has `code: null`.
-- The response envelope fields are the frozen v1.0 fields (`schema_version`, signal,
-  value, state, code, reason, source, read_at, next_cursor, has_more, truncated) with the
-  state additions in §6 and optional additive fields `live` and `last_good_at`. `source`
+- The response envelope fields are the existing MCP envelope fields (encompassing the
+  v1.0 wire `response` fields plus implementation-level `signal`/`source`/
+  `schema_version`): `schema_version`, signal, value, state, code, reason, source,
+  read_at, next_cursor, has_more, truncated, with the v1.0 wire response also carrying
+  `type`, `request_id`, `redaction`, `bytes`, the state additions in §6, and optional
+  additive fields `live` and `last_good_at`. `source`
   on the wire is `node`/`hub/<node_key>` as v1.0, never a local path. `next_cursor` is
   `null` when `has_more` is false; when `has_more` is true it is a non-empty opaque
   cursor. A consumer-visible `next_cursor` on v1.1 is a `fwq2` token (§9).
@@ -284,8 +289,8 @@ Response `value` on a successful/partial list:
   board is enumerated or named.
 - A row's `state` is `ok`/`empty` for a completed read (`empty` only with
   `task_count: 0`, `counts_by_status` all-zero/empty, and `code: null`),
-  `unreachable` when an existing board database is absent/unreadable
-  (`E_NOT_FOUND`/`E_UNAVAILABLE`), or `unknown` for a local schema/parse/policy failure.
+  `unreachable` when an existing board database is absent (`E_NOT_FOUND`) or unreadable
+  (`E_UNAVAILABLE`), or `unknown` for a local schema/parse/policy failure.
   An unread row MUST carry `task_count`, `counts_by_status` and `last_activity_at` as
   `null`, never `0`/`{}`/timestamp. The top-level `state` is the worst row state in the
   v1.0 precedence (`unreachable` > `unknown` > `stale` > `ok` > `empty`), with that
@@ -412,9 +417,18 @@ denied agent is `unknown`/`E_NOT_FOUND`; `agents_list` zero rows after a success
 is `empty`/`code:null`; an unavailable/unreadable profile database is `unreachable` or
 `unknown` with a coded reason, never `empty`.
 `why` is a bounded string map (at most 8 entries, keys/values ≤80 chars, no paths).
+`billing_mode` is a string enum/label (≤80 chars, redacted) or `null` when not recorded
+or not applicable; it never carries raw provider credentials or paths.
+`redactions` and `warnings` are arrays of redacted, path-free strings: at most 8 entries
+each, each entry ≤200 chars (proposed default; empty array `[]` when none). Over-cap
+entries are dropped from the tail and noted as a warning within the same cap; entries
+never echo original secret values or full text.
 `usage`/`delegations` are bounded numeric/string rollups from the existing usage reader
 when `include_usage` is true and the data is available, otherwise `null` with an
-`NA_*` marker in `why`; they never include prompts, outputs or tool content.
+`NA_*` marker in `why`; they never include prompts, outputs or tool content. Explicit
+caps (proposed defaults): at most 16 entries each; keys ≤32 chars; string values
+≤128 chars (redacted); numeric values are integers or `null` (no floats beyond integer
+counts, no negative counts); over-cap entries are dropped and marked in `why`.
 `live_state` MUST remain `null`; if a future source cannot prove liveness it says
 `null`/`unknown`, never `"running"` or `"alive"`.
 
@@ -480,7 +494,10 @@ denied it is `unknown`/`E_NOT_FOUND`; if the board is unreadable it is
 `unreachable`/coded. An unfiltered list never uses top-level `stopped`: it is `ok` when
 rows are returned, `empty` only after a completed zero-claim read with `code:null`, and
 otherwise the coded non-ok state; stopped rows appear in it only when
-`include_stopped:true`. A v1.0-negotiated session cannot emit `stopped` or
+`include_stopped:true`. When `include_stopped:false`, rows whose latest durable record is
+`stopped` are omitted from the `workers` array; `counts_by_status` (aggregate counts) and
+each board row's `runs_by_status` still reflect the true counts including stopped
+workers. A v1.0-negotiated session cannot emit `stopped` or
 `worker_state`; a positive terminal record there is represented only by the existing
 v1.0 `ok`/`empty` + row status fields (never a fabricated `empty` for a target miss).
 
@@ -524,7 +541,11 @@ projection minus transcript content:
 ```
 
 Caps: title redacted then clipped to 200; source/model ≤80; counts/timestamps integers
-or `null`; `parent_count`/`child_count` may be `null` when not computed. No message
+or `null`; `parent_count`/`child_count` may be `null` when not computed.
+`effective_activity_at` is the integer Unix-seconds activity timestamp used for
+ordering/filtering (equal to `last_activity_at` when no later durable marker exists) or
+`null` when not recorded; it is advisory metadata only and never implies liveness or
+lifecycle. No message
 text, tool calls, or transcript preview is included; use the existing
 `session_messages`/`session_search` v1.0 kinds for content. A missing or denied
 profile/session returns the same `unknown`/`E_NOT_FOUND`; a found session returns `ok`
@@ -864,7 +885,8 @@ UTF-8 JSON (sorted keys, compact separators, no duplicate keys) with exact keys:
   the same `E_CURSOR_INVALID` shape/reason class and performs no node call; no token
   content is echoed or logged.
 - **Replay store:** persistent Hub state (survives restart) keyed by `(cid, jti)` with
-  expiry at least `cad + CLOCK_SKEW_S`; entries are inserted atomically
+  expiry at least `cad + CLOCK_SKEW_S` (`CLOCK_SKEW_S = 30` s proposed default, defined
+  in §13.2); entries are inserted atomically
   (INSERT-if-not-exists/CAS semantics); a consumed token is never reusable, including
   after a process restart, and retries of a consumed cursor must restart from page 1.
   The store contains no token or secret beyond the JTI and expiry metadata.
@@ -990,8 +1012,11 @@ or network beyond loopback. Each item is a required test or test group.
 - [ ] K-4 `agents_list`: filters/types enforced; `lifecycle_basis:"durable_proxy"`,
       `live_state:null`, `why.live_state:"NA_NOT_EVALUATED"`; unknown end →
       `lifecycle:"unknown"`; unrecorded usage/delegation have `null` + `NA_*` marker;
-      `why` bounded ≤8 entries/80 chars; no transcript/tool content; profile missing/
-      unreadable is non-empty error state.
+      `why` bounded ≤8 entries/80 chars; `billing_mode` string ≤80 or null;
+      `redactions`/`warnings` each ≤8 entries × 200 chars (tail dropped, truncated marked);
+      `usage`/`delegations` each ≤16 entries, keys ≤32 chars, string values ≤128 chars,
+      numeric values integers or null (proposed defaults); over-cap behavior asserted;
+      no transcript/tool content; profile missing/unreadable is non-empty error state.
 - [ ] K-5 `agent_summary`: exact fields; profile+session required; missing/denied
       byte-identical `unknown`/`E_NOT_FOUND`; `agent_id` wire is `<profile>|<session>`
       with no host/node prefix; no transcript.
@@ -1001,10 +1026,13 @@ or network beyond loopback. Each item is a required test or test group.
       `stop_evidence`, `stopped_at`=ended_at; expired/open-no-terminal is
       `worker_state:"unknown"`; missing heartbeat/PID/claim expiry/silence never
       produce stopped; unfiltered list never top-level `stopped`; board entries null
-      counts when unread; `include_stopped` behavior.
+      counts when unread; `include_stopped` behavior (false omits stopped rows from
+      `workers` while aggregate `counts_by_status`/`runs_by_status` retain true counts;
+      true includes them).
 - [ ] K-7 `session_detail`: exact fields; no message/tool/transcript content; title ≤200;
-      parent/child counts nullable; missing/denied byte-identical `unknown`/`E_NOT_FOUND`;
-      never `empty` for single found/missing.
+      parent/child counts nullable; `effective_activity_at` integer Unix seconds or null
+      (advisory only, equals `last_activity_at` when no later marker); missing/denied
+      byte-identical `unknown`/`E_NOT_FOUND`; never `empty` for single found/missing.
 - [ ] K-8 Every new kind field allowlist is asserted: extra prohibited fields
       (`body`, `comments`, `events`, `messages`, `transcript`, `transcripts`,
       `search_results`, `tool_calls`, `tool_results`, `home`, `path`, `db_path`,
@@ -1100,7 +1128,8 @@ or network beyond loopback. Each item is a required test or test group.
 - [ ] C-5 Replay: reused `(cid,jti)` fails `E_CURSOR_INVALID` sequentially and
       concurrently (exactly one atomic winner); replay store survives Hub restart;
       consumed token stays consumed after request timeout/cancel/error; restart from
-      page 1 works.
+      page 1 works; replay-store entry expiry equals `cad + CLOCK_SKEW_S`
+      (`CLOCK_SKEW_S=30` proposed default).
 - [ ] C-6 Rotation: new active key signs; old key `verify-only` accepts until overlap ≥900 s
       then `retired` rejects; successors signed by new key; no key reuse; rotation persisted
       across restart.
@@ -1218,7 +1247,7 @@ additive, and federation remains an optional extra (core/plugin stdlib-only; mis
 
 | File | Planned change |
 | --- | --- |
-| `src/hermes_fleetwatch/federation/limits.py` | Add `PROTOCOL_VERSION` 1.1 / `SUPPORTED_PROTOCOL_VERSIONS=("1.0","1.1")`, new-kind caps/budgets (`PAGE_MAX_ITEMS=200` already; new-value 64 KiB guard, title 250/session title 200, 4096 token, `CURSOR_TTL_S=900`, `CURSOR_MAX_CHAIN_S=3600`, rotation overlap 1200), capabilities additions. Keep all v1.0 constants. |
+| `src/hermes_fleetwatch/federation/limits.py` | Add `PROTOCOL_VERSION` 1.1 / `SUPPORTED_PROTOCOL_VERSIONS=("1.0","1.1")`, new-kind caps/budgets (`PAGE_MAX_ITEMS=200` already; new-value 64 KiB guard, title 250/session title 200, 4096 token, `CURSOR_TTL_S=900`, `CURSOR_MAX_CHAIN_S=3600`, `CLOCK_SKEW_S=30` (proposed default; replay-store expiry is `cad + CLOCK_SKEW_S`), rotation overlap 1200), capabilities additions. Keep all v1.0 constants. |
 | `src/hermes_fleetwatch/federation/schemas.py` | Extend `REQUEST_KINDS` with the seven kinds; `RESPONSE_STATES` with `stopped`; per-kind required/optional param/field validation; forbid new-kind full-text/path fields; validate `worker_state` evidence and optional `live`/`last_good_at`; version-gate acceptance by negotiated session. |
 | `src/hermes_fleetwatch/federation/errors.py` | Add `E_PROTOCOL_VERSION_MISMATCH`, `E_CONSUMER_REVOKED`, `E_CURSOR_INVALID`, `E_AUTH_CONFIG_INVALID`; keep existing codes/status table unchanged; internal `E_ALLOWLIST_DENIED` canonicalisation. |
 | `src/hermes_fleetwatch/federation/consumer_auth.py` (new) | Dedicated mode-`0600` auth-file loader/validator: absolute explicit path, `lstat`/`O_NOFOLLOW`/`fstat`, owner/mode/parent/size/strict-JSON schema, zero Hermes/env discovery, token non-logging/redaction, fail-closed error code; unit-test seam for injected open/stat. |
@@ -1246,13 +1275,31 @@ to complete §11 before declaring v1.1 adopted.
 
 ## 14. Review status and freeze rule
 
-Status: **proposal, not frozen**. This delta becomes normative v1.1 only after a REVIEW
-pass (proposed ID `REVIEW-M5C-CONTRACT-20261219`) records its resolutions and the owner
-approves freezing it, per the v1.0 freeze rule. Until then M5c/M5b implementations must
-not treat these sections as approved contract; no real-host, credential, network or MCP
-access is authorised. The v1.0 contract remains frozen and in force unchanged. Reviewers
-should verify: additive-only relation to v1.0 (§3), exact JSON fields/caps/paging (§5),
-state matrix and never-empty invariants (§6), new error codes/distinctness (§7), consumer
-auth file no-discovery/0600 rules (§8), `fwq2` binding/rotation/replay semantics (§9),
+Status: **v1.1 frozen pending owner ack**. Independent review
+`REVIEW-M5C-CONTRACT-20261219` returned APPROVE_WITH_CHANGES with eight required textual
+changes; all eight (RC-1..RC-8) are applied in this revision, with new numeric caps
+recorded as proposed defaults and mirrored in the §11 conformance checklist. The text is
+frozen as v1.1 pending owner acknowledgement (`owner ack`); it becomes fully adopted
+only on that ack, per the v1.0 freeze rule, and any further textual change requires a
+new review pass. Until owner ack, M5c/M5b implementations must still not treat these
+sections as approved contract; no real-host, credential, network or MCP access is
+authorised. The v1.0 contract remains frozen and in force unchanged. The only edit to
+the frozen v1.0 file remains the additive pointer note. Reviewers should verify:
+additive-only relation to v1.0 (§3), exact JSON fields/caps/paging (§5), state matrix
+and never-empty invariants (§6), new error codes/distinctness (§7), consumer auth file
+no-discovery/0600 rules (§8), `fwq2` binding/rotation/replay semantics (§9),
 conformance checklist coverage (§11), and the first-slice/file plan (§12–§13).
+
+### 14.1 Review resolutions (REVIEW-M5C-CONTRACT-20261219)
+
+| RC | Resolution in this revision |
+| --- | --- |
+| RC-1 | `CLOCK_SKEW_S=30` (proposed default) added to §13.2 `limits.py`; §9 replay-store expiry cites `cad + CLOCK_SKEW_S`; C-5 asserts replay-store expiry. |
+| RC-2 | §5.1 now distinguishes the existing MCP envelope fields (including `signal`/`source`/`schema_version`) from the v1.0 wire `response` schema (`type`, `request_id`, `redaction`, `bytes`). |
+| RC-3 | §5.4 documents `billing_mode`, `redactions`, `warnings`; §5.6 documents `effective_activity_at`. |
+| RC-4 | §5.4 sets explicit `usage`/`delegations` caps: ≤16 entries, keys ≤32 chars, string values ≤128 chars; numeric values integers or null (proposed defaults). |
+| RC-5 | §5.4 caps `redactions`/`warnings` at ≤8 entries × 200 chars each (proposed defaults; over-cap drops marked). |
+| RC-6 | §5.5 states `include_stopped:false` omits stopped rows from `workers` while aggregate `counts_by_status`/`runs_by_status` keep true counts. |
+| RC-7 | §5.2 distinguishes absent board db (`E_NOT_FOUND`) from unreadable (`E_UNAVAILABLE`). |
+| RC-8 | §5.1 clarifies `dropped` is at the top level of `value` alongside envelope `truncated`/`has_more`/`next_cursor`. |
 
