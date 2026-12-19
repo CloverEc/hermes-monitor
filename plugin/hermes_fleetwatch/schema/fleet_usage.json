@@ -1,0 +1,119 @@
+{
+ "name": "fleet_usage",
+ "description": "Fleet-wide session_model_usage aggregation over allow-listed profile DBs: measured tokens and requests, estimated vs actual cost in distinct fields, explicit coverage and NA_* reasons for anything unmeasured.",
+ "inputSchema": {
+  "type": "object",
+  "properties": {
+   "node": {
+    "type": "string",
+    "description": "Node name from config. Usage tools read exactly one HERMES_HOME; a node that does not name that local home is refused with a coded envelope."
+   },
+   "profile": {
+    "type": "string",
+    "description": "Single HERMES profile name; must appear in sessions.allow_profiles."
+   },
+   "profiles": {
+    "type": "array",
+    "items": {
+     "type": "string"
+    },
+    "description": "Explicit profile list; every name must appear in sessions.allow_profiles. Omit both profile and profiles to use the whole allowlist."
+   },
+   "period": {
+    "type": "string",
+    "enum": [
+     "today",
+     "7d",
+     "30d",
+     "month",
+     "all"
+    ],
+    "description": "Relative aggregation window (code default 30d); mutually exclusive with since/until. Omitted means the default constant is applied and echoed in period.label."
+   },
+   "since": {
+    "type": "string",
+    "description": "ISO-8601 timestamp or duration (e.g. 24h); half-open window start."
+   },
+   "until": {
+    "type": "string",
+    "description": "ISO-8601 timestamp or duration; half-open window end."
+   },
+   "group_by": {
+    "type": "string",
+    "enum": [
+     "profile",
+     "host",
+     "provider",
+     "model",
+     "day",
+     "task",
+     "billing_mode"
+    ],
+    "description": "Aggregation dimension; default profile."
+   },
+   "provider": {
+    "type": "string",
+    "description": "Filter on recorded billing_provider (never inferred)."
+   },
+   "host": {
+    "type": "string",
+    "description": "Reporting node identity. There is no per-row host column, so only the local node name matches; any other value yields an empty result rather than an error."
+   },
+   "model": {
+    "type": "string",
+    "description": "Filter on recorded model."
+   },
+   "billing_mode": {
+    "type": "string",
+    "description": "Filter on recorded billing_mode."
+   },
+   "task_scope": {
+    "type": "string",
+    "description": "Task class filter: main_loop (task = ''), auxiliary (task != '') or all (default).",
+    "enum": [
+     "main_loop",
+     "auxiliary",
+     "all"
+    ]
+   },
+   "include_sessions": {
+    "type": "boolean",
+    "description": "Include the contributing session ids per group (default false)."
+   },
+   "order": {
+    "type": "string",
+    "enum": [
+     "asc",
+     "desc"
+    ],
+    "description": "Group order; default asc."
+   },
+   "limit": {
+    "type": "integer",
+    "minimum": 1,
+    "maximum": 500,
+    "description": "Maximum groups per page (default 50, clamped at 500)."
+   },
+   "cursor": {
+    "type": "string",
+    "description": "Opaque next_cursor from a previous page of the same query."
+   }
+  },
+  "required": [],
+  "additionalProperties": false
+ },
+ "outputSchema": {
+  "$ref": "core/envelope.schema.json"
+ },
+ "x-payload-keys": [
+  "period",
+  "filters",
+  "measurement",
+  "totals",
+  "coverage",
+  "reconciliation",
+  "errors",
+  "groups",
+  "pagination"
+ ]
+}

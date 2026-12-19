@@ -1,0 +1,105 @@
+{
+  "name": "fleet_workers",
+  "description": "Read-only view of open task claims per allowlisted board, derived from task_runs (ended_at IS NULL when that column exists, else a non-terminal status) and joined to the task row. Every claim carries its host, home, board and run profile; boards are never merged across homes. Ages (claim_age_s, heartbeat_age_s) and claim_stale/heartbeat_stale/claim_expired stand in for liveness because kanban records claims and FleetWatch does not scan processes: a claim row proves a dispatch happened, not that a worker is alive. A board that cannot be read is reported as unreachable with a code; a board that was read and has no open claim is an empty list with the reason and run history it was derived from.",
+  "inputSchema": {
+    "type": "object",
+    "properties": {
+      "board": {
+        "type": "string",
+        "description": "Board slug to scope the read; must be listed in boards.include. Omitted means every allowlisted board."
+      },
+      "profile": {
+        "type": "string",
+        "description": "Exact run profile filter, compared case-insensitively after trimming; rows whose run carries no profile are excluded by a profile filter."
+      },
+      "limit": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 500,
+        "description": "Claims per board (default 100, clamped at the 500-row hard cap; the clamp is reported as limit_clamped, not an error)."
+      }
+    },
+    "required": [],
+    "additionalProperties": false
+  },
+  "x-identity-schema":   {
+    "description": "FM-39 Phase A additive identity block (design §3). Published as value.node (fleet_snapshot), as each fleet_status / fleet_findings row's identity, and as each fleet_boards / fleet_workers row's host block. node_id and the other legacy fields keep their exact previous values; every field documented here is optional/additive.",
+    "type": "object",
+    "properties": {
+      "node_key": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "description": "Permanent join key: the install id (32 lowercase hex). null when no valid install_id exists; provisional identities never join."
+      },
+      "node_key_scope": {
+        "type": [
+          "object",
+          "null"
+        ],
+        "description": "(node_key, normalized home) as an object. null exactly when node_key is null. A join uses node_key plus this scope; hostname and version_segment never join.",
+        "properties": {
+          "node_key": {
+            "type": "string"
+          },
+          "home": {
+            "type": "string",
+            "description": "home_rel only; an absolute path is never published. Two homes that share a basename under one install publish the same node_key_scope and cannot be told apart by node_key; an --node prefix that matches both fails closed, and disambiguating them without publishing an absolute path is Phase B work."
+          }
+        },
+        "required": [
+          "node_key",
+          "home"
+        ]
+      },
+      "home_rel": {
+        "type": "string",
+        "description": "Basename of the configured home: the same label the --node name matcher uses. Never an absolute path (FM-41 redaction)."
+      },
+      "version_segment": {
+        "type": "string",
+        "description": "Third node_id segment exactly as published (code_sha or \"noversion\"). An attribute; never a join key."
+      },
+      "hostname": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "description": "Host attribute; never a join key."
+      },
+      "durable": {
+        "type": "boolean"
+      },
+      "provisional": {
+        "type": "boolean",
+        "description": "true exactly when node_key is null."
+      },
+      "ambiguous": {
+        "type": "boolean",
+        "description": "true on every entry that shares a node_key with a differing host attribute; such entries must not be silently merged or joined."
+      }
+    }
+  },
+  "outputSchema": {
+    "$ref": "core/envelope.schema.json"
+  },
+  "x-payload-keys": [
+    "filters",
+    "boards",
+    "claims",
+    "count",
+    "runs_total",
+    "runs_by_status",
+    "last_claim_at",
+    "last_claim_age_s",
+    "limit",
+    "limit_requested",
+    "limit_clamped",
+    "truncated",
+    "dropped",
+    "staleness",
+    "liveness_caveat",
+    "tier"
+  ]
+}

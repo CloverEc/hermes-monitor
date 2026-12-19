@@ -14,6 +14,46 @@ belongs to the entry that changed it; earlier, still-correct counts stay as reco
 
 ### Added
 
+- **FM-4.1..FM-4.4 — native Hermes plugin (`plugin/`, M4).** FleetWatch now ships as a
+  native Hermes Agent plugin: `plugin/plugin.yaml` (manifest_version 2, api_version 1, name
+  `hermes-fleetwatch`, kind `standalone`, MIT, `requires_hermes >=0.23.6`, exact
+  `provides_tools` for the real 18-tool inventory, dotted `config_schema` generated from
+  `fleetwatch-config.schema.json`; no `capabilities`, no `requires_env`) plus
+  `plugin/__init__.py`, which inserts the plugin directory once at `sys.path[0]` and imports
+  the vendored copy in `plugin/hermes_fleetwatch/` (generated from `src/hermes_fleetwatch`
+  by `scripts/vendor_plugin.py`, parity-gated by `--check` and pytest; no `pyproject.toml`
+  inside `plugin/`). The plugin import path is SDK-free — it never imports the `mcp` package
+  — and `mcp_server/tools.py` needed no refactor. `register(ctx)` does no file, network, SSH
+  or thread work; it registers all 18 existing `fleet_*` tools in toolset `fleet` (no
+  `override=True`, handlers/schemas/envelopes/paging/redaction/allowlists reused verbatim
+  from the shared tools module) with a `check_fn` that hides every tool while `homes` is
+  empty; `/fleet [status|doctor]` via `ctx.register_command`; and
+  `hermes fleetwatch status|doctor|purge-data` via `ctx.register_cli_command`. Default-deny
+  is unchanged and documented: install with `--no-enable`, `homes: []` and
+  `sessions.allow_profiles: []`, and unlisted profiles answer `E_NOT_FOUND` (never an empty
+  success). One collector runs per install unit via a non-blocking exclusive OS `flock` on
+  `plugin_data_dir("hermes-fleetwatch")/collector.lock` held for the process lifetime,
+  acquired lazily on first use (never in `register()`): the leader collects and atomically
+  writes `snapshot.json`; followers read only that snapshot and degrade to a coded
+  `stale`/`unreachable` envelope (`E_PARTIAL_NODE`, never an empty list), including
+  missing/corrupt snapshot and unwritable data-dir error paths. `purge-data` refuses while
+  the lock is held and deletes only `plugin-data/hermes-fleetwatch/`; plugin-data survives
+  a simulated uninstall that removes only the plugin directory. The standalone collector
+  boundary is tested with a synthetic `HERMES_HOME` and no Gateway running (core snapshot
+  CLI and shared function); M4 adds no service unit, no SSH/network/Tailscale setup and no
+  auto-registration. Kanban hooks are omitted in M4 and documented as deferred in
+  `docs/plugin.md`. Docs: README native-plugin section, `docs/plugin.md` with the
+  compatibility matrix (Hermes 0.23.6 verified-by-source on macOS; Linux real host/CI and
+  Contabo v1.0.2 UNVERIFIED, public-diff notes only), and the "Future: standalone Collector
+  user service (not in M4)" section. CI gains a `plugin` job for vendor parity, manifest
+  checks and fake-ctx/single-collector tests (never installs into a real Hermes profile).
+  Target commit: `5889950` (`feat(plugin): add M4 native plugin with vendored core and
+  tests`; CI commit `c286e5c` adds no tests). Tests: 1330 passed on both CPython 3.11.18
+  and 3.12.16 (`uv run --python 3.11/3.12 --extra dev --extra mcp pytest -q
+  -p no:cacheprovider`), including 33 new plugin cases (vendor parity + drift detection,
+  manifest/validator, fake-ctx registration/default-deny, subprocess flock duplicate-start,
+  follower degraded envelopes and error paths, uninstall survival and purge scope).
+
 - **FM-44 — content continuation retrieval for `fleet_session_messages` (P1).** The
   per-message cap no longer ends a read: `fleet_session_messages` takes four optional
   arguments — `message` (the `messages.id` the listing already reports) plus
@@ -844,6 +884,36 @@ belongs to the entry that changed it; earlier, still-correct counts stay as reco
   walks past a single oversized row (a 70 KB comment author and a 70 KB event `kind`): the walk
   still completes, delivered plus skipped ids cover the whole history, the skip is counted and
   named on a `count: 0` page whose `next_offset` advances, and the existing walks are unchanged.
+
+### Fixed
+
+- **FM-4 P1 — single-collector lock shared across all profiles of one Hermes root.**
+  The plugin data directory for `collector.lock` and `snapshot.json` is now resolved once per
+  Hermes root via `hermes_constants.get_default_hermes_root()` to
+  `<root>/plugin-data/hermes-fleetwatch/` (directory mode `0700`, lock file mode `0600`), so
+  profiles under `<root>/profiles/<name>` contend for one lock instead of electing duplicate
+  leaders. If the helper is unavailable (other Hermes versions), resolution falls back to
+  `plugins.plugin_storage.plugin_data_dir("hermes-fleetwatch")` and reports
+  `scope=profile-fallback` with a visible `WARN` in `doctor` and `lock_warning` in `status`
+  (never silently claiming host-wide scope). `doctor` and `status` now report `lock_scope`
+  (`root` or `profile-fallback`) and `lock_path` (path only, no secrets). Lock acquisition
+  verifies `os.fstat(fd)` inode/device still matches `os.stat(lock_path)` after `flock`,
+  closing and retrying once on mismatch before degrading to an error (never leader on an
+  orphaned inode). `purge-data` operates on the shared directory, refuses while any process
+  on that Hermes root (any profile) holds the lock, requires the directory name
+  `hermes-fleetwatch` under `plugin-data`, refuses symlinked data directories or lock files,
+  deletes only that directory, and documents that legacy per-profile directories
+  (`<Hermes root>/profiles/<name>/plugin-data/hermes-fleetwatch/` or
+  `<custom HERMES_HOME>/plugin-data/hermes-fleetwatch/`) are not touched automatically.
+  Docs (`docs/plugin.md`, `README.md`) updated; the existing plugin-data survival test blocks
+  `hermes_constants` only to exercise the deterministic profile-fallback path, with no
+  weakened assertions. Target commit: `bc53fe4` (`fix(plugin): share collector lock across
+  profiles of one Hermes root`; the follow-up docs/changelog commit adds no tests). Tests:
+  1338 passed on both CPython 3.11.18 and 3.12.16 (`uv run --python 3.11/3.12 --extra dev
+  --extra mcp pytest -q -p no:cacheprovider`), including 8 new cases (shared-root resolver
+  with fake and real `hermes_constants`, multi-profile subprocess leader/follower, different
+  roots independent leaders, purge refusal from another profile, purge cleanup plus symlink
+  refusal, inode-mismatch retry/degrade, and profile-fallback reporting).
 
 ### Changed
 

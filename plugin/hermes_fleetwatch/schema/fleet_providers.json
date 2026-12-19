@@ -1,0 +1,52 @@
+{
+ "name": "fleet_providers",
+ "description": "Configured provider and role-route inventory for allow-listed profiles, read only from local config: model/provider/default_model/models, base_url reduced to host[:port], and whether the usage ledger actually recorded that provider. Credential and auth facts are never observed (NA_AUTH_NOT_OBSERVABLE / NA_CRED_NOT_OBSERVABLE).",
+ "inputSchema": {
+  "type": "object",
+  "properties": {
+   "node": {
+    "type": "string",
+    "description": "Node name from config. Provider tools read exactly one HERMES_HOME; a node that does not name that local home is refused with a coded envelope."
+   },
+   "profile": {
+    "type": "string",
+    "description": "Single HERMES profile name; must appear in sessions.allow_profiles."
+   },
+   "profiles": {
+    "type": "array",
+    "items": {
+     "type": "string"
+    },
+    "description": "Explicit profile list (max 16); every name must appear in sessions.allow_profiles. Omit both profile and profiles to use the whole allowlist."
+   },
+   "include_routes": {
+    "type": "boolean",
+    "description": "Include delegation.backends.model_map.options rows (scope=route). Default true."
+   },
+   "provider": {
+    "type": "string",
+    "description": "Exact provider name filter; matched against the configured provider name, never against a credential or an endpoint."
+   },
+   "limit": {
+    "type": "integer",
+    "minimum": 1,
+    "maximum": 500,
+    "description": "Rows per page; code default 200, clamped to 500."
+   },
+   "cursor": {
+    "type": "string",
+    "description": "Opaque keyset cursor from a previous pagination.next_cursor. Bound to the filters and to the config/ledger revision."
+   }
+  },
+  "required": [],
+  "additionalProperties": false
+ },
+ "outputSchema": {
+  "$ref": "core/envelope.schema.json"
+ },
+ "x-payload-keys": [
+  "filters",
+  "providers",
+  "pagination"
+ ]
+}

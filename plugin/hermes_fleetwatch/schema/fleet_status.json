@@ -1,0 +1,113 @@
+{
+ "name": "fleet_status",
+ "description": "Per-node summary: gateway topology (\u00a75.1), profile inventory (rows list profile names and carry profiles_state \u2014 the profiles envelope's own state \u2014 so an empty list is never mistaken for a verified-empty directory), goal/loop/cron signals, dispatch-guard and worktree collection, exit status. M3.1b (\u00a76.5) adds an operational layer to every row: host/host_state/host_reason, a gateway_verdict (state, alive, pid, version, version_state, per_gateway, reason_code), per-profile activity, and agent rows at node+profile+session granularity with a five-state verdict (running|waiting|stalled|stopped|unknown) plus a machine-readable reason_code \u2014 unknown when the evidence or clock is insufficient, never conflated with stopped. FM-31f: the session-derived detail rows (profile_activity, agents) are scoped to sessions.allow_profiles - a profile outside the allowlist is completely invisible: never counted, named, reasoned, or opened, and no hidden-count field exists; the agents_limit page is ranked by actionable state then recency and reports agents_total/agents_shown/agents_truncated_reason with an agents_next_action pointer to fleet_agents for the full paginated set; host_state aggregates health-voting signals and excludes by-design platform skips (E_PLATFORM_UNSUPPORTED on whitelisted OS channels) while a genuine probe failure still votes; agents_state reads the full scoped session set before the page cap, so an unhealthy host_state never degrades readable rows and default-deny (no allowlisted profile present on the node) reports unknown, not empty.",
+ "inputSchema": {
+  "type": "object",
+  "properties": {
+   "node": {
+    "type": "string",
+    "description": "Node name from config or a durable node_key (install id) prefix; omitted means every enabled node. A node that does not name a readable local home is refused with a coded envelope."
+   },
+   "board": {
+    "type": "string",
+    "description": "Restrict the board inventory in each row to this board slug. Rows are still returned for every node. When the slug is within boards.include the narrowing is echoed in value.filters.board; an out-of-scope slug is never echoed (value.filters.board is null) and value.filters_note is set to \"board_out_of_scope\"."
+   },
+   "limit": {
+    "type": "integer",
+    "minimum": 1,
+    "maximum": 1000,
+    "description": "Maximum node rows to return; the effective limit and a truncated flag are echoed in value.filters."
+   }
+  },
+  "required": [],
+  "additionalProperties": false
+ },
+ "x-identity-schema":  {
+   "description": "FM-39 Phase A additive identity block (design §3). Published as value.node (fleet_snapshot), as each fleet_status / fleet_findings row's identity, and as each fleet_boards / fleet_workers row's host block. node_id and the other legacy fields keep their exact previous values; every field documented here is optional/additive.",
+   "type": "object",
+   "properties": {
+     "node_key": {
+       "type": [
+         "string",
+         "null"
+       ],
+       "description": "Permanent join key: the install id (32 lowercase hex). null when no valid install_id exists; provisional identities never join."
+     },
+     "node_key_scope": {
+       "type": [
+         "object",
+         "null"
+       ],
+       "description": "(node_key, normalized home) as an object. null exactly when node_key is null. A join uses node_key plus this scope; hostname and version_segment never join.",
+       "properties": {
+         "node_key": {
+           "type": "string"
+         },
+         "home": {
+           "type": "string",
+           "description": "home_rel only; an absolute path is never published. Two homes that share a basename under one install publish the same node_key_scope and cannot be told apart by node_key; an --node prefix that matches both fails closed, and disambiguating them without publishing an absolute path is Phase B work."
+         }
+       },
+       "required": [
+         "node_key",
+         "home"
+       ]
+     },
+     "home_rel": {
+       "type": "string",
+       "description": "Basename of the configured home: the same label the --node name matcher uses. Never an absolute path (FM-41 redaction)."
+     },
+     "version_segment": {
+       "type": "string",
+       "description": "Third node_id segment exactly as published (code_sha or \"noversion\"). An attribute; never a join key."
+     },
+     "hostname": {
+       "type": [
+         "string",
+         "null"
+       ],
+       "description": "Host attribute; never a join key."
+     },
+     "durable": {
+       "type": "boolean"
+     },
+     "provisional": {
+       "type": "boolean",
+       "description": "true exactly when node_key is null."
+     },
+     "ambiguous": {
+       "type": "boolean",
+       "description": "true on every entry that shares a node_key with a differing host attribute; such entries must not be silently merged or joined."
+     }
+   }
+ },
+ "outputSchema": {
+  "$ref": "core/envelope.schema.json"
+ },
+ "x-payload-keys": [
+  "node",
+  "boards",
+  "gateway",
+  "profiles",
+  "goals",
+  "loops",
+  "cron",
+  "dispatch_guard",
+  "worktrees",
+  "logs",
+  "resources",
+  "exit_status",
+  "host",
+  "host_state",
+  "host_reason",
+  "gateway_verdict",
+  "profile_activity",
+  "agents",
+  "agents_total",
+  "agents_shown",
+  "agents_state",
+  "agents_truncated",
+  "agents_truncated_reason",
+  "agents_next_action"
+ ]
+}
