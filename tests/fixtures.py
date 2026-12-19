@@ -45,6 +45,7 @@ CREATE TABLE tasks (
     created_at INTEGER NOT NULL,
     started_at INTEGER,
     completed_at INTEGER,
+    scheduled_until INTEGER,
     workspace_kind TEXT NOT NULL DEFAULT 'scratch',
     workspace_path TEXT,
     branch_name TEXT,

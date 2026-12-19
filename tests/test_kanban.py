@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 
 from hermes_fleetwatch.core.kanban import (
+    TASK_FIELDS,
     BoardLocation,
     board_workspaces_dir,
     enumerate_boards,
@@ -125,6 +126,20 @@ def test_block_and_goal_fields(home: Path, tmp_path: Path) -> None:
 def test_unknown_status_passes_through_lowercased(home: Path, tmp_path: Path) -> None:
     tasks = {row["id"]: row for row in _read(home, "default", tmp_path).tasks["value"]["rows"]}
     assert tasks["t_a3"]["status"] == "in review!"
+
+
+def test_v107_scheduled_until_projected_and_status_known(home: Path, tmp_path: Path) -> None:
+    import sqlite3
+
+    conn = sqlite3.connect(home / "kanban.db")
+    try:
+        conn.execute("UPDATE tasks SET scheduled_until = ? WHERE id = 't_a1'", (BASE_TS + 1800,))
+        conn.commit()
+    finally:
+        conn.close()
+    rows = {row["id"]: row for row in _read(home, "default", tmp_path).tasks["value"]["rows"]}
+    assert rows["t_a1"]["scheduled_until"] == BASE_TS + 1800
+    assert "scheduled_until" in TASK_FIELDS
 
 
 def test_since_ts_filters_by_signal_timestamp(home: Path, tmp_path: Path) -> None:
