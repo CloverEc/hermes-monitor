@@ -1333,7 +1333,37 @@ def test_contract_12_loopback_http_framing() -> None:
         hub.close()
 
 
-# 13. hub_seq block reservation and rollback recovery.
+# 12b. Concurrent loopback servers bind independent ephemeral ports and hubs.
+@pytest.mark.federation
+def test_contract_12b_loopback_servers_share_no_state() -> None:
+    hub_a, clock_a, _ = make_hub(":memory:")
+    hub_b, clock_b, _ = make_hub(":memory:")
+    server_a = loopback.LoopbackHubServer(hub_a).start()
+    server_b = loopback.LoopbackHubServer(hub_b).start()
+    try:
+        assert server_a.host == server_b.host == "127.0.0.1"
+        assert server_a.port is not None and server_b.port is not None
+        assert server_a.port != server_b.port
+        assert server_a.base_url != server_b.base_url
+
+        # Same node_key on both hubs: shared state would fail the second enrollment.
+        for server, hub, clock in ((server_a, hub_a, clock_a), (server_b, hub_b, clock_b)):
+            node = NodeClient(
+                identity=synthetic_identity(node_key=NODE_A, seed=bytes([1]) * 32),
+                transport=loopback.LoopbackHttpTransport(server.base_url),
+                clock=clock,
+                hub_fingerprint=hub.hub_fingerprint,
+            )
+            node.enroll(hub.create_invite())
+            assert node.hello()["type"] == "hello_ack"
+            assert node.heartbeat()["type"] == "heartbeat_ack"
+    finally:
+        server_a.stop()
+        server_b.stop()
+        hub_a.close()
+        hub_b.close()
+
+
 @pytest.mark.federation
 def test_contract_13_hub_seq_rollback_recovery(tmp_path: Path) -> None:
     store_path = tmp_path / "hub.sqlite"
