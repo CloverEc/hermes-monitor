@@ -42,9 +42,18 @@ from .limits import (
     PROTOCOL_VERSION,
     SNAPSHOT_MAX_BYTES,
     STALE_AFTER_S,
+    SUPPORTED_PROTOCOL_VERSIONS,
     UNREACHABLE_AFTER_S,
+    VALID_PROTOCOL_VERSIONS,
 )
-from .schemas import encode_json, strip_full_text, validate_message
+from .schemas import (
+    V11_REQUEST_KINDS,
+    encode_json,
+    highest_common,
+    protocol_range,
+    strip_full_text,
+    validate_message,
+)
 from .transport import HttpResponse, Transport
 
 
@@ -200,12 +209,18 @@ class NodeAllowlist:
     def check(self, kind: str, params: Mapping[str, Any]) -> tuple[bool, str]:
         if not self.kinds or kind not in self.kinds:
             return False, "allowlist default deny: kind not exported"
-        if kind in ("task_detail", "task_comments", "task_events"):
+        if kind in ("task_detail", "task_comments", "task_events", "tasks_list", "task_summary"):
             board = params.get("board")
             if not isinstance(board, str) or not board:
                 return False, "request missing board"
             if board not in self.boards:
                 return False, "allowlist default deny: board not exported"
+        if kind in ("agent_summary", "session_detail"):
+            profile = params.get("profile")
+            if not isinstance(profile, str) or not profile:
+                return False, "request missing profile"
+            if profile not in self.profiles:
+                return False, "allowlist default deny: profile not exported"
         if kind in (
             "sessions_list",
             "session_messages",
@@ -273,7 +288,13 @@ class NodeClient:
         page_budget_bytes: int = PAGE_MAX_BYTES,
         page_items: int = PAGE_MAX_ITEMS,
         identity_path: str | Path | None = None,
+        protocol_versions: tuple[str, str] | None = None,
     ) -> None:
+        self.protocol_versions: tuple[str, str] = (
+            protocol_range(list(protocol_versions))
+            if protocol_versions is not None
+            else (SUPPORTED_PROTOCOL_VERSIONS[0], SUPPORTED_PROTOCOL_VERSIONS[-1])
+        )
         self.identity = identity
         self.identity_path = Path(identity_path) if identity_path is not None else None
         self.transport = transport
@@ -291,7 +312,7 @@ class NodeClient:
         self.session_id: str | None = None
         self.seq = 0
         self.last_hub_seq = int(identity.last_hub_seq)
-        self.protocol_version = PROTOCOL_VERSION
+        self.protocol_version = self.protocol_versions[0]
         self._pending_hub_seq: int | None = None
         self.revocation_epoch = 0
         self.last_revision = 0
@@ -456,9 +477,20 @@ class NodeClient:
         want_protocol = (
             expected_protocol if expected_protocol is not None else self.protocol_version
         )
-        if protocol is None or protocol != want_protocol:
+        if want_protocol == "*":
+            if protocol not in VALID_PROTOCOL_VERSIONS:
+                raise FederationError(
+                    "E_PROTOCOL_VERSION_MISMATCH",
+                    f"Hub PROTOCOL_VERSION {protocol!r} is not supported",
+                )
+        elif protocol is None or protocol != want_protocol:
+            raised = (
+                "E_PROTOCOL_UNSUPPORTED"
+                if protocol not in VALID_PROTOCOL_VERSIONS
+                else "E_PROTOCOL_VERSION_MISMATCH"
+            )
             raise FederationError(
-                "E_AUTH_DENIED",
+                raised,
                 f"Hub PROTOCOL_VERSION {protocol!r} does not match negotiated {want_protocol!r}",
             )
         body_hash = canonical.body_sha256_hex(response.body)
@@ -574,7 +606,7 @@ class NodeClient:
             # Drop the dead session; callers re-hello only after reconnect backoff.
             self.session_id = None
             self.seq = 0
-        if code == "E_PROTOCOL_UNSUPPORTED":
+        if code in ("E_PROTOCOL_UNSUPPORTED", "E_PROTOCOL_VERSION_MISMATCH"):
             self._phase = "incompatible"
             self.session_id = None
         return err
@@ -595,6 +627,13 @@ class NodeClient:
         self._retry_after_s = AUTH_FAILURE_BACKOFF_S
 
     # -- join ------------------------------------------------------------
+    def _in_range(self, version: str) -> bool:
+        if version not in VALID_PROTOCOL_VERSIONS:
+            return False
+        low = VALID_PROTOCOL_VERSIONS.index(self.protocol_versions[0])
+        high = VALID_PROTOCOL_VERSIONS.index(self.protocol_versions[1])
+        return low <= VALID_PROTOCOL_VERSIONS.index(version) <= high
+
     def enroll(
         self,
         invite: str | Mapping[str, Any],
@@ -647,6 +686,7 @@ class NodeClient:
             "type": "join",
             "invite_token": token,
             "hub_fingerprint": fp,
+            "protocol_versions": list(self.protocol_versions),
             "node_key": self.node_key,
             "home_rel": self.identity.home_rel,
             "public_key": public_key,
@@ -659,7 +699,7 @@ class NodeClient:
         body = encode_json(body_obj)
         headers = {
             canonical.BODY_HASH_HEADER: canonical.body_sha256_hex(body),
-            canonical.PROTOCOL_HEADER: PROTOCOL_VERSION,
+            canonical.PROTOCOL_HEADER: self.protocol_versions[0],
             "Content-Type": canonical.CONTENT_TYPE,
         }
         response = self._send("POST", "/v1/join", headers, body)
@@ -669,15 +709,31 @@ class NodeClient:
             path="/v1/join",
             request_session="-",
             allow_new_session=True,
-            expected_protocol=PROTOCOL_VERSION,
+            expected_protocol="*",
         )
         if response.status != 200 or body_resp is None or body_resp.get("type") != "join_ack":
             raise self._handle_error_response(response, body_resp)
         validate_message(body_resp, direction="hub_to_node")
         if body_resp.get("hub_fingerprint") != fp:
             raise FederationError("E_HUB_FINGERPRINT_MISMATCH", "join_ack fingerprint mismatch")
-        if body_resp.get("protocol_version") != PROTOCOL_VERSION:
-            raise FederationError("E_PROTOCOL_UNSUPPORTED", "unsupported join_ack protocol_version")
+        selected = body_resp.get("protocol_version")
+        if selected not in VALID_PROTOCOL_VERSIONS or not self._in_range(str(selected)):
+            raise FederationError(
+                "E_PROTOCOL_VERSION_MISMATCH", "join_ack selected version outside node range"
+            )
+        ack_header = canonical.header_get(response.headers, canonical.PROTOCOL_HEADER)
+        if ack_header != selected:
+            raise FederationError(
+                "E_PROTOCOL_VERSION_MISMATCH", "join_ack header/body version mismatch"
+            )
+        ack_versions = body_resp.get("protocol_versions")
+        if ack_versions is not None:
+            hub_range = protocol_range(ack_versions, "join_ack.protocol_versions")
+            if highest_common(self.protocol_versions, hub_range) != selected:
+                raise FederationError(
+                    "E_PROTOCOL_VERSION_MISMATCH",
+                    "join_ack version is not the highest common",
+                )
         if fingerprint_public_key(body_resp["hub_public_key"]) != body_resp["hub_fingerprint"]:
             raise FederationError(
                 "E_HUB_FINGERPRINT_MISMATCH", "hub public key/fingerprint mismatch"
@@ -710,7 +766,7 @@ class NodeClient:
             raise FederationError("E_AUTH_DENIED", "node has no credential; join first")
         body_obj = {
             "type": "hello",
-            "protocol_versions": [PROTOCOL_VERSION, PROTOCOL_VERSION],
+            "protocol_versions": list(self.protocol_versions),
             "schema_version": 1,
             "node_key": self.node_key,
             "node_key_scope": {
@@ -733,16 +789,34 @@ class NodeClient:
             path="/v1/hello",
             request_session="-",
             allow_new_session=True,
-            expected_protocol=PROTOCOL_VERSION,
+            expected_protocol="*",
         )
         if response.status != 200 or body_resp is None or body_resp.get("type") != "hello_ack":
             raise self._handle_error_response(response, body_resp)
         validate_message(body_resp, direction="hub_to_node")
         if body_resp.get("hub_fingerprint") != self.hub_fingerprint:
             raise FederationError("E_HUB_FINGERPRINT_MISMATCH", "hub fingerprint mismatch")
-        if body_resp.get("protocol_version") != PROTOCOL_VERSION:
+        selected = body_resp.get("protocol_version")
+        if selected not in VALID_PROTOCOL_VERSIONS or not self._in_range(str(selected)):
             raise FederationError(
-                "E_PROTOCOL_UNSUPPORTED", "unsupported hello_ack protocol_version"
+                "E_PROTOCOL_VERSION_MISMATCH", "hello_ack selected version outside node range"
+            )
+        hello_header = canonical.header_get(response.headers, canonical.PROTOCOL_HEADER)
+        if hello_header != selected:
+            raise FederationError(
+                "E_PROTOCOL_VERSION_MISMATCH", "hello_ack header/body version mismatch"
+            )
+        ack_versions = body_resp.get("protocol_versions")
+        if ack_versions is not None:
+            hub_range = protocol_range(ack_versions, "hello_ack.protocol_versions")
+            if highest_common(self.protocol_versions, hub_range) != selected:
+                raise FederationError(
+                    "E_PROTOCOL_VERSION_MISMATCH",
+                    "hello_ack version is not the highest common",
+                )
+        if self._hello_done and selected != self.protocol_version:
+            raise FederationError(
+                "E_PROTOCOL_VERSION_MISMATCH", "live session protocol version changed"
             )
         if fingerprint_public_key(body_resp["hub_public_key"]) != body_resp["hub_fingerprint"]:
             raise FederationError(
@@ -1019,6 +1093,19 @@ class NodeClient:
         if request_id in self._answered:
             return
         kind = str(request_msg["kind"])
+        if kind in V11_REQUEST_KINDS and self.protocol_version != "1.1":
+            self._send_response(
+                request_id,
+                state="unknown",
+                code="E_REQUEST_UNKNOWN",
+                reason="request kind is not valid on a 1.0 session",
+                value=None,
+                read_at=_iso(self.clock.now()),
+                next_cursor=None,
+                has_more=False,
+                truncated=False,
+            )
+            return
         raw_params = request_msg.get("params")
         params: dict[str, Any] = raw_params if isinstance(raw_params, dict) else {}
         raw_page = request_msg.get("page")
@@ -1090,6 +1177,8 @@ class NodeClient:
         truncated = False
         next_cursor: str | None = None
         handler_paged = False
+        stop_evidence: dict[str, Any] | None = None
+        worker_state: str | None = None
         if isinstance(redacted, dict):
             # Accept either a bare payload or an existing FleetWatch envelope
             # ({"schema_version":..,"state":..,"value":..}); response carries the fields
@@ -1100,6 +1189,10 @@ class NodeClient:
             raw_code = redacted.get("code")
             code = str(raw_code) if isinstance(raw_code, str) else None
             reason = str(redacted.get("reason", "read succeeded"))
+            if isinstance(redacted.get("stop_evidence"), dict):
+                stop_evidence = dict(redacted["stop_evidence"])
+            if isinstance(redacted.get("worker_state"), str):
+                worker_state = str(redacted["worker_state"])
             # A handler that owns paging (e.g. the real node read API) publishes the
             # opaque continuation cursor explicitly; honour it instead of re-slicing a
             # ``rows``/``items`` list a second time.
@@ -1109,7 +1202,19 @@ class NodeClient:
                 next_cursor = raw_next if isinstance(raw_next, str) and raw_next else None
                 has_more = bool(redacted.get("has_more", False))
                 truncated = bool(redacted.get("truncated", False))
-        if state not in ("ok", "stale", "unreachable", "empty", "unknown"):
+        if state == "stopped":
+            if self.protocol_version != "1.1" or not stop_evidence:
+                state, code, reason, value, next_cursor = (
+                    "unknown",
+                    "E_SCHEMA_MISMATCH",
+                    "stopped requires v1.1 durable evidence",
+                    None,
+                    None,
+                )
+                has_more = False
+                stop_evidence = None
+                worker_state = None
+        if state not in ("ok", "stale", "unreachable", "empty", "unknown", "stopped"):
             state = "ok"
         if state == "empty":
             code = None
@@ -1180,6 +1285,8 @@ class NodeClient:
             next_cursor=next_cursor,
             has_more=has_more,
             truncated=truncated,
+            stop_evidence=stop_evidence,
+            worker_state=worker_state,
         )
 
     def _send_response(
@@ -1195,6 +1302,8 @@ class NodeClient:
         has_more: bool,
         truncated: bool,
         redaction: str = "core.redact",
+        stop_evidence: dict[str, Any] | None = None,
+        worker_state: str | None = None,
     ) -> dict[str, Any]:
         self._require_not_terminal()
         if self.credential_id is None or self.session_id is None:
@@ -1215,6 +1324,10 @@ class NodeClient:
             "redaction": redaction,
             "bytes": size,
         }
+        if stop_evidence is not None:
+            body_obj["stop_evidence"] = stop_evidence
+        if worker_state is not None:
+            body_obj["worker_state"] = worker_state
         body = encode_json(body_obj)
         seq = self._next_seq()
         headers = self._sign_headers(

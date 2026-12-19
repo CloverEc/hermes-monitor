@@ -28,6 +28,9 @@ from .crypto import (
     public_key_bytes,
     verify_signature,
 )
+from .cursor import CursorKeyring
+from .cursor import issue_token as issue_cursor_token
+from .cursor import verify_token as verify_cursor_token
 from .errors import FederationError, error_payload
 from .limits import (
     ACK_LIMITS,
@@ -55,13 +58,22 @@ from .limits import (
     SNAPSHOT_MAX_BYTES,
     SNAPSHOT_TTL_S,
     STALE_AFTER_S,
+    SUPPORTED_PROTOCOL_VERSIONS,
     SUSPECT_CLEAR_S,
     SUSPECT_HELLO_WINDOW_S,
     SUSPECT_ROLLBACK_WINDOW_S,
     SUSPECT_THRESHOLD,
     UNREACHABLE_AFTER_S,
+    VALID_PROTOCOL_VERSIONS,
 )
-from .schemas import REQUEST_KINDS, encode_json, validate_message
+from .schemas import (
+    REQUEST_KINDS,
+    encode_json,
+    highest_common,
+    kinds_for_version,
+    protocol_range,
+    validate_message,
+)
 from .store import HubStore
 from .transport import HttpRequest, HttpResponse
 
@@ -77,6 +89,7 @@ class AuthContext:
     credential: dict[str, Any]
     node: dict[str, Any]
     body_hash: str
+    protocol_version: str = "1.1"
 
 
 def _iso_ts(ts: int | None) -> str | None:
@@ -101,8 +114,18 @@ class HubCore:
         snapshot_ttl_s: int = SNAPSHOT_TTL_S,
         max_nodes: int = MAX_NODES,
         invite_ttl_s: int = INVITE_TTL_S,
+        cursor_keyring: CursorKeyring | None = None,
+        protocol_versions: tuple[str, str] | None = None,
     ) -> None:
         self.clock: Clock = clock if clock is not None else SystemClock()
+        self.cursor_keyring = (
+            cursor_keyring if cursor_keyring is not None else CursorKeyring.generate()
+        )
+        self.protocol_versions: tuple[str, str] = (
+            protocol_range(list(protocol_versions))
+            if protocol_versions is not None
+            else (SUPPORTED_PROTOCOL_VERSIONS[0], SUPPORTED_PROTOCOL_VERSIONS[-1])
+        )
         self.hub_keypair = hub_keypair
         self.hub_id = hub_id or uuid.uuid4().hex
         self.hub_public_key = hub_keypair.public_b64
@@ -622,6 +645,10 @@ class HubCore:
         session_id: str,
         protocol_version: str = PROTOCOL_VERSION,
     ) -> HttpResponse:
+        if session_id not in ("-", "") and _is_hex32(session_id):
+            session = self.store.session_get(session_id)
+            if session is not None:
+                protocol_version = str(session.get("protocol_version") or protocol_version)
         if not _is_hex32(node_key):
             node_key = "0" * 32
         if not _is_hex32_or_dash(session_id):
@@ -700,7 +727,7 @@ class HubCore:
         self, request: HttpRequest, now: int, *, allow_revoked: bool = False
     ) -> AuthContext:
         protocol = canonical.header_get(request.headers, canonical.PROTOCOL_HEADER)
-        if protocol != PROTOCOL_VERSION:
+        if protocol not in VALID_PROTOCOL_VERSIONS:
             raise FederationError(
                 "E_PROTOCOL_UNSUPPORTED",
                 f"missing or unsupported X-FleetWatch-Protocol header {protocol!r}",
@@ -716,6 +743,22 @@ class HubCore:
         cred = self.store.credential_get(auth.credential_id)
         if cred is None or cred["node_key"] != auth.node_key:
             raise FederationError("E_AUTH_DENIED", "unknown credential for node_key")
+        if auth.session_id == "-":
+            negotiated = str(cred.get("protocol_version") or "1.0")
+            if protocol != negotiated:
+                raise FederationError(
+                    "E_PROTOCOL_VERSION_MISMATCH",
+                    "header protocol version does not match join-negotiated version",
+                )
+        else:
+            session = self.store.session_get(auth.session_id)
+            if session is not None:
+                negotiated = str(session.get("protocol_version") or "1.0")
+                if protocol != negotiated:
+                    raise FederationError(
+                        "E_PROTOCOL_VERSION_MISMATCH",
+                        "header protocol version does not match session version",
+                    )
         if cred["state"] == "revoked":
             if not allow_revoked:
                 raise FederationError("E_REVOKED", "credential revoked")
@@ -760,6 +803,7 @@ class HubCore:
             credential=cred,
             node=node,
             body_hash=actual_hash,
+            protocol_version=protocol,
         )
 
     def _require_active_session(
@@ -882,6 +926,25 @@ class HubCore:
         )
         if not verify_signature(public_key, canonical_join, proof):
             raise FederationError("E_AUTH_DENIED", "join proof verification failed")
+        join_range = (
+            protocol_range(body.get("protocol_versions"), "join.protocol_versions")
+            if "protocol_versions" in body
+            else ("1.0", "1.0")
+        )
+        selected_version = highest_common(join_range, self.protocol_versions)
+        if selected_version is None:
+            if self.store.invite_consume_cas(token_hash, now):
+                self.store.audit_add(
+                    ts=now,
+                    hub_id=self.hub_id,
+                    event="protocol_incompatible",
+                    node_key=node_key,
+                    detail={"peer_versions": list(join_range), "stage": "join"},
+                )
+            raise FederationError(
+                "E_PROTOCOL_VERSION_MISMATCH",
+                "no common protocol version with joining node",
+            )
         existing_node = self.store.node_get(node_key)
         if existing_node is not None and invite["node_key"] != node_key:
             # A generic invite must never merge/overwrite an existing node identity.
@@ -928,6 +991,7 @@ class HubCore:
             node_key=node_key,
             public_key=public_key,
             created_at=now,
+            protocol_version=selected_version,
         )
         self.store.audit_add(
             ts=now,
@@ -943,10 +1007,16 @@ class HubCore:
             "hub_id": self.hub_id,
             "hub_public_key": self.hub_public_key,
             "hub_fingerprint": self.hub_fingerprint,
-            "protocol_version": PROTOCOL_VERSION,
+            "protocol_version": selected_version,
             "limits": dict(ACK_LIMITS),
         }
-        return self._json_response(ack, request=request, node_key=node_key, session_id="-")
+        return self._json_response(
+            ack,
+            request=request,
+            node_key=node_key,
+            session_id="-",
+            protocol_version=selected_version,
+        )
 
     # -- hello -----------------------------------------------------------
     def _handle_hello(self, request: HttpRequest, now: int) -> HttpResponse:
@@ -997,9 +1067,9 @@ class HubCore:
         if node["revoked"]:
             raise FederationError("E_REVOKED", "node revoked")
         versions = body["protocol_versions"]
-        low, high = versions[0], versions[1]
-        compatible = not (high < PROTOCOL_VERSION or low > PROTOCOL_VERSION)
-        if not compatible:
+        low, high = protocol_range(versions, "hello.protocol_versions")
+        selected_version = highest_common((low, high), self.protocol_versions)
+        if selected_version is None:
             self.store.node_update(ctx.node_key, incompatible=1)
             self.store.audit_add(
                 ts=now,
@@ -1010,8 +1080,13 @@ class HubCore:
                 detail={"peer_versions": [low, high]},
             )
             raise FederationError(
-                "E_PROTOCOL_UNSUPPORTED",
+                "E_PROTOCOL_VERSION_MISMATCH",
                 f"no common protocol version with peer range [{low}, {high}]",
+            )
+        if ctx.protocol_version != selected_version:
+            raise FederationError(
+                "E_PROTOCOL_VERSION_MISMATCH",
+                "header version does not equal highest common negotiated version",
             )
         self._detect_rollback(ctx.node_key, ctx.credential_id, last_hub_seq, now, "hello")
         prior_active = len(self.store.sessions_active_for_credential(ctx.credential_id))
@@ -1023,6 +1098,7 @@ class HubCore:
             node_key=ctx.node_key,
             seq_last=1,
             now=now,
+            protocol_version=selected_version,
         )
         self.store.node_update(
             ctx.node_key,
@@ -1047,7 +1123,7 @@ class HubCore:
         )
         ack = {
             "type": "hello_ack",
-            "protocol_version": PROTOCOL_VERSION,
+            "protocol_version": selected_version,
             "hub_id": self.hub_id,
             "hub_public_key": self.hub_public_key,
             "hub_fingerprint": self.hub_fingerprint,
@@ -1055,12 +1131,14 @@ class HubCore:
             "limits": dict(ACK_LIMITS),
             "capabilities": caps,
         }
+        if selected_version != "1.0":
+            ack["protocol_versions"] = list(self.protocol_versions)
         return self._json_response(
             ack,
             request=request,
             node_key=ctx.node_key,
             session_id=session_id,
-            protocol_version=PROTOCOL_VERSION,
+            protocol_version=selected_version,
         )
 
     # -- heartbeat -------------------------------------------------------
@@ -1427,8 +1505,18 @@ class HubCore:
                 "truncated",
                 "redaction",
                 "bytes",
+                "worker_state",
+                "stop_evidence",
             )
         }
+        session = self.store.session_get(ctx.session_id)
+        session_version = str(session.get("protocol_version") or "1.0") if session else "1.0"
+        if body.get("state") == "stopped" or body.get("worker_state") == "stopped":
+            if session_version != "1.1" or not isinstance(body.get("stop_evidence"), dict):
+                raise FederationError(
+                    "E_SCHEMA_MISMATCH",
+                    "stopped state is not valid on this session or lacks evidence",
+                )
         if not self.store.pending_mark_answered(request_id, meta, now):
             raise FederationError("E_REQUEST_UNKNOWN", "request no longer delivered")
         with self._response_lock:
@@ -1483,6 +1571,9 @@ class HubCore:
         credential_id = creds[-1]["credential_id"]
         sessions = self.store.sessions_active_for_credential(credential_id)
         session_id = sessions[-1]["session_id"] if sessions else None
+        session_version = str(sessions[-1].get("protocol_version") or "1.0") if sessions else "1.0"
+        if kind not in kinds_for_version(session_version):
+            raise FederationError("E_REQUEST_UNKNOWN", f"unknown request kind {kind!r}")
         page_obj = dict(page or {})
         page_obj.setdefault("cursor", None)
         raw_limit = page_obj.get("limit", 50)
@@ -1561,11 +1652,84 @@ class HubCore:
 
     add_consumer = register_consumer
 
+    def consumer_identity(self, token: str) -> str:
+        return str(self._consumer_lookup(token)["consumer_id"])
+
+    def revoke_consumer(self, consumer_id: str, reason: str = "revoked") -> int:
+        """Revoke a consumer identity; its requests fail E_CONSUMER_REVOKED immediately."""
+        now = self.now()
+        changed = self.store.consumer_revoke(consumer_id)
+        self.store.audit_add(
+            ts=now,
+            hub_id=self.hub_id,
+            event="consumer_revoked",
+            detail={"consumer_id": consumer_id, "reason": reason},
+        )
+        return changed
+
+    def issue_cursor(
+        self,
+        consumer_id: str,
+        *,
+        node_key: str,
+        kind: str,
+        params: dict[str, Any],
+        limit: int,
+        node_cursor: str,
+        profile: str | None = None,
+        board: str | None = None,
+        cad: int | None = None,
+    ) -> str:
+        return issue_cursor_token(
+            self.cursor_keyring,
+            consumer_id=consumer_id,
+            node_key=node_key,
+            kind=kind,
+            params=params,
+            limit=limit,
+            profile=profile,
+            board=board,
+            node_cursor=node_cursor,
+            now=self.now(),
+            cad=cad,
+        )
+
+    def consume_cursor(
+        self,
+        consumer_id: str,
+        token: str,
+        *,
+        node_key: str,
+        kind: str,
+        params: dict[str, Any],
+        limit: int,
+        profile: str | None = None,
+        board: str | None = None,
+    ) -> tuple[str, dict[str, Any]]:
+        now = self.now()
+        return verify_cursor_token(
+            self.cursor_keyring,
+            consumer_id=consumer_id,
+            token=token,
+            node_key=node_key,
+            kind=kind,
+            params=params,
+            limit=limit,
+            profile=profile,
+            board=board,
+            now=now,
+            replay_consume=lambda jti, expires: self.store.cursor_jti_consume(
+                consumer_id, jti, expires, now
+            ),
+        )
+
     def _consumer_lookup(self, token: str) -> dict[str, Any]:
         token_hash = _sha256_hex(token.encode("utf-8"))
         consumer = self.store.consumer_get_by_hash(token_hash)
         if consumer is None:
             raise FederationError("E_AUTH_DENIED", "unknown consumer token")
+        if consumer.get("state", "active") != "active":
+            raise FederationError("E_CONSUMER_REVOKED", "consumer revoked")
         return consumer
 
     def consumer_authorize(
@@ -1591,13 +1755,25 @@ class HubCore:
         scopes = consumer["scopes"]
         effective_kind = kind or "summary"
         kinds = scopes.get("kinds")
-        if isinstance(kinds, list) and effective_kind not in kinds and effective_kind != "summary":
-            raise FederationError(
-                "E_ALLOWLIST_DENIED", f"consumer scope does not permit {effective_kind}"
-            )
+        denied = (
+            isinstance(kinds, list) and effective_kind not in kinds and effective_kind != "summary"
+        )
         max_detail = scopes.get("max_detail", "summary")
         allow_detail = max_detail in ("on-demand", "detail")
         if effective_kind != "summary" and not allow_detail:
+            denied = True
+        # v1.1 kinds canonicalise scope denial to the no-oracle E_NOT_FOUND answer.
+        if denied:
+            if effective_kind in (
+                "boards_list",
+                "tasks_list",
+                "agents_list",
+                "workers_list",
+                "task_summary",
+                "agent_summary",
+                "session_detail",
+            ):
+                raise FederationError("E_NOT_FOUND", "not found")
             raise FederationError(
                 "E_ALLOWLIST_DENIED", f"consumer scope does not permit {effective_kind}"
             )
