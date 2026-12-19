@@ -38,7 +38,7 @@ from .crypto import (
 from .cursor import CursorKeyring, save_keyring_file
 from .errors import FederationError
 from .hub import HubCore
-from .limits import HEARTBEAT_INTERVAL_S
+from .limits import CONSUMER_RATE_LIMIT, HEARTBEAT_INTERVAL_S
 from .node import NodeAllowlist, NodeClient, NodeIdentity
 from .query import NodeReadApi
 from .schemas import REQUEST_KINDS
@@ -274,6 +274,7 @@ def init_hub(
     tls_hostnames: list[str] | tuple[str, ...] = (),
     listen_host: str = "127.0.0.1",
     consumer_hub_url: str | None = None,
+    consumer_rate_limit_per_min: int | None = None,
 ) -> dict[str, Any]:
     """Create a minimal Hub config, key, cursor keyring, consumer auth and local TLS."""
     _require_crypto()
@@ -287,6 +288,11 @@ def init_hub(
         raise ConfigError("--hub-id must be a non-empty string")
     if not isinstance(consumer_id, str) or not consumer_id:
         raise ConfigError("--consumer-id must be a non-empty string")
+    rate_limit = (
+        CONSUMER_RATE_LIMIT if consumer_rate_limit_per_min is None else consumer_rate_limit_per_min
+    )
+    if isinstance(rate_limit, bool) or not isinstance(rate_limit, int) or rate_limit <= 0:
+        raise ConfigError("--consumer-rate-limit must be a positive integer")
     clean_nodes = [_hex32(key, "node key") for key in node_keys]
     clean_boards = [str(item) for item in boards]
     clean_profiles = [str(item) for item in profiles]
@@ -347,7 +353,7 @@ def init_hub(
                         "profiles": clean_profiles,
                         "max_detail": "on-demand",
                         "kinds": clean_kinds,
-                        "rate_limit_per_min": 240,
+                        "rate_limit_per_min": rate_limit,
                     }
                 },
             },
@@ -364,6 +370,7 @@ def init_hub(
         "hub_id": hub_id,
         "hub_fingerprint": hub_key.fingerprint(),
         "consumer_id": consumer_id,
+        "consumer_rate_limit_per_min": rate_limit,
         "config": str(config_target),
         "state_dir": str(state),
         "key_file": str(key_path),
@@ -526,8 +533,15 @@ def join_node(
     required = {"invite_token", "hub_id", "hub_fingerprint", "hub_public_key", "expires_at"}
     if not required <= set(invite):
         raise ConfigError("invite file is missing required fields")
-    if invite["hub_fingerprint"] != cfg.hub_fingerprint:
+    invite_fingerprint = invite["hub_fingerprint"]
+    if not isinstance(invite_fingerprint, str):
         raise ConfigError("invite hub_fingerprint does not match pinned node config fingerprint")
+    invite_hex = invite_fingerprint.removeprefix("sha256:")
+    config_hex = cfg.hub_fingerprint.removeprefix("sha256:")
+    if invite_hex != config_hex:
+        raise ConfigError("invite hub_fingerprint does not match pinned node config fingerprint")
+    canonical_fingerprint = "sha256:" + config_hex
+    invite = {**invite, "hub_fingerprint": canonical_fingerprint}
     if cfg.hub_id and invite["hub_id"] != cfg.hub_id:
         raise ConfigError("invite hub_id does not match pinned node config hub_id")
     if invite.get("node_key") not in (None, cfg.node_key):
@@ -563,7 +577,7 @@ def join_node(
         identity=identity,
         transport=transport,
         allowlist=allowlist,
-        hub_fingerprint=cfg.hub_fingerprint,
+        hub_fingerprint=canonical_fingerprint,
         hub_id=cfg.hub_id or None,
         protocol_versions=("1.0", "1.1"),
     )

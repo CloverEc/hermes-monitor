@@ -22,6 +22,7 @@ from hermes_fleetwatch import __main__ as entry
 from hermes_fleetwatch.federation.bridge import build_http_bridge
 from hermes_fleetwatch.federation.config import FederationConfig
 from hermes_fleetwatch.federation.consumer_auth import load_consumer_auth
+from hermes_fleetwatch.federation.limits import CONSUMER_RATE_LIMIT
 from hermes_fleetwatch.federation.node import NodeIdentity
 from hermes_fleetwatch.federation.provision import run_node
 from hermes_fleetwatch.federation.serve import create_hub_server
@@ -140,6 +141,10 @@ def test_crosshost_mac_omarchy_synthetic_e2e_through_mcp_tools(
             str(port),
             "--consumer-id",
             CONSUMER_ID,
+            # Synthetic E2E issues many queries in quick succession, like the documented
+            # two-node pilot override in docs/runbook-two-node.md (contract default is 30).
+            "--consumer-rate-limit",
+            "240",
             "--node-key",
             NODE_A,
             "--node-key",
@@ -790,3 +795,213 @@ def test_helper_writes_reject_relative_and_group_writable_paths(
     )
     assert rc == 4 and "world-writable" in err
     loose.chmod(0o700)
+
+
+@pytest.mark.federation
+def test_hub_init_consumer_rate_limit_default_and_override(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def init(name: str, extra: list[str]) -> tuple[int, dict[str, Any], str, str]:
+        return _cli(
+            [
+                "federation",
+                "hub-init",
+                "--config",
+                str(tmp_path / f"{name}-hub.json"),
+                "--state-dir",
+                str(tmp_path / f"{name}-state"),
+                "--hub-id",
+                "hub-rate-limit",
+                "--listen-port",
+                str(_free_port()),
+                "--consumer-id",
+                CONSUMER_ID,
+                "--node-key",
+                NODE_A,
+                "--board",
+                "alpha",
+                "--profile",
+                "alpha",
+                "--tls-dir",
+                str(tmp_path / f"{name}-tls"),
+                "--json",
+                *extra,
+            ],
+            capsys,
+        )
+
+    rc, summary, _, err = init("default", [])
+    assert rc == 0, err
+    default_cfg = json.loads(Path(summary["config"]).read_text(encoding="utf-8"))
+    default_limit = default_cfg["federation"]["hub"]["consumers"][CONSUMER_ID]["rate_limit_per_min"]
+    assert CONSUMER_RATE_LIMIT == 30
+    assert default_limit == CONSUMER_RATE_LIMIT
+    assert summary["consumer_rate_limit_per_min"] == CONSUMER_RATE_LIMIT
+
+    rc, summary, _, err = init("pilot", ["--consumer-rate-limit", "240"])
+    assert rc == 0, err
+    pilot_cfg = json.loads(Path(summary["config"]).read_text(encoding="utf-8"))
+    pilot_limit = pilot_cfg["federation"]["hub"]["consumers"][CONSUMER_ID]["rate_limit_per_min"]
+    assert pilot_limit == 240
+    assert summary["consumer_rate_limit_per_min"] == 240
+
+    rc, _, _, err = init("invalid", ["--consumer-rate-limit", "0"])
+    assert rc == 4 and "positive" in err
+
+
+@pytest.mark.federation
+def test_join_fingerprint_comparison_normalizes_sha256_prefix(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    hub_config = str(tmp_path / "hub.json")
+    rc, summary, _, err = _cli(
+        [
+            "federation",
+            "hub-init",
+            "--config",
+            hub_config,
+            "--state-dir",
+            str(tmp_path / "state"),
+            "--hub-id",
+            "hub-fp-prefix",
+            "--listen-port",
+            str(_free_port()),
+            "--consumer-id",
+            CONSUMER_ID,
+            "--node-key",
+            NODE_A,
+            "--node-key",
+            NODE_B,
+            "--board",
+            "alpha",
+            "--profile",
+            "alpha",
+            "--tls-dir",
+            str(tmp_path / "tls"),
+            "--json",
+        ],
+        capsys,
+    )
+    assert rc == 0, err
+    pinned_prefixed = summary["hub_fingerprint"]
+    assert pinned_prefixed.startswith("sha256:")
+    pinned_unprefixed = pinned_prefixed.removeprefix("sha256:")
+
+    invite_a = str(tmp_path / "invite-a.json")
+    invite_b = str(tmp_path / "invite-b.json")
+    for out_path, node_key in ((invite_a, NODE_A), (invite_b, NODE_B)):
+        rc, _, _, err = _cli(
+            [
+                "federation",
+                "invite",
+                "--config",
+                hub_config,
+                "--out",
+                out_path,
+                "--node-key",
+                node_key,
+                "--home-rel",
+                f"{node_key[:4]}/home",
+            ],
+            capsys,
+        )
+        assert rc == 0, err
+
+    # Prefix normalization direction 1: invite unprefixed, node config pinned with sha256:.
+    invite_doc = json.loads(Path(invite_a).read_text(encoding="utf-8"))
+    invite_doc["hub_fingerprint"] = invite_doc["hub_fingerprint"].removeprefix("sha256:")
+    Path(invite_a).write_text(json.dumps(invite_doc), encoding="utf-8")
+
+    fed_cfg = FederationConfig.from_mapping(
+        json.loads(Path(hub_config).read_text(encoding="utf-8"))
+    )
+    hub, server = create_hub_server(fed_cfg, query_timeout_s=2.0)
+    server.start()
+    try:
+
+        def prepare_and_join(
+            label: str,
+            node_key: str,
+            hub_fingerprint: str,
+            invite_file: str,
+            home_rel: str,
+        ) -> tuple[int, dict[str, Any], str, str]:
+            node_cfg = str(tmp_path / f"{label}-node.json")
+            core_cfg = str(tmp_path / f"{label}-core.json")
+            identity = str(tmp_path / f"{label}-identity.json")
+            rc, _, _, err = _cli(
+                [
+                    "federation",
+                    "node-init",
+                    "--config",
+                    node_cfg,
+                    "--core-config",
+                    core_cfg,
+                    "--identity",
+                    identity,
+                    "--node-key",
+                    node_key,
+                    "--home-rel",
+                    home_rel,
+                    "--hub-url",
+                    server.base_url + "/v1",
+                    "--hub-fingerprint",
+                    hub_fingerprint,
+                    "--home",
+                    str(tmp_path / f"{label}-home"),
+                    "--board",
+                    "alpha",
+                    "--profile",
+                    "alpha",
+                ],
+                capsys,
+            )
+            assert rc == 0, err
+            rc, joined, _, err = _cli(
+                [
+                    "federation",
+                    "join",
+                    "--config",
+                    node_cfg,
+                    "--invite-file",
+                    invite_file,
+                    "--ca-file",
+                    summary["tls"]["ca"],
+                    "--cert-file",
+                    summary["tls"]["client_cert"],
+                    "--key-file",
+                    summary["tls"]["client_key"],
+                    "--json",
+                ],
+                capsys,
+            )
+            return rc, joined, identity, err
+
+        rc, joined, _, err = prepare_and_join(
+            "a", NODE_A, pinned_prefixed, invite_a, f"{NODE_A[:4]}/home"
+        )
+        assert rc == 0, (err, joined)
+        assert joined["state"] == "connected"
+        _wait_connected(hub, NODE_A)
+
+        # Prefix normalization direction 2: invite prefixed, node config pinned unprefixed.
+        rc, joined, _, err = prepare_and_join(
+            "b", NODE_B, pinned_unprefixed, invite_b, f"{NODE_B[:4]}/home"
+        )
+        assert rc == 0, err
+        assert joined["state"] == "connected"
+        _wait_connected(hub, NODE_B)
+
+        # A genuine mismatch still aborts before any identity is written.
+        rc, _, identity_mismatch, err = prepare_and_join(
+            "mismatch",
+            NODE_A,
+            "sha256:" + "0" * 64,
+            invite_a,
+            f"{NODE_A[:4]}/home",
+        )
+        assert rc == 4 and "does not match" in err
+        assert not Path(identity_mismatch).exists()
+    finally:
+        server.stop()
+        hub.close()

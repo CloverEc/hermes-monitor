@@ -166,11 +166,21 @@ Added as narrow, explicit, synthetic-loopback surfaces (still manual-start only)
   throwaway CA/server/client TLS bundle and redacted consumer auth file; `invite`
   writes a single-use invite only to `--out`; `join` enrolls over explicit mTLS and
   writes the `0600` identity; `revoke` operates on the explicit Hub state.
+- **Consumer rate limit** – the contract default is `30` consumer requests per rolling
+  60 seconds (`CONSUMER_RATE_LIMIT` in `limits.py`, advertised as
+  `consumer_rate_limit_per_min`).  `hub-init --consumer-rate-limit N` sets the
+  `rate_limit_per_min` value written into the generated `hub.consumers.<consumer_id>`
+  config (positive integer; default `30`).  The two-node runbook explicitly passes
+  `--consumer-rate-limit 240` as a documented pilot override, not the contract default.
+  `hub-init --consumer-hub-url URL` overrides the consumer auth `hub_url`; the default
+  is the loopback `https://127.0.0.1:<listen_port>/v1`, so a remote Mac consumer must
+  pass the tunnel URL (e.g. `https://<HUB_TUNNEL_HOSTNAME>:<TUNNEL_PORT>/v1`).
 - **Two-node runbook** (`docs/runbook-two-node.md`): owner-run Mac + Omarchy/ThinkPad
   steps with read-only preflight, approval gates, `[SKETCH]` real-host commands,
   rollback, drill and acceptance checklists.  Contabo remains deferred.
 - **CI**: core test job ignores the new module; the federation job collects and runs
-  it; the collection/execution floor rises from 59 to 62.
+  it; the collection/execution floor is 67 (raised from 62 for the two slice-6 review
+  tests covering consumer rate-limit defaults/override and fingerprint prefix handling).
 
 ## Explicitly NOT done in M5b (M5c scope)
 

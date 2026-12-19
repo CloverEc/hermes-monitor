@@ -195,6 +195,14 @@ def add_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None
         metavar="URL",
         help="https:// URL under /v1 written into consumer auth (default loopback:port/v1)",
     )
+    hub_init.add_argument(
+        "--consumer-rate-limit",
+        type=int,
+        default=None,
+        dest="consumer_rate_limit_per_min",
+        metavar="N",
+        help="consumer requests per rolling 60s (contract default 30; pilot may use 240)",
+    )
     hub_init.add_argument("--json", action="store_true", dest="json_output")
 
     node_init_parser = group.add_parser(
@@ -617,6 +625,7 @@ def run(args: argparse.Namespace) -> int:
                 tls_dir=args.tls_dir,
                 tls_hostnames=args.tls_hostnames,
                 consumer_hub_url=args.consumer_hub_url,
+                consumer_rate_limit_per_min=args.consumer_rate_limit_per_min,
             )
         elif command == "node-init":
             from .provision import node_init

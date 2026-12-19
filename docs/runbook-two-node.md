@@ -29,13 +29,22 @@ ON THINKPAD (Hub)   HUB_ROOT=/home/<owner>/fw-hub        # 0700
                     HUB_CFG=$HUB_ROOT/hub.json           # 0600
                     HUB_STATE=$HUB_ROOT/state            # 0700 (SQLite, keys, keyring, consumer auth)
                     HUB_TLS=$HUB_ROOT/tls                # 0700 (throwaway local CA + server/client certs)
+                    FW_INVITE_DIR=$HUB_ROOT/invites      # 0700 (single-use invite files)
                     HUB_PORT=<port>                      # e.g. 8787 (loopback only)
+
+TUNNEL ENDPOINT     HUB_TUNNEL_HOSTNAME=<Mac-facing hostname of the existing Omarchy tunnel>
+                    TUNNEL_PORT=<Mac-facing port that forwards to ThinkPad 127.0.0.1:$HUB_PORT>
 
 ON MAC (node)       MAC_ROOT=/Users/<owner>/fw-node      # 0700
                     MAC_CFG=$MAC_ROOT/node.json          # 0600
                     MAC_CORE=$MAC_ROOT/core.json         # 0600
                     MAC_ID=$MAC_ROOT/identity.json       # 0600
                     MAC_HOME=<absolute path to the Mac's existing HERMES_HOME>
+                    HUB_COPY=$MAC_ROOT/hub-copy          # 0700; copied consumer-auth.json + mTLS files
+                    MAC_TLS_CA=$HUB_COPY/ca.pem          # 0600
+                    MAC_TLS_CERT=$HUB_COPY/client.pem    # 0600
+                    MAC_TLS_KEY=$HUB_COPY/client.key     # 0600
+                    COPIED_INVITE=$HUB_COPY/mac-invite.json  # 0600
 ```
 
 Rules:
@@ -48,6 +57,9 @@ Rules:
   only when started by the owner); `node-run` opens no listener.
 - Keep Hub bound to `127.0.0.1` and let the existing Omarchy tunnel (or Tailscale)
   forward to it.  Do not pass `--allow-non-loopback`; no plain-HTTP mode exists.
+  The tunnel must expose `https://$HUB_TUNNEL_HOSTNAME:$TUNNEL_PORT/v1` from the Mac
+  and forward it to ThinkPad `127.0.0.1:$HUB_PORT`; use that same URL for both the
+  Mac node (`--hub-url`) and the Mac consumer auth (`--consumer-hub-url`).
 - Tokens, invite envelopes, identities and TLS private keys are written to files only;
   `--json` summaries redact them.  Never paste a token, invite file, seed, or key into
   chat, tickets, or shell history.  Do not `cat` those files.
@@ -108,6 +120,15 @@ if the port is already held by an unrelated process, or if federation extras are
 file, and the Hub config.  It prints a redacted JSON summary with the Hub fingerprint;
 the consumer token is written only into `$HUB_STATE/consumer-auth.json`.
 
+Pass `--consumer-hub-url "https://$HUB_TUNNEL_HOSTNAME:$TUNNEL_PORT/v1"` so the
+consumer auth written to `$HUB_STATE/consumer-auth.json` points at the Hub through the
+existing Omarchy tunnel.  Without this flag `hub-init` records the loopback default
+`https://127.0.0.1:$HUB_PORT/v1`, which only works on the ThinkPad itself and fails from
+the Mac consumer.  `--consumer-rate-limit 240` is an explicit **pilot override** for
+this two-node runbook; the contract default is `30` requests per rolling 60 seconds
+(see `docs/federation.md`).  Keep the override only for the pilot and record it in the
+evidence file.
+
 ```sh
 # [SKETCH] ThinkPad, after G1.  Use explicit paths; no existing file may be present.
 uv run --project <FW_REPO> --extra federation hermes-fleetwatch federation hub-init \
@@ -117,16 +138,23 @@ uv run --project <FW_REPO> --extra federation hermes-fleetwatch federation hub-i
   --listen-host 127.0.0.1 \
   --listen-port <HUB_PORT> \
   --consumer-id fw-mcp-consumer \
+  --consumer-hub-url "https://$HUB_TUNNEL_HOSTNAME:$TUNNEL_PORT/v1" \
+  --consumer-rate-limit 240 \
   --node-key <MAC_NODE_KEY_HEX32> \
   --board <BOARD_SLUG> \
   --profile <PROFILE_SLUG> \
   --tls-dir "$HUB_TLS" \
-  --tls-hostname <HUB_TUNNEL_HOSTNAME> \
+  --tls-hostname "$HUB_TUNNEL_HOSTNAME" \
   --json
 ```
 
 Notes:
 
+- The Hub process still binds loopback only (`listen_host: 127.0.0.1`); `hub-init`
+  opens no listener.  The existing tunnel is what reaches it: traffic to
+  `$HUB_TUNNEL_HOSTNAME:$TUNNEL_PORT` from the Mac is forwarded to ThinkPad
+  `127.0.0.1:$HUB_PORT`.  The generated server certificate includes
+  `$HUB_TUNNEL_HOSTNAME` as a DNS SAN via `--tls-hostname`.
 - `MAC_NODE_KEY_HEX32` is a 32-character lowercase hex identifier chosen once for the
   Mac node (synthetic/demo choice is fine); the Omarchy Hub authorizes it in the
   consumer scope and later node export.
@@ -166,14 +194,14 @@ has the `sha256:` prefix; do not add another).  `--config`, `--core-config`, `--
 are new paths; `node-init` writes them 0600 and refuses overwrite.
 
 ```sh
-# [SKETCH] Mac, after G2.  HUB_URL is the tunnel/Tailscale https endpoint ending in /v1.
+# [SKETCH] Mac, after HUB_TUNNEL_HOSTNAME:TUNNEL_PORT is the tunnel https endpoint ending in /v1.
 uv run --project <FW_REPO> --extra federation hermes-fleetwatch federation node-init \
   --config "$MAC_CFG" \
   --core-config "$MAC_CORE" \
   --identity "$MAC_ID" \
   --node-key <MAC_NODE_KEY_HEX32> \
   --home-rel <MAC_HOME_REL> \
-  --hub-url "https://<HUB_TUNNEL_HOSTNAME>:<TUNNEL_PORT>/v1" \
+  --hub-url "https://$HUB_TUNNEL_HOSTNAME:$TUNNEL_PORT/v1" \
   --hub-fingerprint "<HUB_FINGERPRINT_FROM_HUB_INIT>" \
   --home "$MAC_HOME" \
   --board <BOARD_SLUG> \
@@ -181,20 +209,28 @@ uv run --project <FW_REPO> --extra federation hermes-fleetwatch federation node-
   --json
 ```
 
+Create `$HUB_COPY` (`0700`) on the Mac and copy, via the owner's secure channel, the
+ThinkPad files `$FW_INVITE_DIR/mac-invite.json`, `$HUB_STATE/consumer-auth.json`,
+`$HUB_TLS/ca.pem`, `$HUB_TLS/client.pem` and `$HUB_TLS/client.key` to
+`$COPIED_INVITE`, `$HUB_COPY/consumer-auth.json`, `$MAC_TLS_CA`, `$MAC_TLS_CERT` and
+`$MAC_TLS_KEY`.  The copied `consumer-auth.json` already contains the tunnel `hub_url`
+written by `--consumer-hub-url`; do not edit it.  Keep all copied files `0600` and
+never print their contents.
+
 ```sh
 # [SKETCH] Mac, after transferring the invite and copying the mTLS client material
 # from ThinkPad through the owner's secure channel.
 uv run --project <FW_REPO> --extra federation hermes-fleetwatch federation join \
   --config "$MAC_CFG" \
-  --invite-file <COPIED_INVITE_PATH> \
-  --ca-file <COPIED_CA_PEM> \
-  --cert-file <COPIED_CLIENT_PEM> \
-  --key-file <COPIED_CLIENT_KEY> \
+  --invite-file "$COPIED_INVITE" \
+  --ca-file "$MAC_TLS_CA" \
+  --cert-file "$MAC_TLS_CERT" \
+  --key-file "$MAC_TLS_KEY" \
   --json
 ```
 
-Verify `node.json`, `core.json`, `identity.json`, copied CA/cert/key are `0600` and
-`join --json` reports `state: connected`, protocol `1.1`.  Re-running `join` with the
+Verify `node.json`, `core.json`, `identity.json`, copied consumer auth/CA/cert/key are
+`0600` and `join --json` reports `state: connected`, protocol `1.1`.  Re-running `join` with the
 same already-enrolled identity must fail closed; do not delete the identity to retry.
 
 ## 6. Start both foreground processes (manual, no services)
@@ -213,7 +249,7 @@ Terminal B on Mac (node loop; keeps running in foreground, Ctrl-C to stop):
 # [SKETCH] Mac, after G3.  No listener is opened by node-run.
 uv run --project <FW_REPO> --extra federation hermes-fleetwatch federation node-run \
   --config "$MAC_CFG" --core-config "$MAC_CORE" \
-  --ca-file <COPIED_CA_PEM> --cert-file <COPIED_CLIENT_PEM> --key-file <COPIED_CLIENT_KEY>
+  --ca-file "$MAC_TLS_CA" --cert-file "$MAC_TLS_CERT" --key-file "$MAC_TLS_KEY"
 ```
 
 If the node log reports session loss (`E_SESSION_UNKNOWN`), it re-hellos with backoff;
@@ -232,9 +268,9 @@ the Hub consumer bridge only via explicit files:
 <FW_REPO>/.venv/bin/hermes-fleetwatch-mcp \
   --config "$MAC_CORE" \
   --consumer-config "$HUB_COPY/consumer-auth.json" \
-  --consumer-tls-ca <COPIED_CA_PEM> \
-  --consumer-tls-cert <COPIED_CLIENT_PEM> \
-  --consumer-tls-key <COPIED_CLIENT_KEY> \
+  --consumer-tls-ca "$MAC_TLS_CA" \
+  --consumer-tls-cert "$MAC_TLS_CERT" \
+  --consumer-tls-key "$MAC_TLS_KEY" \
   --consumer-timeout-s 30 --check
 ```
 
@@ -312,6 +348,10 @@ local MCP `--config "$MAC_CORE"` and confirm local reads still work without `nod
   **[SKETCH]** and untested; the owner executes them under gates G0–G5.
 - `hub-init` writes a locally generated CA/server/client bundle (90-day validity) for
   this minimal setup; a production PKI/rotation ceremony is a later change.
+- The runbook passes `--consumer-rate-limit 240` as a documented two-node pilot override
+  (contract default is 30 requests per rolling 60 seconds).  Remove the flag to return to
+  the contract default; the value is stored in the Hub config consumer entry and echoed
+  as `consumer_rate_limit_per_min` in the redacted `hub-init --json` summary.
 - Service units remain text-only templates (`federation template`); no daemon,
   launchd, systemd, or auto-start is installed by these helpers.
 - Contabo third node, automated enrollment/rotation, and UI panels remain out of
