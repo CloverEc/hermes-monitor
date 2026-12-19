@@ -148,6 +148,30 @@ Added as narrow, explicit, synthetic-loopback surfaces (still manual-start only)
   unit to stdout. Nothing is installed, no file is written, and no service command is
   ever executed.
 
+## M5c slice 6: cross-host synthetic E2E, minimal setup helpers and two-node runbook
+
+- **Synthetic cross-host E2E** (`tests/test_federation_slice6.py`, marker `federation`)
+  drives the existing 18 MCP tools with `node_key` for both a `mac` and an `omarchy`
+  synthetic node through `Hub serve` + the MCP HTTP bridge over loopback mutual TLS
+  with throwaway certificates.  It proves: local no-`node_key` output is unchanged;
+  both nodes answer boards/tasks/task detail/agents/sessions list/session detail;
+  denied equals not-found with no allowlist oracle; disconnect becomes `unreachable`
+  (`value:null`); targeted durable-evidence `stopped` is returned only while the node
+  loop is connected (host-unreachable wins otherwise); revoked consumer and Hub-down
+  both fail closed and never fall back to local reads; no skips.
+- **Manual setup/join helpers** (`hermes-fleetwatch federation hub-init|node-init|
+  invite|join|node-run|revoke`): write only to explicit absolute paths, create
+  `0600` files / `0700` dirs, refuse overwrite, never install packages, never open a
+  listener except `serve`, and never start a service.  `hub-init` generates a local
+  throwaway CA/server/client TLS bundle and redacted consumer auth file; `invite`
+  writes a single-use invite only to `--out`; `join` enrolls over explicit mTLS and
+  writes the `0600` identity; `revoke` operates on the explicit Hub state.
+- **Two-node runbook** (`docs/runbook-two-node.md`): owner-run Mac + Omarchy/ThinkPad
+  steps with read-only preflight, approval gates, `[SKETCH]` real-host commands,
+  rollback, drill and acceptance checklists.  Contabo remains deferred.
+- **CI**: core test job ignores the new module; the federation job collects and runs
+  it; the collection/execution floor rises from 59 to 62.
+
 ## Explicitly NOT done in M5b (M5c scope)
 
 - **No real connection.** No HTTP/HTTPS/TLS transport, no DNS discovery, no remote Hub

@@ -20,6 +20,9 @@ Per-file allowlist (each entry is a deliberate exception, not a hole):
 * ``federation/cursor.py`` — the explicit-path fwq2 cursor keyring writer used only by
   manual ``keyring`` CLI commands (atomic temp file replace/unlink and mode-0600 open);
   never called implicitly at startup.
+* ``federation/provision.py`` — the explicit-path manual setup/join/revoke helpers
+  (``hub-init``/``node-init``/``invite``/``join``): write only caller-supplied absolute
+  paths with mode-0600 create-exclusive opens, never overwrite, never run implicitly.
 * ``federation/store.py`` — the opt-in M5b Hub owns its explicit SQLite state store
   (in-memory or a caller-supplied state path); it is separate from the read-only core.
 * ``core/logs.py`` — may mention logger-name prefixes such as ``hermes_cli``. Those
@@ -41,9 +44,19 @@ CORE = SRC / "core"
 #: Files allowed to delete/rename their own scratch state.
 DESTRUCTIVE_ALLOWLIST = {"core/sqlite_ro.py", "federation/cursor.py"}
 #: Files allowed to create directories (scratch roots only + synthetic identity dir).
-MKDIR_ALLOWLIST = {"core/sqlite_ro.py", "core/snapshot.py", "federation/node.py"}
+MKDIR_ALLOWLIST = {
+    "core/sqlite_ro.py",
+    "core/snapshot.py",
+    "federation/node.py",
+    "federation/provision.py",
+}
 #: Files allowed to write user-visible bytes.
-WRITE_ALLOWLIST = {"__main__.py", "federation/node.py", "federation/cursor.py"}
+WRITE_ALLOWLIST = {
+    "__main__.py",
+    "federation/node.py",
+    "federation/cursor.py",
+    "federation/provision.py",
+}
 #: Files allowed read-write SQLite handles (scratch copies + manual federation store).
 SQLITE_RW_ALLOWLIST = {"core/sqlite_ro.py", "federation/store.py"}
 #: Files allowed to name Hermes CLI-ish identifiers for log matching.

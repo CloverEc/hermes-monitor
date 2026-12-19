@@ -201,7 +201,7 @@ class HubHttpBridge:
                 tool, node_key, "unknown", "E_BODY_TOO_LARGE", "hub response is too large"
             )
         fingerprint = response_headers.get(HUB_FINGERPRINT_HEADER.lower(), "")
-        if fingerprint != self.hub_fingerprint:
+        if fingerprint.removeprefix("sha256:") != self.hub_fingerprint.removeprefix("sha256:"):
             return self._envelope(
                 tool,
                 node_key,
