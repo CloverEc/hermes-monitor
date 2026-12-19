@@ -706,4 +706,237 @@ No new code is introduced for worker-stopped: it is the envelope state `stopped`
 `code:null` and mandatory positive evidence. An implementation MUST NOT emit
 `E_WORKER_STOPPED` or overload an existing error code for it.
 
+## 8. stdio consumer authentication (dedicated mode-0600 file)
+
+### 8.1 No Hermes discovery
+
+The stdio consumer's Hub credential comes only from a **dedicated FleetWatch
+consumer-auth file** whose path is explicitly configured in FleetWatch's own config
+(`consumer.auth_file`, absolute path) or by the explicit CLI flag `--consumer-config
+<absolute path>`. There is no implicit default path, no environment-variable lookup
+(including `HERMES_*`, `FLEETWATCH_*`, `HOME` expansion is not a discovery mechanism),
+no glob/search, and no attempt to read Hermes configuration or credentials. In
+particular the provider MUST NOT read, probe, stat, import, or fall back to
+`~/.hermes/**`, `config.yaml`, `auth.json`, `.env`, gateway tokens, Telegram tokens,
+macOS Keychain, `secret-tool`, `pass`, or any OS credential store. A test that places
+sentinel Hermes config/auth files at their usual locations and records file opens must
+show zero reads/opens of them.
+
+If `node_key` is supplied and federation is enabled but the dedicated file is absent,
+unreadable, insecure or malformed, the request fails closed with
+`E_AUTH_CONFIG_INVALID` (`unknown`, `value:null`), never with a local read and never
+with an anonymous/empty answer. If federation is disabled, the existing
+`E_FEDERATION_DISABLED` rule applies first. Local tools called without `node_key` do
+not load the consumer-auth file and remain byte-for-byte unchanged.
+
+### 8.2 File security validation
+
+Validation occurs with `lstat` on the exact absolute path before any parse; all checks
+are mandatory and failures never auto-repair permissions:
+
+- the path is absolute, its final component is a regular file (not a symlink, FIFO,
+  device, socket, or directory), link count is 1, and it is not replaced between
+  `lstat` and open (open with `O_NOFOLLOW`/equivalent and `fstat` the opened fd);
+- owner uid equals the process effective uid;
+- permission bits are **exactly `0600`** (no group/other bits; `0644`, `0640`, `0660`,
+  `0700`, `0400` are rejected for v1.1 clarity — an owner may `chmod 600`); ACLs or
+  platform attributes that grant another principal access are rejected where the
+  platform exposes them;
+- parent directory is not group- or world-writable, and the file size is at most
+  16 KiB;
+- content is strict UTF-8 JSON; unknown top-level keys, duplicate keys, non-object
+  roots, missing required keys, wrong types, non-`https` `hub_url`, invalid
+  `hub_fingerprint`, invalid `consumer_id`, or unsupported `version` are rejected.
+  Error reasons are generic and MUST NOT include the token or the file contents.
+
+### 8.3 File schema (strict, version 1)
+
+```json
+{
+  "version": 1,
+  "hub_url": "https://hub.example-tailnet.ts.net/v1",
+  "hub_fingerprint": "<lowercase-hex-pinned-hub-key-fingerprint>",
+  "consumer_id": "stdio-maint-lead",
+  "token": "<REDACTED-CONSUMER-TOKEN>",
+  "protocol_versions": ["1.0", "1.1"]
+}
+```
+
+| Key | Type / rule |
+| --- | --- |
+| `version` | Integer exactly `1`. Future versions require a new contract/delta. |
+| `hub_url` | String, absolute `https://` URL under `/v1`, no userinfo/fragment/query, length ≤512; matches the pinned Hub endpoint. HTTP is rejected (synthetic loopback tests use loopback TLS with a synthetic pin). |
+| `hub_fingerprint` | String, lowercase hex fingerprint in the same pinned-key format as the node's `hub_fingerprint`; required, no TOFU/bypass. |
+| `consumer_id` | String matching `^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$`; must equal the Hub-registered consumer identity; no spaces/paths. |
+| `token` | Non-empty opaque string, 32..512 bytes, no whitespace/control characters; presented only to the pinned Hub consumer boundary and treated as a secret. |
+| `protocol_versions` | Exactly a two-element contiguous range such as `["1.0","1.1"]` from §4.1; omitted is not allowed in this file (explicit is required). |
+
+The file is loaded once at provider startup and validated atomically; replacing it
+requires a process restart (no implicit hot reload). The token is held in memory only,
+MUST NOT appear in logs, audit events, error reasons, MCP output, crash reports, or
+argument vectors, and is best-effort zeroised on shutdown. The Hub consumer API receives
+the token through its existing authenticated consumer parameter; the M5c consumer
+adapter must use the pinned TLS boundary from v1.0 and must not expose an
+unauthenticated local bypass. Any future HTTP adapter header is outside this delta and
+needs its own review. Consumer scope (nodes/boards/profiles/kinds/max_detail) remains
+Hub-side allowlist state and is intersected with node-side export allowlists; a client
+cannot widen either.
+
+## 9. Continuation tokens v2 (`fwq2`)
+
+### 9.1 Token format and payload
+
+v1.1 consumer-visible continuation tokens use the prefix `fwq2` and the exact shape:
+
+```
+fwq2.<unpadded-base64url(canonical-payload-json)>.<lowercase-hex-HMAC-SHA256>
+```
+
+The MAC is the full 32-byte HMAC-SHA256 rendered as 64 lowercase hex characters. Tokens
+are opaque to callers. Maximum token length is 4096 bytes; empty, oversized, wrong
+prefix, padded base64url or non-hex MAC is `E_CURSOR_INVALID`. The payload is canonical
+UTF-8 JSON (sorted keys, compact separators, no duplicate keys) with exact keys:
+
+```json
+{
+  "v": 2,
+  "kid": "9f2a1c7d4e6b8a30",
+  "cid": "stdio-maint-lead",
+  "iat": 1766199100,
+  "exp": 1766200000,
+  "cad": 1766202700,
+  "jti": "5c1e9a7b3d2f4a6081b2c3d4e5f60718",
+  "n": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+  "k": "tasks_list",
+  "s": {
+    "profile": "maint-lead",
+    "board": "ops",
+    "request": "<lowercase-hex-sha256>"
+  },
+  "c": "<node continuation cursor, non-empty, ≤2048 chars>"
+}
+```
+
+| Field | Rule |
+| --- | --- |
+| `v` | Integer exactly `2`. `fwq1` is never accepted from a v1.1 consumer. |
+| `kid` | Key identifier of the Hub cursor signing key that issued the token; 8–32 lowercase hex chars, existing in the Hub keyring. |
+| `cid` | Consumer identity; MUST equal the authenticated consumer's `consumer_id`. MAC is derived per consumer (§9.2), so a token cannot be transplanted to another consumer even if payload is edited. |
+| `iat`, `exp`, `cad` | Integer Unix seconds. `exp > iat`; `exp - iat ≤ CURSOR_TTL_S` (900); `cad ≥ exp`; `cad - iat ≤ CURSOR_MAX_CHAIN_S` (3600); the verifier checks `now ≤ exp`, `now ≤ cad` (Hub clock is authoritative for both issue and verify). A successor token gets `exp = min(now + CURSOR_TTL_S, cad)` and preserves `cad`; once `now > cad` continuation fails and the client restarts from page 1. |
+| `jti` | 16 random bytes as 32 lowercase hex; unique per token; single-use replay identifier. |
+| `n` | Node key the cursor is bound to; MUST equal the requested `node_key`. |
+| `k` | Request kind; MUST equal the current kind and be one of the v1.1 listing kinds (`boards_list`, `tasks_list`, `agents_list`, `workers_list`). Single-object and worker summary kinds do not page. |
+| `s.profile` | Current request's profile scope string, or JSON `null` when the kind has no profile scope. Exact match required. |
+| `s.board` | Current request's board slug, or JSON `null` when not board-scoped. Exact match required. |
+| `s.request` | Lowercase hex SHA-256 of canonical JSON `{"kind": k, "params": params, "page_limit": effective_limit}` where `params` is the request's params object (cursor excluded) and `effective_limit` is the integer page limit. Any change to params, filter, order, or limit changes the hash and is rejected. |
+| `c` | Node-issued continuation cursor (for a `1.0` fallback node this is the node's `fwq1` token; for a `1.1` node its v1.1 node cursor). Never returned raw to consumers; forwarded to the node only after all checks pass. |
+
+### 9.2 HMAC keying, binding and keyring
+
+- The Hub maintains a cursor keyring of at least 32 random bytes per key, stored in a
+  dedicated FleetWatch keyring file (explicit path in Hub config, mode `0600`, same
+  owner/symlink/atomic-write rules as §8.2; never in Hermes config, logs, env, or source).
+  Each entry has `kid` (8–32 lowercase hex), `key` (base64url 32+ random bytes), and
+  state `active`, `verify-only`, or `retired`. Exactly one `active` key signs new tokens;
+  `verify-only` keys verify but never sign; `retired` keys are rejected.
+- For key `K_kid` and consumer `cid`, derive
+  `K_consumer = HMAC-SHA256(K_kid, UTF8("fwq2-key\u0000" + cid))` and compute
+  `MAC = HMAC-SHA256(K_consumer, ASCII("fwq2." + b64url_payload))`. This derives a
+  distinct key per consumer and per signing key and binds the token to consumer
+  identity, node (`n`), profile (`s.profile`), board (`s.board`), request/params/limit
+  (`k`, `s.request`), and expiry/deadline (`iat`/`exp`/`cad`).
+- **Verification order (fail closed):** (1) authenticate consumer; revoked/disabled
+  consumer → `E_CONSUMER_REVOKED` (checked before cursor work); (2) check token format,
+  length and base64url alphabet; (3) parse `kid` and find key; require key present and
+  `active` or `verify-only` (missing/retired → `E_CURSOR_INVALID`); (4) compute and
+  constant-time-compare the MAC over the raw payload before trusting decoded fields —
+  mismatch → `E_CURSOR_INVALID`; (5) strict-decode JSON exact keys/types, verify `v=2`,
+  `cid == consumer_id`, `now ≤ exp`, `now ≤ cad`, field ranges; (6) verify `n`, `k`,
+  `s.profile`, `s.board`, `s.request` equal the current authenticated request/scope;
+  (7) atomically mark `(cid, jti)` consumed in the persistent replay store, rejecting
+  duplicate/race (only one concurrent request wins) → `E_CURSOR_INVALID`; (8) only then
+  translate `c` to the node cursor and enqueue the node request. Every failure returns
+  the same `E_CURSOR_INVALID` shape/reason class and performs no node call; no token
+  content is echoed or logged.
+- **Replay store:** persistent Hub state (survives restart) keyed by `(cid, jti)` with
+  expiry at least `cad + CLOCK_SKEW_S`; entries are inserted atomically
+  (INSERT-if-not-exists/CAS semantics); a consumed token is never reusable, including
+  after a process restart, and retries of a consumed cursor must restart from page 1.
+  The store contains no token or secret beyond the JTI and expiry metadata.
+- **Issuance:** the Hub issues a fresh `fwq2` token only on a successfully validated
+  node page where `has_more` is true; `next_cursor` is `null` otherwise. A token is
+  never issued on `empty`, `stopped`, or any error/non-`ok` response. A successful `ok`
+  page truncated by the 64 KiB budget still has `code:null` and may issue a successor
+  with `truncated:true` and `has_more:true`. Each
+  successful continuation consumes one JTI and mints exactly one successor with a fresh
+  JTI and bounded `exp` under the same `cad`. The node cursor `c` is included in the
+  MAC; the Hub never reads or trusts a client-supplied node cursor outside a valid
+  `fwq2` token.
+- **Key rotation:** owner/Hub creates a new random `kid` as `active`; the previous active
+  key becomes `verify-only` for an overlap at least `CURSOR_TTL_S` (900 s; default
+  `CURSOR_ROTATION_OVERLAP_S = 1200`) and is then marked `retired`. During overlap,
+  valid tokens signed with the old key verify and are replaced by successors signed
+  with the new active key; after retirement old-`kid` tokens are rejected
+  `E_CURSOR_INVALID`. Rotation must be persisted atomically and survive restart; no
+  key is ever reused after retirement.
+- **Key revocation:** an owner may mark a key `retired` or delete it immediately (for
+  example on suspected compromise). All outstanding tokens with that `kid` fail closed
+  with `E_CURSOR_INVALID` from the next request, even before their `exp`; the Hub
+  immediately promotes/creates a new active key before issuing further cursors.
+- **Consumer revocation:** revoking/disabling a consumer rejects every request from it
+  with `E_CONSUMER_REVOKED` before token verification; all its outstanding continuation
+  tokens are therefore unusable immediately and no cached rows are served. Re-enrolling
+  a consumer under a new `consumer_id` never makes old `cid`-bound tokens valid.
+- **Disconnect/stale fail-closed:** cursor validation never itself fetches cached data;
+  after cursor validation passes, the state composition rules of §6.3 still apply, so a
+  disconnected/stale/revoked node yields `unreachable`/`stale`/`unknown` with
+  `value:null`, not cached rows, and no `stopped`/`empty`. A token consumed for a request
+  that subsequently times out or is cancelled remains consumed; the client restarts from
+  page 1.
+- **Legacy nodes / v1.0 fallback:** on a node session negotiated `1.0`, the node's
+  response `next_cursor` is its existing `fwq1` node cursor; the Hub validates the
+  node response, then wraps that cursor in a new `fwq2` token for the consumer. A
+  consumer-supplied `fwq1` is rejected `E_CURSOR_INVALID`; v1.0 node wire behaviour and
+  node cursor rules are unchanged. Node-side cursor validation remains mandatory in
+  addition to Hub validation, so a compromised/forged `c` cannot escape node checks.
+
+## 10. Redaction, no-oracle and allowlist rules for v1.1 kinds
+
+These restate and apply v1.0 rules to the new surface; they do not weaken v1.0.
+
+1. **Redact before serialize and before byte accounting.** Apply the existing v1.0/node
+   redaction (secrets, tokens, paths, home prefixes, hidden-profile cells, forbidden
+   keys) to every new-kind object. `home`/`db_path`/`path`/`workspace`/host fields and
+   the node label are dropped or replaced with `~`; no absolute path is ever sent. A
+   redaction that leaves a short marker does not expose the original secret.
+2. **Metadata-only summaries.** New kinds never include task description/body text,
+   comments, events, session messages/transcripts, tool arguments/results, search
+   results, full end-reason text, prompts, environment values, or file paths. Only the
+   fields enumerated in §5 are allowed; any extra field is a schema violation. Full text
+   remains reachable only via the frozen v1.0 on-demand kinds with their existing caps
+   and redaction.
+3. **Allowlists are intersection-only.** A v1.1 consumer can read only the intersection
+   of its Hub consumer scope (`kinds`, `max_detail`, `nodes`, `boards`, `profiles`), the
+   node's export allowlist, and node-local board/profile allowlists (`boards.include` /
+   `sessions.allow_profiles`). No parameter, continuation token, or error path can widen
+   scope. Empty export allowlist returns `unknown`/`E_NOT_FOUND`, never `empty`.
+4. **No-oracle denials.** A denied node/board/profile/kind/detail/resource and a missing
+   one produce the same `unknown`/`E_NOT_FOUND` with the same canonical path-free
+   reason and byte-identical response shape. Internal `E_ALLOWLIST_DENIED`/`E_FORBIDDEN`
+   never appears on the v1.1 consumer wire. Hidden-profile `assignee` filtering behaves
+   as an ordinary never-match page (shape-identical to an unknown name); a denied board
+   slug is indistinguishable from a missing slug. Error messages never echo request
+   query text, paths, tokens, or resource existence details.
+5. **Never equate unavailable with empty.** Missing board database, unreadable board,
+   disabled kanban, transport failure, timeout, revoked consumer/node, incompatible
+   version, invalid/expired/replayed cursor, stale node, and empty allowlist all produce
+   non-`ok`/non-`empty` states with `value:null` (or explicit per-row states and null
+   counts in a partial list). `0`/`{}`/`[]` counts are reserved for a completed read
+   that found nothing; unread rows carry null counts. The §6.4 matrix is the normative
+   acceptance table.
+6. **Deleted/evicted data.** If a previously known task/session/board disappears
+   between pages, the next page is computed from current durable state and may have
+   fewer rows/`has_more:false`; a target-specific request returns `unknown`/`E_NOT_FOUND`
+   (missing), never a fabricated empty/stale cache. No tombstone content is emitted.
+
 <!-- APPEND -->
