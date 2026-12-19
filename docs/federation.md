@@ -175,9 +175,12 @@ Added as narrow, explicit, synthetic-loopback surfaces (still manual-start only)
   `hub-init --consumer-hub-url URL` overrides the consumer auth `hub_url`; the default
   is the loopback `https://127.0.0.1:<listen_port>/v1`, so a remote Mac consumer must
   pass the tunnel URL (e.g. `https://<HUB_TUNNEL_HOSTNAME>:<TUNNEL_PORT>/v1`).
-- **Two-node runbook** (`docs/runbook-two-node.md`): owner-run Mac + Omarchy/ThinkPad
-  steps with read-only preflight, approval gates, `[SKETCH]` real-host commands,
-  rollback, drill and acceptance checklists.  Contabo remains deferred.
+- **Two-node runbook** (`docs/runbook-two-node.md`): Part I synthetic pytest acceptance
+  (no real hosts) and Part II owner-run steps for Omarchy/ThinkPad = Hub + local Node and
+  Mac = second Node (distinct node_key/identity/config/allowlist; owner-confirmed scope
+  placeholders), starting Hub `serve` before `join`; existing Gateway/Telegram MCP/
+  FleetWatch MCP entries are never stopped (Hub bridge is an additional server entry).
+  Contabo remains deferred.
 - **CI**: core test job ignores the new module; the federation job collects and runs
   it; the collection/execution floor is 67 (raised from 62 for the two slice-6 review
   tests covering consumer rate-limit defaults/override and fingerprint prefix handling).
