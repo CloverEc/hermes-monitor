@@ -80,8 +80,8 @@ list of additive relation points; no v1.0 paragraph is deleted or rewritten.
 | §6 Numeric limits | Existing caps unchanged; new-kind per-document caps, cursor TTL, token sizes and keyring rules added provisionally. | §5, §9 |
 | §7 Compatibility rules | Extended by deterministic highest-common negotiation and explicit `1.0` fallback; fail closed on mismatch. | §4 |
 | §8 Configuration/consumer scoping | Extended by consumer-auth file keys and v1.1 consumer scopes; node config schema otherwise unchanged. | §4, §8 |
-| §9 Contract test list | Unchanged and still mandatory; v1.1 conformance checklist is added. | §10 |
-| §10 Review resolutions | Unchanged; v1.1 review record is additive. | §11 |
+| §9 Contract test list | Unchanged and still mandatory; v1.1 conformance checklist is added. | §11 |
+| §10 Review resolutions | Unchanged; v1.1 review record is additive. | §14 |
 
 The only edit made to the frozen v1.0 file is a pointer note immediately after its status
 header naming this delta and the sections extended. That note changes no v1.0 semantics.
@@ -694,8 +694,8 @@ in existing M5c mapping.
 | `E_PROTOCOL_UNSUPPORTED` | Existing v1.0 Hub: HTTP 400 | No | v1.0 Hub cannot accept a header/version it does not know (including a v1.1-only advertised value). | v1.1 node maps it to the same terminal `incompatible` classification, preserving that the wire code came from an old peer; never `empty` and never local fallback. |
 | `E_CONSUMER_REVOKED` | Hub consumer boundary: HTTP 401 | No | A previously issued consumer identity/token has been revoked or its consumer record is disabled. Checked before cursor or query work; no node request/queueing, no cached value. | `state:"unknown"`, `code:"E_CONSUMER_REVOKED"`, `value:null`, `live:false`. Uniform for revoked/missing consumer grant where revocation is known; invalid/unknown token uses `E_AUTH_DENIED` below. |
 | `E_AUTH_DENIED` | Hub consumer boundary and node auth: HTTP 401 | No | Invalid/unknown token, signature failure, or other authentication failure. | `state:"unknown"`, `code:"E_AUTH_DENIED"` (or `E_REVOKED` when a node is revoked as existing M5c does), `value:null`, `live:false`. |
-| `E_CURSOR_INVALID` | Hub consumer continuation boundary (and local MCP before enqueue): HTTP 400 when surfaced as an error; MCP envelope otherwise | No | Any continuation-token failure: wrong prefix/version, malformed encoding/JSON, MAC mismatch, tampered `kid`/`cid`/scope/`exp`/`jti`/node cursor, expired token, already-consumed JTI (replay), cross-consumer/cross-node/cross-profile/cross-board/cross-kind/params/limit mismatch, retired/revoked signing key, or consumer revoked after issue. Response shape and timing class are identical for all causes (no oracle). | `state:"unknown"`, `code:"E_CURSOR_INVALID"`, `value:null`, `live:false`, no node call is made. Caller restarts from page 1 with a fresh request; no partial data and no silent reissue. |
-| `E_FEDERATION_DISABLED` | Local FleetWatch MCP (existing M5c code) | No | `node_key` supplied while federation is disabled in explicit config; or consumer auth is unavailable while federation is enabled. Never falls back to a local read. | `state:"unknown"`, `code:"E_FEDERATION_DISABLED"`, `value:null`, `live:false`. |
+| `E_CURSOR_INVALID` | Hub consumer continuation boundary (and local MCP before enqueue): HTTP 400 when surfaced as an error; MCP envelope otherwise | No | Any continuation-token failure: wrong prefix/version, malformed encoding/JSON, MAC mismatch, tampered `kid`/`cid`/scope/`exp`/`jti`/node cursor, expired token, already-consumed JTI (replay), cross-consumer/cross-node/cross-profile/cross-board/cross-kind/params/limit mismatch, retired/revoked signing key. Response shape and timing class are identical for all causes (no oracle). A revoked/disabled consumer is rejected first with `E_CONSUMER_REVOKED` (§9.2). | `state:"unknown"`, `code:"E_CURSOR_INVALID"`, `value:null`, `live:false`, no node call is made. Caller restarts from page 1 with a fresh request; no partial data and no silent reissue. |
+| `E_FEDERATION_DISABLED` | Local FleetWatch MCP (existing M5c code) | No | `node_key` supplied while federation is disabled in explicit config. Never falls back to a local read. A missing/invalid consumer-auth file while federation is enabled uses `E_AUTH_CONFIG_INVALID`. | `state:"unknown"`, `code:"E_FEDERATION_DISABLED"`, `value:null`, `live:false`. |
 | `E_AUTH_CONFIG_INVALID` | Local startup/MCP (`LOAD` failure, not sent on node wire) | No | Dedicated consumer-auth file missing/unreadable, not a regular file, symlink, wrong owner, mode not exactly `0600`, parse/type/unknown-key violation, unsupported version, missing required key, or invalid field values; also an attempted Hermes config/auth discovery is not performed and its absence fails here if config is incomplete. | `state:"unknown"`, `code:"E_AUTH_CONFIG_INVALID"`, `value:null`, `live:false`; never continues with anonymous/local fallback, never logs the token. |
 | `E_REVOKED` | Consumer-visible mapping (existing M5c) | No | Node/session revoked; fail closed with no cached rows. | `state:"unknown"`, `code:"E_REVOKED"`, `value:null`, `live:false`, `last_good_at:null`. |
 | `E_NOT_FOUND` | Hub↔node/consumer: existing v1.0 status | No | Missing or denied resource/scope, including all no-oracle denials canonicalised from internal `E_ALLOWLIST_DENIED`/`E_FORBIDDEN`/`E_KANBAN_SCOPE_AMBIGUOUS`. | `state:"unknown"`, `code:"E_NOT_FOUND"`; reason is the canonical path-free `"not found"` (or existing reason only when it cannot distinguish denied from missing), `value:null`. |
@@ -714,13 +714,18 @@ The stdio consumer's Hub credential comes only from a **dedicated FleetWatch
 consumer-auth file** whose path is explicitly configured in FleetWatch's own config
 (`consumer.auth_file`, absolute path) or by the explicit CLI flag `--consumer-config
 <absolute path>`. There is no implicit default path, no environment-variable lookup
-(including `HERMES_*`, `FLEETWATCH_*`, `HOME` expansion is not a discovery mechanism),
-no glob/search, and no attempt to read Hermes configuration or credentials. In
+(including `HERMES_*`, `FLEETWATCH_*`; `HOME` expansion is not a discovery mechanism),
+no glob/search, and no attempt to read Hermes configuration or credentials or any
+consumer identity from the environment. In
 particular the provider MUST NOT read, probe, stat, import, or fall back to
 `~/.hermes/**`, `config.yaml`, `auth.json`, `.env`, gateway tokens, Telegram tokens,
-macOS Keychain, `secret-tool`, `pass`, or any OS credential store. A test that places
-sentinel Hermes config/auth files at their usual locations and records file opens must
-show zero reads/opens of them.
+macOS Keychain, `secret-tool`, `pass`, or any OS credential store. The existing
+inbound StreamableHTTP MCP bearer gate (`http.auth_env` /
+`HERMES_FLEETWATCH_TOKEN` in `mcp_server/auth.py`) is transport authentication for
+inbound HTTP clients only and MUST NOT be reused, read, or treated as a Hub consumer
+credential; stdio consumer auth never consults that environment variable or file search.
+A test that places sentinel Hermes config/auth files at their usual locations and
+records file opens must show zero reads/opens of them.
 
 If `node_key` is supplied and federation is enabled but the dedicated file is absent,
 unreadable, insecure or malformed, the request fails closed with
@@ -939,4 +944,315 @@ These restate and apply v1.0 rules to the new surface; they do not weaken v1.0.
    fewer rows/`has_more:false`; a target-specific request returns `unknown`/`E_NOT_FOUND`
    (missing), never a fabricated empty/stale cache. No tombstone content is emitted.
 
-<!-- APPEND -->
+## 11. Conformance-test checklist (v1.1 mandatory before freeze/adoption)
+
+All tests run in the synthetic loopback environment with fake clocks and synthetic keys.
+The v1.0 §9 checklist remains mandatory and unchanged in addition to this list. Tests
+must be runnable with no real Hermes profile, gateway, Tailscale, Telegram, credentials,
+or network beyond loopback. Each item is a required test or test group.
+
+### 11.1 Version negotiation
+
+- [ ] V-1 Both sides configured `["1.0","1.1"]` negotiate `1.1` at join and hello; selected
+      version is echoed in `join_ack`/`hello_ack`, signed, and echoed by node in headers.
+- [ ] V-2 Node `["1.0","1.1"]` with Hub pinned `["1.0","1.0"]` selects `1.0` (and reverse
+      Hub `["1.0","1.1"]` with node pinned `["1.0","1.0"]` selects `1.0`); v1.1 kinds are
+      rejected `E_REQUEST_UNKNOWN` on that session; `stopped`/`worker_state` are never
+      emitted on it.
+- [ ] V-3 Empty intersection (e.g. `["1.1","1.1"]` vs `["1.0","1.0"]`) joins fail with
+      `E_PROTOCOL_VERSION_MISMATCH` (400, non-retryable); node enters terminal
+      `incompatible` and does not tight-loop; no local fallback.
+- [ ] V-4 Selected version outside range, not the highest common, or header/signed
+      `PROTOCOL_VERSION` mismatch fails closed with `E_PROTOCOL_VERSION_MISMATCH`; node
+      discards response and disconnects; Hub maps session to `unknown` with same code.
+- [ ] V-5 Malformed/descending/unknown-identifier `protocol_versions` is
+      `E_SCHEMA_MISMATCH`; old peer `E_PROTOCOL_UNSUPPORTED` maps locally to the same
+      terminal `incompatible` classification but stays distinct on the wire.
+- [ ] V-6 Live session version never changes; re-hello uses highest common and existing
+      hello rate-limit/supersede/invite rules; mismatch consumes invite as any failed
+      join.
+- [ ] V-7 `protocol_versions` range validity across configured subranges; v1.1 Hub
+      advertises full range in `hello_ack`; v1.0 peers ignore additive field per §4.
+
+### 11.2 New kinds, JSON shapes, caps, paging
+
+- [ ] K-1 `boards_list`: exact row fields; allowlist-only; duplicate-home first board and
+      `duplicate_homes:true`; unread row has `task_count`/`counts_by_status`/
+      `last_activity_at` null, row state/code; empty export allowlist is
+      `unknown`/`E_NOT_FOUND` with `value:null`, never `empty`.
+- [ ] K-2 `tasks_list`: exact `task_summary` fields; board required; status/assignee/order
+      filters; hidden-profile assignee filter byte-identical to never-match ordinary
+      empty (code null, live true); no db = `unreachable`/`E_NOT_FOUND`;
+      title ≤250 with `title_chars`/`title_truncated`; labels ≤16×64; no body/comment/
+      event text anywhere.
+- [ ] K-3 `task_summary`: exact fields; missing or denied board/task → byte-identical
+      `unknown`/`E_NOT_FOUND`; known task → `ok`, never `empty`; body never included.
+- [ ] K-4 `agents_list`: filters/types enforced; `lifecycle_basis:"durable_proxy"`,
+      `live_state:null`, `why.live_state:"NA_NOT_EVALUATED"`; unknown end →
+      `lifecycle:"unknown"`; unrecorded usage/delegation have `null` + `NA_*` marker;
+      `why` bounded ≤8 entries/80 chars; no transcript/tool content; profile missing/
+      unreadable is non-empty error state.
+- [ ] K-5 `agent_summary`: exact fields; profile+session required; missing/denied
+      byte-identical `unknown`/`E_NOT_FOUND`; `agent_id` wire is `<profile>|<session>`
+      with no host/node prefix; no transcript.
+- [ ] K-6 `workers_list`: claim row proves dispatch not liveness; `active_claim` has
+      `liveness:"claim_open"`, `liveness_proven:false`; targeted positive durable
+      terminal record (each allowed status) yields top-level `stopped`, code null,
+      `stop_evidence`, `stopped_at`=ended_at; expired/open-no-terminal is
+      `worker_state:"unknown"`; missing heartbeat/PID/claim expiry/silence never
+      produce stopped; unfiltered list never top-level `stopped`; board entries null
+      counts when unread; `include_stopped` behavior.
+- [ ] K-7 `session_detail`: exact fields; no message/tool/transcript content; title ≤200;
+      parent/child counts nullable; missing/denied byte-identical `unknown`/`E_NOT_FOUND`;
+      never `empty` for single found/missing.
+- [ ] K-8 Every new kind field allowlist is asserted: extra prohibited fields
+      (`body`, `comments`, `events`, `messages`, `transcript`, `transcripts`,
+      `search_results`, `tool_calls`, `tool_results`, `home`, `path`, `db_path`,
+      `workspace`, host fields) are rejected by validators and absent from output.
+- [ ] K-9 Page limits: default 50; limit 1..200; 0/negative/201/non-int →
+      `E_SCHEMA_MISMATCH`; MCP clamping reports effective limit/truncated; 200 items
+      cap; 64 KiB value budget drops tail with `truncated:true`, `has_more:true`,
+      non-null cursor, `dropped>0`; truncation with ≥1 row has `code:null`; single-page
+      completion has `has_more:false`/`next_cursor:null`; stable ordering + tiebreak.
+- [ ] K-10 Unknown optional params ignored; wrong param types/missing required fields →
+      `E_SCHEMA_MISMATCH`; arbitrary paths/SQL/URLs rejected by schema; all new kinds
+      read-only and never open a board/profile DB read-write.
+
+### 11.3 State vocabulary and matrix
+
+- [ ] S-1 Every row 1–27 of §6.4 has a test asserting exact top-level state, code, value,
+      `live`, `last_good_at` (including `value:null` where required).
+- [ ] S-2 `empty` only on connected successful zero-row list read with `code:null`,
+      `live:true`, no error rows; unavailable/disabled/denied/revoked/incompatible/
+      empty-allowlist scenarios never produce `empty`.
+- [ ] S-3 `stopped` only connected v1.1 targeted worker with full durable positive
+      evidence, `code:null`, `live:true`; never from stale/unreachable/timeout/revoked/
+      incompatible/cached data; v1.0 session or missing evidence → schema-rejected
+      `unknown`, never accepted as `stopped`.
+- [ ] S-4 `stale` at 90 s boundary and `unreachable` at 180 s boundary via fake clock; new
+      on-demand kinds return `value:null`; `last_good_at` is metadata only and never
+      promotes a response; no cached rows for new kinds.
+- [ ] S-5 Disconnect/revocation/timeout in flight → cancel/expire + `unreachable`/
+      `unknown`, `value:null`, no partial page labelled complete, truthful `has_more`;
+      revoked node `unknown`/`E_REVOKED`, `last_good_at:null`.
+- [ ] S-6 Partial list with readable + unread rows → top-level worst row state/code,
+      readable rows retained, unread rows null counts, tail dropped only for budget;
+      worst-state precedence `unreachable > unknown > stale > ok > empty`.
+- [ ] S-7 `live` true only from connected 1.1 node; false for stale/unreachable/revoked/
+      incompatible/fail-closed; v1.0 peers ignore it; `last_good_at` null on revoked/
+      incompatible.
+
+### 11.4 No-oracle, redaction and allowlist
+
+- [ ] N-1 Denied vs missing node, board, profile, task, agent, session, run produce
+      byte-identical `unknown`/`E_NOT_FOUND` response shape and canonical reason; timing
+      class indistinguishable in synthetic test tolerance.
+- [ ] N-2 Internal `E_ALLOWLIST_DENIED`/`E_FORBIDDEN` never appears raw on v1.1 consumer
+      wire; audit may retain the distinction locally; denied kind/detail canonicalised
+      like missing.
+- [ ] N-3 Consumer scope ∩ node export allowlist ∩ local board/profile allowlist enforced;
+      no parameter/cursor/error path widens scope; empty node export allowlist →
+      `unknown`/`E_NOT_FOUND`.
+- [ ] N-4 Redaction before serialization and byte accounting: secrets, tokens, paths,
+      home prefix, hidden-profile cells; no absolute path/host/node-label leak; new-kind
+      output contains no prohibited full text; error reasons never echo query text,
+      paths, tokens, or existence details.
+- [ ] N-5 Disappearing board/task/session between pages: next page reflects current
+      durable state; missing target is `unknown`/`E_NOT_FOUND`, never fabricated empty/
+      cached content or tombstone text.
+
+### 11.5 Consumer auth file (mode 0600)
+
+- [ ] A-1 Valid dedicated file with mode `0600`, own uid, regular non-symlink, safe
+      parent loads and authenticates against synthetic Hub; no environment variable,
+      default path, or search is needed.
+- [ ] A-2 Rejected modes (`0644`, `0640`, `0660`, `0700`, `0400`), wrong owner, symlink,
+      hardlink count >1, directory/FIFO, group/world-writable parent, size >16 KiB,
+      invalid UTF-8/JSON, duplicate keys, unknown top-level key, wrong types, non-https
+      URL, missing/invalid pin, malformed `consumer_id`, bad `protocol_versions` all
+      fail closed with `E_AUTH_CONFIG_INVALID`, `unknown`, `value:null`; no auto-chmod.
+- [ ] A-3 Sentinel Hermes config/auth files (`~/.hermes/**`, `auth.json`, `.env`,
+      gateway/Telegram token files) are never opened/statted/read (instrument file opens);
+      `HERMES_*`/`FLEETWATCH_*`/`HERMES_FLEETWATCH_TOKEN` env values are ignored; MCP
+      inbound `http.auth_env` bearer is never used as Hub consumer credential.
+- [ ] A-4 Token never appears in logs, audit, error reasons, MCP output, crash text or
+      argv; file loaded once, restart picks up replacement; no hot reload.
+- [ ] A-5 With federation disabled, `node_key` yields `E_FEDERATION_DISABLED` first; with
+      federation enabled and file invalid/missing, `E_AUTH_CONFIG_INVALID` with no local
+      fallback; local calls without `node_key` do not load the file and stay unchanged.
+- [ ] A-6 Consumer revoked/disabled → `E_CONSUMER_REVOKED` before cursor validation or
+      node queueing; invalid token → `E_AUTH_DENIED`; neither returns rows/empty.
+
+### 11.6 Continuation tokens (`fwq2`)
+
+- [ ] C-1 Valid token round-trips page 1→2→3; payload fields exact/canonical; MAC full
+      64 hex; token length ≤4096; successor gets fresh `jti`, bounded `exp`, preserved
+      `cad`; chain fails after `cad` (fake clock); `next_cursor:null` when no more rows.
+- [ ] C-2 Tampering any of prefix/version/base64/padding/JSON/MAC/`kid`/`cid`/`iat`/
+      `exp`/`cad`/`jti`/`n`/`k`/`s.profile`/`s.board`/`s.request`/`c` rejects
+      `E_CURSOR_INVALID` before any node call; same uniform shape/reason/timing class.
+- [ ] C-3 Cross-consumer transplant fails (per-consumer derived key + `cid` check);
+      changing node, profile, board, kind, filters, order, or page limit fails
+      `E_CURSOR_INVALID`; token cannot widen consumer or node scope.
+- [ ] C-4 Expired token (`now > exp`), absolute-chain expiry, malformed/oversize token,
+      empty `c`, missing/retired `kid` fail `E_CURSOR_INVALID`; raw `fwq1` from consumer
+      rejected; v1.0 node `fwq1` cursor is wrapped into `fwq2`.
+- [ ] C-5 Replay: reused `(cid,jti)` fails `E_CURSOR_INVALID` sequentially and
+      concurrently (exactly one atomic winner); replay store survives Hub restart;
+      consumed token stays consumed after request timeout/cancel/error; restart from
+      page 1 works.
+- [ ] C-6 Rotation: new active key signs; old key `verify-only` accepts until overlap ≥900 s
+      then `retired` rejects; successors signed by new key; no key reuse; rotation persisted
+      across restart.
+- [ ] C-7 Revocation: retiring/deleting a key immediately rejects all its outstanding
+      tokens (`E_CURSOR_INVALID`) and a new active key can be created; revoking consumer
+      rejects all requests `E_CONSUMER_REVOKED` before cursor/node work; re-enrolling a
+      new consumer id does not validate old tokens.
+- [ ] C-8 Issuance rules: cursor only on successful `ok` with `has_more:true`; never on
+      `empty`, `stopped`, error, partial/error rows; `next_cursor` never raw node cursor;
+      token/MAC/JTI never logged or echoed; cursor validation itself never reads cache.
+
+### 11.7 MCP, compatibility and regression gates
+
+- [ ] M-1 `TOOL_NAMES` still exactly 18 and unchanged names; no `hub_*` family; local
+      tool schemas unchanged except optional `node_key` on approved existing tools; local
+      outputs without `node_key` byte-identical (including `fleet_info`/snapshot).
+- [ ] M-2 Remote calls via one existing MCP server/router preserve default-off behavior:
+      omitted/empty `node_key` is local; supplied `node_key` with federation disabled
+      is `E_FEDERATION_DISABLED`; never falls back local; first-slice kinds route
+      through existing tools with no required new argument.
+- [ ] M-3 Core/plugin imports remain stdlib-only; federation import optional; missing
+      `cryptography` disables federation with doctor `E_FEDERATION_DISABLED`; no real
+      network/credentials/Hermes discovery in tests.
+- [ ] M-4 Full v1.0 §9 contract suite passes unchanged; v1.0 peers unaffected by
+      additive fields/codes/states; v1.0 frozen text semantics untouched (only pointer).
+- [ ] M-5 Deterministic JSON/schema validation for both directions on new kinds (node and
+      Hub), including coded rejects and unknown optional fields ignored; response
+      signatures/Hub signatures cover selected protocol version and new envelopes.
+
+## 12. Minimal first slice (two synthetic nodes, one MCP entry point)
+
+Purpose: prove the v1.1 delta end-to-end without expanding the MCP surface beyond
+optional `node_key`, using **synthetic loopback only** (no real Hermes/gateway/
+Tailscale/Telegram/credentials). The single entry point remains the existing FleetWatch
+MCP server (`hermes-fleetwatch-mcp`, stdio); the in-process Hub query router
+(`_hub_query_document`) dispatches all remote reads. Existing 18 tool names stay
+unchanged; `node_key` is the only additive parameter on the tools used by this slice
+(`fleet_boards`, `fleet_tasks`, and the already-routed `fleet_task_detail`,
+`fleet_sessions`/`fleet_agents`). No new tool, no `hub_*` family, no required parameter.
+
+### 12.1 Nodes and fixtures
+
+- **`mac-like`** (synthetic node key `aaaaaaaa…`, synthetic Ed25519/credential; loopback
+  TLS with test CA/pin):
+  - board `mac-ops` (readable): 2 tasks (`T-101` in progress assigned to visible
+    profile, `T-102` done), counts/last activity set; plus allowlisted board
+    `mac-missing` with no `kanban.db` to prove an unread row is `unreachable`/coded with
+    null counts, never zero/empty.
+  - task summary target `mac-ops/T-101`; missing target `T-999`.
+  - agent/session `mac-prof`/`sess-mac-1`: durable session row with one message count
+    and unknown end (`lifecycle:"unknown"`, `live_state:null`, `why` marker); missing
+    session `sess-mac-404`; no transcript in summary/detail.
+- **`thinkpad-like`** (synthetic node key `bbbbbbbb…`, different synthetic credentials):
+  - board `tp-ops` (readable): 1 task `T-201`, distinct profile `tp-prof`; board
+    `tp-empty` readable with zero tasks to prove `empty`/`code:null`/`live:true`;
+  - session `sess-tp-1` under `tp-prof`; board allowlist and profile scope distinct from
+    `mac-like` so cross-node routing/isolation and continuation binding are observable.
+- Consumer `stdio-maint-lead`: Hub consumer scopes allow both nodes, boards/profiles
+  needed for the tests, a third allowlisted-but-scope-denied board/profile for no-oracle
+  comparison, and a kind not in scope; auth from dedicated mode-`0600` temp file with
+  synthetic token; synthetic `fwq2` keyring; fake clock. Fixtures have one page limit
+  small enough (for example `limit=1` on `boards_list`/`tasks_list`) to exercise a
+  two-page `fwq2` continuation inside the slice.
+
+### 12.2 Kinds in the first slice
+
+In scope: `boards_list`, `tasks_list`, `task_summary`, `agent_summary`, `session_detail`
+(Kanban list, task/agent summary, session detail) plus the version-negotiation,
+consumer-auth, continuation-token and state rules needed to serve them. `agents_list`,
+`workers_list`, and worker-stopped UI rendering are slice 2; the `stopped` state and
+`worker_state` remain defined and matrix-covered by §11 (and MUST land before v1.1 is
+declared conformant/adopted).
+
+### 12.3 First-slice acceptance (all through the one MCP entry point)
+
+1. `fleet_boards(node_key="mac-like")` returns `boards_list` with `mac-ops` ok and
+   `mac-missing` unreachable/null counts; `fleet_boards(node_key="thinkpad-like")` returns
+   only its boards (isolation); local `fleet_boards()` is byte-identical to pre-v1.1.
+2. `fleet_tasks(board="mac-ops", node_key="mac-like")` returns `task_summary` rows via
+   `tasks_list`, paginates with a `fwq2` cursor (page 2 succeeds; changed filter/limit or
+   cross-node cursor = `E_CURSOR_INVALID`); `tp-empty` returns ordinary `empty` with
+   `code:null`.
+3. `fleet_task_detail(board="mac-ops", task_id="T-101", node_key="mac-like")` returns
+   metadata-only `task_summary` (`ok`, no body); missing task and denied board both
+   return byte-identical `unknown`/`E_NOT_FOUND`.
+4. Agent/session summary reads through the existing session/agent remote path return
+   `agent_summary`/`session_detail` metadata (`ok` with `live_state:null`/no transcript);
+   missing and denied profile/session both `unknown`/`E_NOT_FOUND`; never `empty`.
+5. A simulated disconnect/revocation/timeout returns `unreachable`/`E_REVOKED` with
+   `value:null`, no cached rows, and no local fallback; consumer-auth file mode/owner/
+   Hermes-sentinel tests and `E_FEDERATION_DISABLED`/`E_AUTH_CONFIG_INVALID` pass.
+6. Version negotiation tests: both nodes negotiate `1.1` by default; pinned `1.0` peer
+   falls back to `1.0` and rejects new kinds (`E_REQUEST_UNKNOWN`); empty intersection is
+   `E_PROTOCOL_VERSION_MISMATCH` terminal `incompatible`.
+7. MCP server lists exactly the same 18 tools; no new args besides optional `node_key`;
+   local outputs unchanged.
+
+## 13. File-level plan
+
+### 13.1 Docs (this branch, docs only)
+
+- `docs/design/m5-contract-v1.1-delta.md` — this additive delta (normative proposal).
+- `docs/design/m5-contract.md` — **no semantic edits**; add only a pointer note after the
+  status header stating v1.0 remains frozen and is extended additively by this delta
+  (section relation table in delta §3). Every v1.0 section stays verbatim.
+- `docs/design/m5-hub-federation.md` — not modified (frozen companion design); no
+  conflict resolution performed here because v1.0 is authoritative.
+- No code, tests, config, credentials or implementation files are created on this branch.
+
+### 13.2 Implementation plan for the approved follow-up branch (not this branch)
+
+Paths are relative to the existing layout on `feature/m5c-hub-query`; new files are
+additive, and federation remains an optional extra (core/plugin stdlib-only; missing
+`cryptography` disables federation).
+
+| File | Planned change |
+| --- | --- |
+| `src/hermes_fleetwatch/federation/limits.py` | Add `PROTOCOL_VERSION` 1.1 / `SUPPORTED_PROTOCOL_VERSIONS=("1.0","1.1")`, new-kind caps/budgets (`PAGE_MAX_ITEMS=200` already; new-value 64 KiB guard, title 250/session title 200, 4096 token, `CURSOR_TTL_S=900`, `CURSOR_MAX_CHAIN_S=3600`, rotation overlap 1200), capabilities additions. Keep all v1.0 constants. |
+| `src/hermes_fleetwatch/federation/schemas.py` | Extend `REQUEST_KINDS` with the seven kinds; `RESPONSE_STATES` with `stopped`; per-kind required/optional param/field validation; forbid new-kind full-text/path fields; validate `worker_state` evidence and optional `live`/`last_good_at`; version-gate acceptance by negotiated session. |
+| `src/hermes_fleetwatch/federation/errors.py` | Add `E_PROTOCOL_VERSION_MISMATCH`, `E_CONSUMER_REVOKED`, `E_CURSOR_INVALID`, `E_AUTH_CONFIG_INVALID`; keep existing codes/status table unchanged; internal `E_ALLOWLIST_DENIED` canonicalisation. |
+| `src/hermes_fleetwatch/federation/consumer_auth.py` (new) | Dedicated mode-`0600` auth-file loader/validator: absolute explicit path, `lstat`/`O_NOFOLLOW`/`fstat`, owner/mode/parent/size/strict-JSON schema, zero Hermes/env discovery, token non-logging/redaction, fail-closed error code; unit-test seam for injected open/stat. |
+| `src/hermes_fleetwatch/federation/cursor.py` (new) | `fwq2` canonical payload encode/decode, per-consumer HMAC key derivation, keyring file loader/validation/state machine (`active`/`verify-only`/`retired`), constant-time verify, strict field checks, uniform `E_CURSOR_INVALID`, replay-store interface. |
+| `src/hermes_fleetwatch/federation/config.py` | Add explicit config keys for `consumer.auth_file`, cursor keyring path, protocol version range; strict validation/no implicit discovery/env fallback; keep default-off. |
+| `src/hermes_fleetwatch/federation/store.py` | Persistent replay JTI table `(cid,jti,expires_at)` with atomic insert and retention ≥`cad+skew`; keyring persistence helpers if stored via store; schema/version migration additive; no token storage. |
+| `src/hermes_fleetwatch/federation/query.py` | Node API builders/dispatch for new kinds (reuse core readers/documents), v1.1 node cursor and validation, version gating, `stopped` evidence checks, `live`/`last_good_at`, state composition/mapping, no-oracle error canonicalisation, `fwq2` issue/wrap/verify hooks, fail-closed disconnect/timeout handling. |
+| `src/hermes_fleetwatch/federation/hub.py` | Highest-common version negotiation in join/hello/hello_ack (advertise range, sign selected); v1.1 request routing/validation; consumer revocation/scope (`E_CONSUMER_REVOKED`, denied→`E_NOT_FOUND`); `fwq2` issuance/verification and replay consume before enqueue; key rotation/revocation hooks; no cached rows for new kinds. |
+| `src/hermes_fleetwatch/federation/node.py` | v1.1 join/hello range advertisement/verification, selected-version checks; dispatch new kinds; emit only negotiated-version fields; positive-evidence validation for stopped; terminal `incompatible` persistence and backoff; no behavior change for `1.0`. |
+| `src/hermes_fleetwatch/mcp_server/tools.py` | Single hub-query router mapping existing tools to new kinds; remote projections summarizing metadata only; optional `node_key` on `fleet_boards`/`fleet_tasks`/`fleet_agents` needed by slice 1 (existing `fleet_task_detail`/`fleet_sessions` already wired); `E_FEDERATION_DISABLED`/`E_AUTH_CONFIG_INVALID` envelopes; local paths untouched; no new tools. |
+| `src/hermes_fleetwatch/mcp_server/server.py` | Pass optional `node_key` through the existing tool signatures where added; inject dedicated consumer-auth provider; keep `TOOL_NAMES` at 18; stdio unchanged without `node_key`. Do not use `mcp_server/auth.py` env bearer for consumer auth. |
+| `tests/test_federation_version_negotiation.py` (new) | V-1..V-7. |
+| `tests/test_federation_v11_contract.py` (new) | K-1..K-10, N-1..N-5, schema/state matrix (S-1..S-7; worker cases when workers_list lands in slice 2). |
+| `tests/test_consumer_auth_file.py` (new) | A-1..A-6 including mode/owner/symlink/sentinel-Hermes-open checks. |
+| `tests/test_federation_cursor_v2.py` (new) | C-1..C-8 including tamper matrix, concurrent replay, rotation/revocation, restart persistence. |
+| `tests/test_federation_first_slice.py` (new) | Two synthetic nodes (`mac-like`, `thinkpad-like`), fixture traversal through the single MCP router, isolation/no-oracle/empty-vs-unavailable/continuation page-2, fail-closed. |
+| `tests/test_mcp_server.py` | Keep/extend `len(TOOL_NAMES) == 18`; assert tool names/schemas change only by optional `node_key`; local byte-stability. |
+| `tests/test_import_guard.py` / `test_federation_disabled.py` | Extend import/stdlib-only and missing-`cryptography`/default-off checks to new modules. |
+| `docs/m5c-design.md` (implementation branch only, after approval) | Record slice status/decisions and link this v1.1 delta; no change to this proposal branch. |
+
+Slice ordering after this doc: (1) version negotiation + auth file + `fwq2` + schema/state
+foundation; (2) first-slice kinds through the single MCP router with the two synthetic
+nodes; (3) remaining `agents_list`/`workers_list` + worker-stopped rendering conformance
+to complete §11 before declaring v1.1 adopted.
+
+## 14. Review status and freeze rule
+
+Status: **proposal, not frozen**. This delta becomes normative v1.1 only after a REVIEW
+pass (proposed ID `REVIEW-M5C-CONTRACT-20261219`) records its resolutions and the owner
+approves freezing it, per the v1.0 freeze rule. Until then M5c/M5b implementations must
+not treat these sections as approved contract; no real-host, credential, network or MCP
+access is authorised. The v1.0 contract remains frozen and in force unchanged. Reviewers
+should verify: additive-only relation to v1.0 (§3), exact JSON fields/caps/paging (§5),
+state matrix and never-empty invariants (§6), new error codes/distinctness (§7), consumer
+auth file no-discovery/0600 rules (§8), `fwq2` binding/rotation/replay semantics (§9),
+conformance checklist coverage (§11), and the first-slice/file plan (§12–§13).
+
