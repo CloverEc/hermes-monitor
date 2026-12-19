@@ -26,6 +26,13 @@
         "type": "integer",
         "minimum": 0,
         "description": "Rows to skip, newest first; continue with next_offset from the previous page."
+      },
+      "node_key": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "description": "Federated node_key of a joined node. When set, the read is fetched on demand through the Hub query surface; omitted keeps the local read unchanged."
       }
     },
     "required": [

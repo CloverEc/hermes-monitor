@@ -758,6 +758,13 @@ _HUB_TOOL_SIGNALS: Final[dict[str, str]] = {
     "fleet_session_messages": "sessions.messages",
     "fleet_session_search": "sessions.search",
     "fleet_session_relations": "sessions.relations",
+    "fleet_boards": "kanban.boards",
+    "fleet_tasks": "kanban.tasks",
+    "fleet_agents": "agents.list",
+    "fleet_workers": "kanban.workers",
+    "fleet_task_summary": "kanban.task.summary",
+    "fleet_agent_summary": "agents.summary",
+    "fleet_session_detail": "sessions.detail",
 }
 
 
@@ -1021,9 +1028,9 @@ def session_relations_document(
         return _hub_query_document(
             cfg,
             hub_query,
-            "fleet_session_relations",
+            "fleet_session_detail",
             node_key,
-            {"profile": profile, "session": session},
+            {"profile": profile, "session_id": session},
         )
     api, reason = _sessions_api(cfg)
     if api is None:
@@ -1199,6 +1206,8 @@ def agents_document(
     order: str = "desc",
     limit: int | None = None,
     cursor: str | None = None,
+    node_key: str | None = None,
+    hub_query: Any = None,
 ) -> dict[str, Any]:
     """Historical agent inventory from the permitted ``sessions`` tables.
 
@@ -1206,6 +1215,26 @@ def agents_document(
     ``NA_NOT_EVALUATED``, and a session whose end was never recorded reads ``lifecycle:
     unknown`` rather than being guessed open or ended.
     """
+    if node_key:
+        return _hub_query_document(
+            cfg,
+            hub_query,
+            "fleet_agents",
+            node_key,
+            {
+                "profile": profile,
+                "since": since,
+                "until": until,
+                "state": list(state) if state is not None else None,
+                "provider": provider,
+                "model": model,
+                "source": source,
+                "include_usage": include_usage,
+                "order": order,
+                "limit": limit,
+                "cursor": cursor,
+            },
+        )
     api, reason = _usage_api(cfg, node)
     if api is None:
         return _refused("fleet.agents", reason or "no home")
@@ -1236,7 +1265,12 @@ def agents_document(
 
 
 def kanban_boards_document(
-    cfg: Config, *, tmp_root: str | Path | None = None, read_at: int | None = None
+    cfg: Config,
+    *,
+    tmp_root: str | Path | None = None,
+    read_at: int | None = None,
+    node_key: str | None = None,
+    hub_query: Any = None,
 ) -> dict[str, Any]:
     """``fleet_boards``: one row per board named in ``boards.include``.
 
@@ -1256,6 +1290,8 @@ def kanban_boards_document(
     guessing; the inventory must not hide a board just because its scope is ambiguous, so
     the two policies are complementary rather than contradictory.
     """
+    if node_key:
+        return _hub_query_document(cfg, hub_query, "fleet_boards", node_key, {})
     if not cfg.kanban.enabled:
         return envelope(
             KANBAN_SIGNAL_BOARDS,
@@ -1371,6 +1407,10 @@ def kanban_tasks_document(
     offset: int = 0,
     tmp_root: str | Path | None = None,
     read_at: int | None = None,
+    node_key: str | None = None,
+    cursor: str | None = None,
+    order: str | None = None,
+    hub_query: Any = None,
 ) -> dict[str, Any]:
     """``fleet_tasks``: one offset-addressed page of task rows for one allowed board.
 
@@ -1381,6 +1421,21 @@ def kanban_tasks_document(
     :data:`TASK_PAGE_BUDGET_BYTES`; a budget stop is reported as ``truncated``/``dropped``
     plus ``E_KANBAN_LIMIT_TRUNCATED``, never as an error.
     """
+    if node_key:
+        return _hub_query_document(
+            cfg,
+            hub_query,
+            "fleet_tasks",
+            node_key,
+            {
+                "board": board,
+                "status": status,
+                "assignee": assignee,
+                "limit": limit,
+                "cursor": cursor,
+                "order": order,
+            },
+        )
     slug = board.strip()
     if not cfg.kanban.enabled:
         return envelope(
@@ -1537,7 +1592,7 @@ def kanban_task_detail_document(
         return _hub_query_document(
             cfg,
             hub_query,
-            "fleet_task_detail",
+            "fleet_task_summary",
             node_key,
             {"board": board, "task_id": task_id},
         )
@@ -2420,6 +2475,8 @@ def kanban_workers_document(
     *,
     tmp_root: str | Path | None = None,
     read_at: int | None = None,
+    node_key: str | None = None,
+    hub_query: Any = None,
 ) -> dict[str, Any]:
     """``fleet_workers``: open task claims, one entry per board/home, per-run rows.
 
@@ -2437,6 +2494,14 @@ def kanban_workers_document(
     never invented: rows carry ``liveness: "claim_open"``, ``liveness_proven: false``,
     claim/heartbeat ages and a document-level caveat.
     """
+    if node_key:
+        return _hub_query_document(
+            cfg,
+            hub_query,
+            "fleet_workers",
+            node_key,
+            {"board": board, "profile": profile, "limit": limit},
+        )
     stamp = _now(read_at)
     if not cfg.kanban.enabled:
         return envelope(

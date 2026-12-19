@@ -379,6 +379,7 @@ def build_server(
         order: Literal["asc", "desc"] | None = None,
         limit: int | None = None,
         cursor: str | None = None,
+        node_key: str | None = None,
     ) -> dict[str, Any]:
         return tool_impl.agents_document(
             cfg,
@@ -396,6 +397,8 @@ def build_server(
             order=order or "desc",
             limit=limit,
             cursor=cursor,
+            node_key=node_key,
+            hub_query=hub_query,
         )
 
     @server.tool(
@@ -451,8 +454,10 @@ def build_server(
         description=documents["fleet_boards"]["description"],
         annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False),
     )
-    def fleet_boards() -> dict[str, Any]:
-        return tool_impl.kanban_boards_document(cfg, tmp_root=tmp_root)
+    def fleet_boards(node_key: str | None = None) -> dict[str, Any]:
+        return tool_impl.kanban_boards_document(
+            cfg, tmp_root=tmp_root, node_key=node_key, hub_query=hub_query
+        )
 
     @server.tool(
         name="fleet_tasks",
@@ -465,6 +470,7 @@ def build_server(
         assignee: str | None = None,
         limit: int | None = None,
         offset: int = 0,
+        node_key: str | None = None,
     ) -> dict[str, Any]:
         return tool_impl.kanban_tasks_document(
             cfg,
@@ -474,6 +480,8 @@ def build_server(
             limit=limit,
             offset=offset,
             tmp_root=tmp_root,
+            node_key=node_key,
+            hub_query=hub_query,
         )
 
     @server.tool(
@@ -551,6 +559,7 @@ def build_server(
         board: str | None = None,
         profile: str | None = None,
         limit: int | None = None,
+        node_key: str | None = None,
     ) -> dict[str, Any]:
         return tool_impl.kanban_workers_document(
             cfg,
@@ -558,6 +567,8 @@ def build_server(
             profile=profile,
             limit=limit,
             tmp_root=tmp_root,
+            node_key=node_key,
+            hub_query=hub_query,
         )
 
     @server.tool(
