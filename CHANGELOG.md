@@ -14,6 +14,40 @@ belongs to the entry that changed it; earlier, still-correct counts stay as reco
 
 ### Added
 
+- **CI — split core and federation-extras test jobs.** The `test` matrix stays on the
+  base `--extra dev` install, asserts `cryptography` is absent, and runs
+  `pytest -q -m "not federation"` (deselect, never silent skip). A new `federation`
+  job (Ubuntu/macOS × Python 3.11/3.12) installs `--extra dev --extra federation`,
+  asserts `import cryptography`, enforces a collection floor of 18 federation tests,
+  and requires zero skips/failures via the JUnit report. The `mcp` job keeps
+  `--extra dev --extra mcp` and deselects the `federation` marker; `lint` installs
+  `--extra federation` so mypy type-checks the cryptography-backed code. The 18
+  cryptography-dependent contract tests carry `@pytest.mark.federation` (registered
+  in `pyproject.toml`), while the new `tests/test_federation_disabled.py` (3 tests)
+  runs in the core job and proves the disabled path (`E_FEDERATION_DISABLED` from
+  `federation doctor`, core/MCP/plugin imports unaffected, plugin tree never vendors
+  federation or imports `cryptography`). Docs: `docs/federation.md` CI test split.
+  Test count: **1361 passed** at this commit on Python 3.11 and 3.12
+  (`uv run --extra dev --extra mcp --extra federation pytest -q`).
+- **FM-5b — federation node/hub core (synthetic only, M5b).** Added the optional
+  `federation` extra (`cryptography>=42`) and `hermes_fleetwatch.federation` implementing
+  the frozen M5 contract v1.0 core: canonical JSON + Ed25519 signing, schemas/errors/limits,
+  explicit config/clock, SQLite `HubCore` (invites, enrollment, sessions, `hello`
+  `protocol_versions:["1.0","1.0"]`, heartbeat/backoff, 64 KiB snapshot/delta bounds,
+  `snapshot_ack` `request_full` semantics, bounded degraded-summary fallback with
+  `truncation_code:"E_BODY_TOO_LARGE"` when both delta and full snapshot exceed 64 KiB,
+  on-demand allowlist/redaction/paging/budgets, consumer summaries, metadata-only audit),
+  `NodeClient` (signed heartbeat/snapshot/delta/poll/response; in-process and test-only
+  127.0.0.1 loopback transports), and explicit CLI `hermes-fleetwatch federation
+  status|demo|doctor`. Federation is NOT vendored into the stdlib-only plugin tree
+  (remains 62 files; `scripts/vendor_plugin.py --check` green) and is cleanly disabled
+  without `cryptography` with `E_FEDERATION_DISABLED` in `federation doctor` (separate
+  from the plugin `/fleet doctor` golden checks). No real connection, services, or real
+  keys yet; M5c carries transport, real enrollment/keys, and services. Docs:
+  `docs/federation.md`. Test count: **1354 passed** at this commit (1338 prior + 16
+  federation contract tests) on Python 3.11 and 3.12; `tests/test_readonly_invariants.py`
+  gains narrow `federation/node.py` / `federation/store.py` allowlist entries without
+  weakening any assertion.
 - **FM-4.1..FM-4.4 — native Hermes plugin (`plugin/`, M4).** FleetWatch now ships as a
   native Hermes Agent plugin: `plugin/plugin.yaml` (manifest_version 2, api_version 1, name
   `hermes-fleetwatch`, kind `standalone`, MIT, `requires_hermes >=0.23.6`, exact
