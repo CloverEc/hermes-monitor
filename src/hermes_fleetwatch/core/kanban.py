@@ -58,6 +58,7 @@ TASK_FIELDS: Final[tuple[str, ...]] = (
     "created_at",
     "started_at",
     "completed_at",
+    "scheduled_until",
     "workspace_kind",
     "workspace_path",
     "claim_lock",

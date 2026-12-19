@@ -35,6 +35,7 @@ from hermes_fleetwatch.core.kanban_ro import (
     fetch_task,
     list_comments,
     list_events,
+    list_task_page,
     list_tasks,
     read_board_snapshot,
     read_task_detail,
@@ -1229,3 +1230,60 @@ def test_read_workers_board_without_task_runs_says_so_instead_of_zero_claims(
     assert read.rows == []
     assert "no task_runs table" in read.basis
     assert read.runs_total == 0
+
+
+def test_v107_scheduled_status_and_scheduled_until(tmp_path: Path) -> None:
+    """v1.0.7 workflow: scheduled/todo/triage are known and scheduled_until is projected."""
+    for slug, extra in (("v107", "    scheduled_until INTEGER,\n"), ("legacy", "")):
+        home = tmp_path / slug
+        board_dir = home / "kanban" / "boards" / slug
+        board_dir.mkdir(parents=True)
+        (board_dir / "board.json").write_text(json.dumps({"slug": slug}), encoding="utf-8")
+        marker = "    completed_at INTEGER,\n"
+        schema = SCHEMA.replace(marker, marker + extra)
+        conn = _create_db(board_dir / "kanban.db", schema=schema)
+        _ins(
+            conn,
+            "tasks",
+            [
+                {
+                    "id": "t_sched",
+                    "title": "Parked until tomorrow",
+                    "status": "scheduled",
+                    "priority": 0,
+                    "created_by": "synthetic",
+                    "created_at": BASE_TS,
+                    **({"scheduled_until": BASE_TS + 3600} if extra else {}),
+                },
+                {
+                    "id": "t_todo",
+                    "title": "Queued",
+                    "status": "todo",
+                    "priority": 0,
+                    "created_by": "synthetic",
+                    "created_at": BASE_TS + 1,
+                },
+                {
+                    "id": "t_triage",
+                    "title": "Inbox",
+                    "status": "triage",
+                    "priority": 0,
+                    "created_by": "synthetic",
+                    "created_at": BASE_TS + 2,
+                },
+            ],
+        )
+        conn.commit()
+        conn.close()
+        cfg = _cfg(home, (slug,))
+        board = _board(home, slug)
+        page = list_task_page(board, cfg=cfg, tmp_root=tmp_path / "scratch")
+        rows = {row["id"]: row for row in page.rows}
+        assert {row["status_known"] for row in page.rows} == {True}
+        assert rows["t_sched"]["scheduled_until"] == (BASE_TS + 3600 if extra else None)
+        detail = read_task_detail(board, "t_sched", cfg=cfg, tmp_root=tmp_path / "scratch")
+        assert detail is not None
+        assert detail.row["status_known"] is True
+        assert detail.row["scheduled_until"] == (BASE_TS + 3600 if extra else None)
+        snap = read_board_snapshot(board, cfg)
+        assert snap["value"]["unknown_statuses"] == []
