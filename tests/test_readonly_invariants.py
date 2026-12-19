@@ -15,6 +15,16 @@ Per-file allowlist (each entry is a deliberate exception, not a hole):
   own temp dirs and ``mkdir`` them. It must never touch anything outside ``tmp_root``.
 * ``core/snapshot.py`` — may ``mkdir`` the scratch root it was handed.
 * ``__main__.py`` — the *only* writer of user-visible bytes: ``--out``.
+* ``federation/node.py`` — the opt-in M5b synthetic node may persist an explicit node
+  identity via ``NodeIdentity.save()`` (never called implicitly; only for manual demos).
+* ``federation/cursor.py`` — the explicit-path fwq2 cursor keyring writer used only by
+  manual ``keyring`` CLI commands (atomic temp file replace/unlink and mode-0600 open);
+  never called implicitly at startup.
+* ``federation/provision.py`` — the explicit-path manual setup/join/revoke helpers
+  (``hub-init``/``node-init``/``invite``/``join``): write only caller-supplied absolute
+  paths with mode-0600 create-exclusive opens, never overwrite, never run implicitly.
+* ``federation/store.py`` — the opt-in M5b Hub owns its explicit SQLite state store
+  (in-memory or a caller-supplied state path); it is separate from the read-only core.
 * ``core/logs.py`` — may mention logger-name prefixes such as ``hermes_cli``. Those
   are strings matched against log records, never argv to spawn.
 """
@@ -32,11 +42,23 @@ SRC = Path(__file__).resolve().parents[1] / "src" / "hermes_fleetwatch"
 CORE = SRC / "core"
 
 #: Files allowed to delete/rename their own scratch state.
-DESTRUCTIVE_ALLOWLIST = {"core/sqlite_ro.py"}
-#: Files allowed to create directories (scratch roots only).
-MKDIR_ALLOWLIST = {"core/sqlite_ro.py", "core/snapshot.py"}
+DESTRUCTIVE_ALLOWLIST = {"core/sqlite_ro.py", "federation/cursor.py"}
+#: Files allowed to create directories (scratch roots only + synthetic identity dir).
+MKDIR_ALLOWLIST = {
+    "core/sqlite_ro.py",
+    "core/snapshot.py",
+    "federation/node.py",
+    "federation/provision.py",
+}
 #: Files allowed to write user-visible bytes.
-WRITE_ALLOWLIST = {"__main__.py"}
+WRITE_ALLOWLIST = {
+    "__main__.py",
+    "federation/node.py",
+    "federation/cursor.py",
+    "federation/provision.py",
+}
+#: Files allowed read-write SQLite handles (scratch copies + manual federation store).
+SQLITE_RW_ALLOWLIST = {"core/sqlite_ro.py", "federation/store.py"}
 #: Files allowed to name Hermes CLI-ish identifiers for log matching.
 CLI_STRING_ALLOWLIST = {"core/logs.py"}
 
@@ -326,9 +348,10 @@ def _scan_write_opens(root: Path) -> list[str]:
 def _scan_sqlite_modes(root: Path) -> list[str]:
     """Offenders for sqlite connections whose URI does not pin ``mode=ro``.
 
-    ``core/sqlite_ro.py`` is the one module allowed read-write handles: it makes
-    disposable scratch copies and opens those. Every other module must go through it
-    (or pin ``mode=ro`` explicitly). ``:memory:`` is exempt.
+    ``core/sqlite_ro.py`` is allowed read-write handles for disposable scratch copies, and
+    ``federation/store.py`` is the separate manual Hub state store. Every other module
+    must go through the scratch seam (or pin ``mode=ro`` explicitly). ``:memory:`` is
+    exempt.
 
     Fails closed: an argument the guard cannot resolve counts as an offender, because
     the sqlite3 default is a read-write open. A false positive is a one-line
@@ -336,7 +359,7 @@ def _scan_sqlite_modes(root: Path) -> list[str]:
     """
     offenders: list[str] = []
     for rel, tree in _modules(root):
-        if rel == "core/sqlite_ro.py":
+        if rel in SQLITE_RW_ALLOWLIST:
             continue
         envs = _call_envs(tree)
         for node in ast.walk(tree):

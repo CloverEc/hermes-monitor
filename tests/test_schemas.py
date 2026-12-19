@@ -80,6 +80,22 @@ ALL_TOOLS = (
     + IDENTITY_TOOLS
 )
 
+#: M5c additive optional Hub-routing ``node_key`` parameter carriers (7 v1.0 kinds and
+#: 4 v1.1 listing kinds). All must accept an explicit JSON ``null`` as ``str | None``.
+NODE_KEY_TOOLS = (
+    "fleet_task_detail",
+    "fleet_task_comments",
+    "fleet_task_events",
+    "fleet_sessions",
+    "fleet_session_messages",
+    "fleet_session_search",
+    "fleet_session_relations",
+    "fleet_boards",
+    "fleet_tasks",
+    "fleet_agents",
+    "fleet_workers",
+)
+
 
 def _load(name: str) -> dict:
     return json.loads((SCHEMA_DIR / f"{name}.json").read_text(encoding="utf-8"))
@@ -242,7 +258,8 @@ def test_session_search_requires_query() -> None:
 def test_session_relations_is_minimal() -> None:
     schema = _load("fleet_session_relations")["inputSchema"]
     assert set(schema["required"]) == {"profile", "session"}
-    assert set(schema["properties"]) == {"profile", "session"}
+    # M5c additive optional Hub routing only; no local read parameters were added.
+    assert set(schema["properties"]) == {"profile", "session", "node_key"}
 
 
 @pytest.mark.parametrize("name", USAGE_TOOLS + PROVIDER_TOOLS)
@@ -279,6 +296,7 @@ def test_agents_payload_keys_match_collector() -> None:
 def test_agents_params_are_the_closed_design_set() -> None:
     """§6.6.3 lists the agent parameters exhaustively; extension is a design change."""
     schema = _load("fleet_agents")["inputSchema"]
+    # ``node_key`` is the M5c additive optional Hub-routing parameter, not a local filter.
     assert set(schema["properties"]) == {
         "node",
         "profile",
@@ -294,6 +312,7 @@ def test_agents_params_are_the_closed_design_set() -> None:
         "order",
         "limit",
         "cursor",
+        "node_key",
     }
     assert schema["additionalProperties"] is False
     assert set(schema["properties"]["state"]["items"]["enum"]) == {
@@ -369,9 +388,21 @@ def test_provider_limits_params_are_the_closed_design_set() -> None:
 def test_boards_takes_no_arguments() -> None:
     """``fleet_boards`` publishes the allowlist, so there is nothing for a caller to scope."""
     schema = _load("fleet_boards")["inputSchema"]
-    assert schema["properties"] == {}
+    # ``node_key`` is the M5c additive optional Hub-routing parameter, not a scope filter.
+    assert set(schema["properties"]) == {"node_key"}
+    assert schema["properties"]["node_key"]["type"] == ["string", "null"]
     assert "required" not in schema
     assert schema["additionalProperties"] is False
+
+
+@pytest.mark.parametrize("name", NODE_KEY_TOOLS)
+def test_node_key_schema_accepts_explicit_null(name: str) -> None:
+    """Every Hub-routing tool publishes ``node_key`` as optional ``string|null``."""
+    schema = _load(name)["inputSchema"]
+    prop = schema["properties"]["node_key"]
+    assert prop["type"] == ["string", "null"], name
+    assert "node_key" not in schema.get("required", []), name
+    assert schema["additionalProperties"] is False, name
 
 
 def test_tasks_requires_board_and_caps_limit_at_500() -> None:
@@ -393,7 +424,8 @@ def test_tasks_declares_the_offset_paging_contract() -> None:
 def test_task_detail_params_are_board_and_task_id_only() -> None:
     """Detail reads one named task: no node/since/limit quartet and no paging."""
     schema = _load("fleet_task_detail")["inputSchema"]
-    assert set(schema["properties"]) == {"board", "task_id"}
+    # ``node_key`` is the M5c additive optional Hub-routing parameter, not a local filter.
+    assert set(schema["properties"]) == {"board", "task_id", "node_key"}
     assert schema["required"] == ["board", "task_id"]
     assert schema["additionalProperties"] is False
 
@@ -426,7 +458,8 @@ def test_task_detail_declares_the_excerpt_and_count_contract() -> None:
 def test_workers_params_are_the_kanban_scope_set() -> None:
     """Claims are scoped by board/profile; the 500-row cap matches ``read_workers``."""
     schema = _load("fleet_workers")["inputSchema"]
-    assert set(schema["properties"]) == {"board", "profile", "limit"}
+    # ``node_key`` is the M5c additive optional Hub-routing parameter, not a local filter.
+    assert set(schema["properties"]) == {"board", "profile", "limit", "node_key"}
     assert schema["properties"]["limit"]["maximum"] == 500
     assert schema["properties"]["limit"]["minimum"] == 1
     assert schema["additionalProperties"] is False

@@ -47,6 +47,7 @@ from hermes_fleetwatch.mcp_server.auth import (
     resolve_http_auth,
 )
 from hermes_fleetwatch.mcp_server.tools import TOOL_NAMES
+from tests.test_schemas import NODE_KEY_TOOLS
 from tests.test_sessions import BASE, Home
 
 SCHEMA_DIR = Path(server_mod.__file__).resolve().parents[1] / "schema"
@@ -3113,3 +3114,121 @@ def test_events_payload_actor_is_an_allowlisted_hint(home: Home, tmp_path: Path)
     assert row["payload"]["status"] == "running"
     assert "note" not in row["payload"]
     assert row["payload_omitted"] == 1  # ``note`` withheld, ``actor`` no longer counts
+
+
+# --- M5c Hub query wiring (default off, injected provider) ---------------------------
+
+
+def test_hub_query_route_is_default_off_and_inventory_unchanged(
+    cfg: Config, tmp_path: Path
+) -> None:
+    server = server_mod.build_server(cfg, tmp_root=tmp_path / "scratch")
+    assert len(TOOL_NAMES) == 18
+    assert server_mod.descriptor_drift(server) == []
+    assert server_mod.signature_drift(server) == []
+    is_error, payload, _ = _run(
+        server, "fleet_sessions", {"profile": "alpha", "node_key": "a" * 32}
+    )
+    assert is_error is False
+    assert payload["state"] == "unknown"
+    assert payload["code"] == "E_FEDERATION_DISABLED"
+    assert payload["value"] is None
+    assert payload["node_key"] == "a" * 32
+    assert "sessions" not in payload["value"] if isinstance(payload.get("value"), dict) else True
+
+
+def test_hub_query_explicit_null_node_key_keeps_local_path(cfg: Config, tmp_path: Path) -> None:
+    """An explicit ``{"node_key": null}`` is omitted: local read, provider untouched."""
+    calls: list[tuple[str, str, dict[str, Any]]] = []
+
+    class FakeProvider:
+        def query(self, tool: str, node_key: str, args: dict[str, Any]) -> dict[str, Any]:
+            calls.append((tool, node_key, args))
+            raise AssertionError("provider must not be called when node_key is null")
+
+    args_by_tool: dict[str, dict[str, Any]] = {
+        "fleet_task_detail": {"board": "alpha", "task_id": "t1"},
+        "fleet_task_comments": {"board": "alpha", "task_id": "t1"},
+        "fleet_task_events": {"board": "alpha", "task_id": "t1"},
+        "fleet_sessions": {"profile": "alpha"},
+        "fleet_session_messages": {"profile": "alpha", "session": "s1"},
+        "fleet_session_search": {"profile": "alpha", "query": "hello"},
+        "fleet_session_relations": {"profile": "alpha", "session": "s2"},
+        "fleet_boards": {},
+        "fleet_tasks": {"board": "alpha"},
+        "fleet_agents": {},
+        "fleet_workers": {},
+    }
+    assert set(args_by_tool) == set(NODE_KEY_TOOLS)
+    server = server_mod.build_server(cfg, tmp_root=tmp_path / "scratch", hub_query=FakeProvider())
+    for name, base_args in args_by_tool.items():
+        is_error, omitted, _ = _run(server, name, dict(base_args))
+        assert is_error is False, name
+        assert omitted.get("code") != "E_FEDERATION_DISABLED", name
+        is_error, explicit_null, _ = _run(server, name, {**base_args, "node_key": None})
+        assert is_error is False, name
+        assert explicit_null.get("code") != "E_FEDERATION_DISABLED", name
+        assert {k: v for k, v in explicit_null.items() if k != "read_at"} == {
+            k: v for k, v in omitted.items() if k != "read_at"
+        }, name
+    assert calls == []
+
+
+def test_hub_query_routes_through_injected_provider_and_redacts(
+    cfg: Config, tmp_path: Path
+) -> None:
+    calls: list[tuple[str, str, dict[str, Any]]] = []
+
+    class FakeProvider:
+        def query(self, tool: str, node_key: str, args: dict[str, Any]) -> dict[str, Any]:
+            calls.append((tool, node_key, args))
+            return {
+                "schema_version": 1,
+                "signal": "sessions.list",
+                "value": {
+                    "node_key": node_key,
+                    "sessions": [],
+                    "has_more": True,
+                    "next_cursor": "fwq1.token",
+                    "leak": ALPHA_SECRET,
+                },
+                "state": "ok",
+                "code": None,
+                "reason": "ok",
+                "source": f"hub/{node_key}",
+                "read_at": 1,
+                "node_key": node_key,
+                "via": "hub",
+            }
+
+    provider = FakeProvider()
+    server = server_mod.build_server(cfg, tmp_root=tmp_path / "scratch", hub_query=provider)
+    is_error, payload, text = _run(
+        server,
+        "fleet_sessions",
+        {"profile": "alpha", "node_key": "a" * 32, "cursor": "fwq1.prev", "limit": 3},
+    )
+    assert is_error is False
+    assert payload["state"] == "ok"
+    assert payload["node_key"] == "a" * 32
+    assert payload["source"] == f"hub/{'a' * 32}"
+    assert calls and calls[0][0] == "fleet_sessions"
+    assert calls[0][1] == "a" * 32
+    assert calls[0][2]["cursor"] == "fwq1.prev"
+    assert ALPHA_SECRET not in text
+    assert "REDACTED" in text
+    # Task detail routes too, with the existing tool name unchanged.
+    is_error, payload, _ = _run(
+        server,
+        "fleet_task_comments",
+        {"board": "alpha", "task_id": "t1", "node_key": "a" * 32, "cursor": "fwq1.c"},
+    )
+    assert is_error is False
+    assert calls[-1][0] == "fleet_task_comments"
+    assert calls[-1][2]["cursor"] == "fwq1.c"
+    # Without node_key the local path is used and the provider is not called.
+    before = len(calls)
+    is_error, payload, _ = _run(server, "fleet_sessions", {"profile": "alpha"})
+    assert is_error is False
+    assert payload["signal"] == "sessions.list"
+    assert len(calls) == before

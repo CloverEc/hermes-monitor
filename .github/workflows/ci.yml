@@ -23,8 +23,9 @@ jobs:
           python-version: "3.12"
           enable-cache: true
       - name: Install dependencies
-        # mypy checks mcp_server/ too, so the optional extra must be present here.
-        run: uv sync --extra dev --extra mcp
+        # mypy checks mcp_server/ and federation/, so both optional extras must be
+        # present here; cryptography gives federation/crypto.py its real types.
+        run: uv sync --extra dev --extra mcp --extra federation
       - name: ruff
         run: uv run ruff check .
       # Formatting is a review artefact, not a style opinion: a diff that reflows code
@@ -50,14 +51,106 @@ jobs:
           enable-cache: true
       - name: Install dependencies
         # Base install only: the core, the CLI and the plugin must work without the
-        # optional mcp extra. tests/test_mcp_server.py imports the SDK and runs in the
-        # dedicated `mcp` job below.
+        # optional mcp or federation extras. tests/test_mcp_server.py imports the SDK
+        # and runs in the dedicated `mcp` job below; federation tests that need
+        # cryptography are marker-deselected here and run in the `federation` job.
         run: uv sync --extra dev --python ${{ matrix.python }}
+      - name: Assert federation extra is absent (core stays stdlib-only)
+        run: >-
+          uv run --python ${{ matrix.python }} python -c
+          "import importlib.util, sys;
+          sys.exit(0 if importlib.util.find_spec('cryptography') is None else 1)"
       - name: pytest
         # The QA-001 profile-scope module drives tools through the MCP client surface
         # (tests.test_mcp_server._call), so it belongs to the extra-guarded group like
         # the server suite itself; the mcp job below runs it in the full suite.
-        run: uv run pytest -q --ignore=tests/test_mcp_server.py --ignore=tests/test_profile_scope_qa001.py
+        # tests/test_federation_v11.py, tests/test_federation_slice3.py,
+        # tests/test_federation_slice5.py and tests/test_federation_slice6.py import the
+        # MCP server (and mcp SDK helpers) at module scope, so the core job must ignore
+        # them (marker deselection alone cannot prevent the import error); the federation
+        # job below runs them with both extras.
+        # Core tests (including federation-disabled proofs) run without cryptography;
+        # tests needing the optional federation extra are deselected, never skipped.
+        run: >-
+          uv run pytest -q
+          -m "not federation"
+          --ignore=tests/test_mcp_server.py
+          --ignore=tests/test_profile_scope_qa001.py
+          --ignore=tests/test_federation_v11.py
+          --ignore=tests/test_federation_slice3.py
+          --ignore=tests/test_federation_slice5.py
+          --ignore=tests/test_federation_slice6.py
+
+  federation:
+    name: federation (${{ matrix.os }}, py${{ matrix.python }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        python: ["3.11", "3.12"]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86  # v5.4.2
+        with:
+          python-version: ${{ matrix.python }}
+          enable-cache: true
+      - name: Install dependencies (with the optional federation and MCP extras)
+        # The v1.1 federation tests exercise the MCP entry point with a Hub query provider,
+        # so this job needs the mcp extra as well as cryptography.
+        run: uv sync --extra dev --extra federation --extra mcp --python ${{ matrix.python }}
+      - name: Assert cryptography and mcp are importable
+        run: >-
+          uv run --python ${{ matrix.python }} python -c
+          "import cryptography, mcp; print('cryptography', cryptography.__version__, 'mcp', mcp.__version__ if hasattr(mcp, '__version__') else 'ok')"
+      - name: Assert federation test collection floor
+        run: |
+          set -euo pipefail
+          uv run --python ${{ matrix.python }} pytest --collect-only -q -m federation \
+            --ignore=tests/test_mcp_server.py --ignore=tests/test_profile_scope_qa001.py \
+            > federation-collected.txt
+          uv run --python ${{ matrix.python }} python - <<'PY'
+          from pathlib import Path
+
+          ids = [
+              line.strip()
+              for line in Path("federation-collected.txt").read_text(encoding="utf-8").splitlines()
+              if "::" in line
+          ]
+          print(f"collected federation tests: {len(ids)}")
+          if len(ids) < 67:
+              raise SystemExit(f"expected >= 67 federation tests, collected {len(ids)}")
+          PY
+      - name: pytest (federation marker only, no skips allowed)
+        run: |
+          set -euo pipefail
+          uv run --python ${{ matrix.python }} pytest -q -m federation -rs \
+            --ignore=tests/test_mcp_server.py --ignore=tests/test_profile_scope_qa001.py \
+            --junitxml=federation-junit.xml
+          uv run --python ${{ matrix.python }} python - <<'PY'
+          import xml.etree.ElementTree as ET
+
+          root = ET.parse("federation-junit.xml").getroot()
+          # Count only federation test modules: a module-level skip of an unrelated file
+          # (e.g. an HTTP-transport sweep without the mcp SDK) is reported by pytest even
+          # under -m federation, but it is not a federation test.
+          cases = [
+              c for c in root.iter("testcase") if "test_federation" in c.attrib.get("classname", "")
+          ]
+          skipped = [c.attrib["name"] for c in cases if c.find("skipped") is not None]
+          failed = [
+              c.attrib["name"]
+              for c in cases
+              if c.find("failure") is not None or c.find("error") is not None
+          ]
+          print(f"federation tests: {len(cases)}, skipped: {len(skipped)}, failed: {len(failed)}")
+          if skipped:
+              raise SystemExit(f"federation tests must not be skipped: {skipped}")
+          if failed:
+              raise SystemExit(f"federation tests failed: {failed}")
+          if len(cases) < 67:
+              raise SystemExit(f"expected >= 67 federation tests, ran {len(cases)}")
+          PY
 
   mcp:
     name: mcp (py3.12, optional extra)
@@ -71,7 +164,11 @@ jobs:
       - name: Install dependencies (with the optional MCP extra)
         run: uv sync --extra dev --extra mcp
       - name: pytest (full suite incl. in-memory MCP transport)
-        run: uv run pytest -q
+        # Single-extra scope: mcp stays installed, federation is deselected here and
+        # covered across OS/Python by the dedicated federation job (no cryptography
+        # needed in this job). tests/test_federation_disabled.py still proves the
+        # disabled path with an import blocker.
+        run: uv run pytest -q -m "not federation"
       # A documented command that only parses because the shell happens to carry a token or a
       # populated HOME is not verified. Run the doc-command tests with both stripped, which is
       # how they behave for a reader who has just cloned the repo.
