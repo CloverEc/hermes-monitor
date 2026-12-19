@@ -1,0 +1,95 @@
+{
+ "name": "fleet_session_search",
+ "description": "FTS5 keyword search over one allow-listed profile's transcript history, optionally scoped to a single session.",
+ "inputSchema": {
+  "type": "object",
+  "properties": {
+   "profile": {
+    "type": "string",
+    "description": "HERMES profile name; must appear in sessions.allow_profiles."
+   },
+   "node": {
+    "type": "string",
+    "description": "Node name from config. Session tools read exactly one HERMES_HOME, so a node that does not name that local home is refused with a coded envelope."
+   },
+   "query": {
+    "type": "string",
+    "minLength": 1,
+    "description": "FTS5 query; invalid syntax is retried as a literal quoted-term bundle."
+   },
+   "session": {
+    "type": "string",
+    "description": "Optional session id to scope the search."
+   },
+   "limit": {
+    "type": "integer",
+    "minimum": 1,
+    "maximum": 100,
+    "description": "Maximum hits per page (default 30, clamped at 100)."
+   },
+   "cursor": {
+    "type": "string",
+    "description": "Opaque next_cursor from a previous page of the same query."
+   },
+   "order": {
+    "type": "string",
+    "enum": [
+     "asc",
+     "desc"
+    ],
+    "description": "Message-id order; default asc (oldest hit first)."
+   },
+   "role": {
+    "type": "string",
+    "description": "Filter hits by role."
+   },
+   "since": {
+    "type": "string",
+    "description": "ISO-8601 timestamp or duration; message-time window start."
+   },
+   "until": {
+    "type": "string",
+    "description": "ISO-8601 timestamp or duration; message-time window end."
+   },
+   "tools": {
+    "type": "string",
+    "description": "Subset of calls|results|errors: which tool detail to include."
+   },
+   "max_chars": {
+    "type": "integer",
+    "minimum": 1,
+    "maximum": 4000,
+    "description": "Per-message character cap."
+   },
+   "include_inactive": {
+    "type": "boolean",
+    "description": "Include rows compacted out of the active transcript (default false)."
+   }
+  },
+  "required": [
+   "profile",
+   "query"
+  ],
+  "additionalProperties": false
+ },
+ "outputSchema": {
+  "$ref": "core/envelope.schema.json"
+ },
+ "x-payload-keys": [
+  "node",
+  "profile",
+  "session",
+  "query",
+  "engine",
+  "limit",
+  "limit_requested",
+  "order",
+  "revision",
+  "filters",
+  "count",
+  "has_more",
+  "truncated",
+  "next_cursor",
+  "messages"
+ ]
+}

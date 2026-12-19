@@ -211,7 +211,17 @@ MAX_EVENT_PAYLOAD_CHARS: Final = 1615
 #: Observed vocabulary (fact sheet §2). ``status`` is open, so an unlisted value is
 #: passed through lowercased and counted rather than treated as a schema error.
 KNOWN_TASK_STATUSES: Final = frozenset(
-    {"done", "archived", "blocked", "ready", "review", "running"}
+    {
+        "done",
+        "archived",
+        "blocked",
+        "ready",
+        "review",
+        "running",
+        "triage",
+        "todo",
+        "scheduled",
+    }
 )
 
 #: Scalar task columns emitted by list rows. ``title``/``body`` are deliberately absent:
@@ -226,6 +236,7 @@ _TASK_LIST_COLUMNS: Final = (
     "created_at",
     "started_at",
     "completed_at",
+    "scheduled_until",
     "workspace_kind",
     "branch_name",
     "project_id",
@@ -740,6 +751,7 @@ _TASK_PAGE_COLUMNS: Final = (
     "created_at",
     "started_at",
     "completed_at",
+    "scheduled_until",
     "last_heartbeat_at",
 )
 

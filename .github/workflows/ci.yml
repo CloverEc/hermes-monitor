@@ -84,6 +84,28 @@ jobs:
           mkdir -p "$RUNNER_TEMP/fw-home"
           uv run --extra mcp hermes-fleetwatch-mcp --check --homes "$RUNNER_TEMP/fw-home"
 
+  plugin:
+    name: plugin (vendor parity + manifest, fake-ctx tests)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86  # v5.4.2
+        with:
+          python-version: "3.12"
+          enable-cache: true
+      - name: Install dependencies
+        run: uv sync --extra dev --python 3.12
+      - name: Vendor parity (plugin copy must match src)
+        run: uv run python scripts/vendor_plugin.py --check
+      - name: Plugin manifest, registration and single-collector tests
+        # Uses fake contexts and temp dirs only; never installs into a real Hermes profile.
+        run: >-
+          uv run pytest -q
+          tests/test_plugin_vendor.py
+          tests/test_plugin_manifest.py
+          tests/test_plugin_register.py
+          tests/test_plugin_runtime.py
+
   build-pyz:
     name: build-pyz
     runs-on: ubuntu-latest
